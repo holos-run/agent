@@ -1,0 +1,39 @@
+# Reading the Holos API's Stacks, for the Holos agent, on a cluster whose
+# ClusterRole admin does not read them. Holos aggregates reading Stacks into
+# admin, so it needs no such file.
+#
+# Apply it to the agent's namespace, beside holos-agent.yaml:
+#
+#   kubectl apply -n <namespace> -f holos-agent-stacks-rbac.yaml
+#
+# RBAC lets you make a Role only with rights you hold, so you need to read
+# Stacks in the namespace. Without it, the agent counts no Stacks.
+#
+# This file is the release's holos-agent-stacks-rbac.yaml, as it is.
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: holos-agent-stacks
+  labels:
+    app.kubernetes.io/name: holos-agent
+    app.kubernetes.io/part-of: holos
+rules:
+  - apiGroups: ["api.holos.run"]
+    resources: ["stacks"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: holos-agent-stacks
+  labels:
+    app.kubernetes.io/name: holos-agent
+    app.kubernetes.io/part-of: holos
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: holos-agent-stacks
+subjects:
+  - kind: ServiceAccount
+    name: holos-agent

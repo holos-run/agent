@@ -5,7 +5,19 @@
 #   kubectl apply -n <namespace> -f holos-agent.yaml
 #
 # Every object is namespaced and none sets a namespace, so -n decides where it
-# goes.
+# goes. You need the ClusterRole admin in the namespace, which the agent's
+# RoleBinding grants it: RBAC lets you grant only what you hold.
+# docs/rbac-and-egress.md states what each object grants and allows.
+#
+# On a cluster whose admin does not read the Holos API's Stacks, apply the
+# release's holos-agent-stacks-rbac.yaml too, so the agent can count them.
+#
+# On Holos, apply a HolosAgent instead: holos-agent-rgd.yaml makes the same
+# objects from it.
+#
+# This file has no parameters. To change the delivery mode, set the publish
+# rule or trust your own CA, edit it: the comments in the StatefulSet say
+# where.
 #
 # This file is the source of the release's holos-agent.yaml.
 # scripts/render-manifest replaces the image with the release's digest.
@@ -17,6 +29,63 @@ metadata:
   labels:
     app.kubernetes.io/name: holos-agent
     app.kubernetes.io/part-of: holos
+---
+# The agent manages the namespace for its owner, so it holds what the owner
+# holds: admin, in this namespace and no other.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: holos-agent
+  labels:
+    app.kubernetes.io/name: holos-agent
+    app.kubernetes.io/part-of: holos
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: admin
+subjects:
+  - kind: ServiceAccount
+    name: holos-agent
+---
+# The agent writes its status here, as JSON under the key status.json. It is
+# made with no data, so applying this file again leaves what the agent wrote.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: holos-agent-status
+  labels:
+    app.kubernetes.io/name: holos-agent
+    app.kubernetes.io/part-of: holos
+---
+# No connection in. Out, DNS on port 53, and TCP to ports 443 and 6443
+# anywhere: the Holos endpoints, and the Kubernetes API, whose servers
+# usually listen on 6443. Some distributions differ, such as 16443 for the
+# API, or DNS on 5353 on OpenShift: edit the ports there.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: holos-agent
+  labels:
+    app.kubernetes.io/name: holos-agent
+    app.kubernetes.io/part-of: holos
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: holos-agent
+  policyTypes:
+    - Ingress
+    - Egress
+  egress:
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - ports:
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: 6443
 ---
 apiVersion: apps/v1
 kind: StatefulSet
@@ -31,6 +100,10 @@ spec:
   # The agent serves nothing, so no Service of this name exists. Older
   # versions of Kubernetes require the field.
   serviceName: holos-agent
+  # Parallel replaces a pod that never started, such as one whose CA
+  # ConfigMap was misnamed, when the pod template changes; OrderedReady
+  # waits for it forever. It cannot change on an existing StatefulSet.
+  podManagementPolicy: Parallel
   selector:
     matchLabels:
       app.kubernetes.io/name: holos-agent
@@ -45,8 +118,11 @@ spec:
         app.kubernetes.io/part-of: holos
     spec:
       serviceAccountName: holos-agent
-      # This release does not call the Kubernetes API.
-      automountServiceAccountToken: false
+      # This release does not use the Kubernetes API yet. Later ones read
+      # the provisioning Secret, write the status ConfigMap and count the
+      # namespace's Stacks with it. The token and the RoleBinding are here
+      # now, so an install does not change when they do.
+      automountServiceAccountToken: true
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -68,7 +144,7 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
-            # The HolosAgent definition sets these later.
+            # Enrollment sets these from the provisioning token.
             - name: HOLOS_AGENT_ORGANIZATION
               value: ""
             - name: HOLOS_AGENT_PROJECT
@@ -76,6 +152,15 @@ spec:
             # OverTheAir or ChangeTicket.
             - name: HOLOS_AGENT_DELIVERY_MODE
               value: OverTheAir
+            # A CEL expression over what the agent publishes. Empty publishes
+            # what the agent's own code publishes.
+            - name: HOLOS_AGENT_PUBLISH_RULE
+              value: ""
+            # To trust your own CA, such as a proxy's that signs TLS: make a
+            # ConfigMap of PEM certificates, uncomment this, the volumeMount
+            # ca and the volume ca, and name the ConfigMap in the volume.
+            # - name: SSL_CERT_DIR
+            #   value: /etc/ssl/certs:/etc/holos-agent/ca
           resources:
             requests:
               cpu: 10m
@@ -99,9 +184,15 @@ spec:
               subPath: data
             - name: tmp
               mountPath: /tmp
+            # - name: ca
+            #   mountPath: /etc/holos-agent/ca
+            #   readOnly: true
       volumes:
         - name: tmp
           emptyDir: {}
+        # - name: ca
+        #   configMap:
+        #     name: <your CA ConfigMap>
   volumeClaimTemplates:
     - metadata:
         name: state

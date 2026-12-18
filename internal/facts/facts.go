@@ -24,7 +24,9 @@ import (
 )
 
 // The environment variables the facts come from. The namespace comes from the
-// downward API. The HolosAgent definition sets the rest.
+// downward API, and a HolosAgent's deliveryMode sets the delivery mode. The
+// manifests leave the organization and project empty: enrollment will set
+// them from the provisioning token.
 const (
 	NamespaceEnv    = "HOLOS_AGENT_NAMESPACE"
 	OrganizationEnv = "HOLOS_AGENT_ORGANIZATION"
