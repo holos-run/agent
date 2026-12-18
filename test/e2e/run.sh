@@ -1,0 +1,353 @@
+#!/usr/bin/env bash
+# run.sh runs the end-to-end test of the agent's manifests on a new kind
+# cluster.
+#
+#   test/e2e/run.sh
+#
+# It starts a registry, makes the cluster, builds the agent from this
+# checkout and pushes it, renders the release's manifests pinned by the
+# pushed digest, as a release does, and installs KRO at the
+# version Holos pins. Then it checks, as a namespace owner with only the
+# rights of their namespace:
+#
+#   - a HolosAgent expands into the ServiceAccount, the RoleBinding to admin,
+#     the status ConfigMap, the NetworkPolicy and the StatefulSet, whose claim
+#     template makes the volume, and the agent runs and is Ready;
+#   - a second HolosAgent in the namespace is refused;
+#   - the agent's conditions in the status ConfigMap reach the instance, but
+#     not Running, Ready or KRO's own types, nor a malformed one, and KRO
+#     leaves the data the agent wrote;
+#   - the spec sets the delivery mode, the publish rule and the CA, and
+#     keeps the volume;
+#   - a misnamed CA stops the agent, its conditions turn Unknown, and naming
+#     the CA again starts it;
+#   - deleting the HolosAgent deletes its objects and the volume;
+#   - kubectl apply -n of holos-agent.yaml installs the agent with admin
+#     alone, and applying it again leaves the data the agent wrote;
+#   - holos-agent-stacks-rbac.yaml applies only for an owner who reads
+#     Stacks, and lets the agent read them.
+#
+# It does not check what the platform's admission policies admit, that the
+# NetworkPolicy is enforced, or that the agent trusts the CA.
+#
+# It deletes the cluster and the registry when it ends, unless E2E_KEEP=1.
+# It needs docker, kind, kubectl, helm, jq and go.
+#
+#   KIND_CLUSTER       the cluster's name (holos-agent-e2e)
+#   E2E_REGISTRY_PORT  the registry's port on 127.0.0.1 (5001)
+#   E2E_KEEP           1 keeps the cluster, the registry and dist/e2e
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+cd "$root"
+
+cluster="${KIND_CLUSTER:-holos-agent-e2e}"
+port="${E2E_REGISTRY_PORT:-5001}"
+registry="${cluster}-registry"
+node="${cluster}-control-plane"
+work="$root/dist/e2e"
+
+# registry:3 from mirror.gcr.io, pinned by digest.
+registry_image="mirror.gcr.io/library/registry:3@sha256:41d26afe8fcc6a4207477775043700b6a3af939268b9d5b44b8af9bd6aeef2c0"
+# KRO v0.10.0, the version Holos pins.
+kro_chart="oci://registry.k8s.io/kro/charts/kro"
+kro_version="0.10.0"
+
+# The namespaces of two projects the owner claimed: one for a HolosAgent, one
+# for the plain YAML. The owner is a user with admin there, and nothing else.
+kro_ns="e2e-kro"
+plain_ns="e2e-plain"
+owner="e2e-owner"
+
+rm -rf "$work"
+mkdir -p "$work"
+export KUBECONFIG="$work/kubeconfig"
+
+cleanup() {
+  local status=$?
+  if [[ $status -ne 0 ]]; then
+    echo "::group::diagnostics"
+    kubectl get pods,pvc -A -o wide || true
+    for ns in "$kro_ns" "$plain_ns"; do
+      kubectl -n "$ns" get holosagents,all,configmaps,networkpolicies,rolebindings -o yaml || true
+      kubectl -n "$ns" describe pods || true
+      kubectl -n "$ns" logs statefulset/holos-agent --tail=50 || true
+    done
+    kubectl -n kro-system logs deployment/kro --tail=100 || true
+    echo "::endgroup::"
+  fi
+  if [[ "${E2E_KEEP:-0}" != 1 ]]; then
+    kind delete cluster --name "$cluster" >/dev/null 2>&1 || true
+    docker rm -f "$registry" >/dev/null 2>&1 || true
+    rm -rf "$work"
+  fi
+  exit "$status"
+}
+trap cleanup EXIT
+
+step() { echo "==> $*"; }
+fail() {
+  echo "FAIL: $*" >&2
+  exit 1
+}
+
+# eventually runs its arguments each two seconds until they succeed, for up
+# to the seconds given, and fails the test with the description if they do
+# not.
+eventually() {
+  local what="$1" seconds="$2"
+  shift 2
+  local deadline=$((SECONDS + seconds))
+  until "$@" >/dev/null 2>&1; do
+    if ((SECONDS >= deadline)); then
+      fail "$what (after ${seconds}s)"
+    fi
+    sleep 2
+  done
+}
+
+# equals fails the test unless its first two arguments are equal.
+equals() {
+  local what="$1" got="$2" want="$3"
+  [[ "$got" == "$want" ]] || fail "$what: got $got, want $want"
+}
+
+# condition prints the status and reason of the instance's condition of the
+# type given.
+condition() {
+  kubectl -n "$kro_ns" get holosagent holos-agent \
+    -o jsonpath="{.status.conditions[?(@.type==\"$1\")].status} {.status.conditions[?(@.type==\"$1\")].reason}"
+}
+has_condition() { [[ "$(condition "$1")" == "$2" ]]; }
+
+# write_status writes the agent's status as the agent does: as its own
+# ServiceAccount, with its own field manager.
+write_status() {
+  local ns="$1" json="$2"
+  kubectl -n "$ns" patch configmap holos-agent-status --type merge \
+    --as "system:serviceaccount:$ns:holos-agent" --field-manager holos-agent \
+    -p "$(jq -n --arg v "$json" '{data: {"status.json": $v}}')"
+}
+
+status_json() {
+  kubectl -n "$1" get configmap holos-agent-status -o jsonpath='{.data.status\.json}'
+}
+
+step "registry $registry on 127.0.0.1:$port"
+for i in 1 2 3; do
+  docker rm -f "$registry" >/dev/null 2>&1 || true
+  docker run -d --name "$registry" -p "127.0.0.1:$port:5000" "$registry_image" >/dev/null && break
+  [[ $i -eq 3 ]] && exit 1
+  sleep 5
+done
+
+step "kind cluster $cluster"
+# Pull the node image first, with retries, so a slow mirror does not fail
+# kind create.
+node_image="$(sed -n 's/^ *image: //p' test/e2e/kind.yaml)"
+for i in 1 2 3; do
+  docker pull -q "$node_image" >/dev/null && break
+  [[ $i -eq 3 ]] && exit 1
+  sleep 10
+done
+kind delete cluster --name "$cluster" >/dev/null 2>&1 || true
+kind create cluster --name "$cluster" --config test/e2e/kind.yaml --kubeconfig "$KUBECONFIG" --wait 120s
+docker network connect kind "$registry" 2>/dev/null || true
+docker exec "$node" mkdir -p "/etc/containerd/certs.d/localhost:$port"
+printf '[host."http://%s:5000"]\n' "$registry" |
+  docker exec -i "$node" cp /dev/stdin "/etc/containerd/certs.d/localhost:$port/hosts.toml"
+
+step "build and push the agent"
+agent="localhost:$port/holos-agent"
+docker build -q -t "$agent:e2e" --build-arg VERSION=e2e . >/dev/null
+docker push -q "$agent:e2e" >/dev/null
+agent_ref="$(docker inspect --format '{{index .RepoDigests 0}}' "$agent:e2e")"
+echo "agent: $agent_ref"
+
+step "render the release's manifests as the release does"
+scripts/render-manifest "$agent_ref" >"$work/holos-agent.yaml"
+scripts/render-manifest "$agent_ref" holos-agent-rgd.yaml >"$work/holos-agent-rgd.yaml"
+cp deploy/holos-agent-stacks-rbac.yaml "$work/holos-agent-stacks-rbac.yaml"
+go run ./scripts/check-manifest "$work/holos-agent.yaml" "$work/holos-agent-stacks-rbac.yaml"
+go run ./scripts/check-rgd "$work/holos-agent.yaml" "$work/holos-agent-rgd.yaml"
+
+step "KRO $kro_version and the HolosAgent kind"
+helm install kro "$kro_chart" --version "$kro_version" \
+  --namespace kro-system --create-namespace --wait --timeout 180s
+kubectl apply -f "$work/holos-agent-rgd.yaml"
+eventually "KRO makes the HolosAgent CRD" 120 kubectl get crd holosagents.console.holos.run
+kubectl wait --for condition=established --timeout=60s crd/holosagents.console.holos.run
+
+step "the owner of $kro_ns and $plain_ns"
+# As on Holos, admin may write a HolosAgent.
+kubectl apply -f - <<'EOF'
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: holos-agent-admin
+  labels:
+    rbac.authorization.k8s.io/aggregate-to-admin: "true"
+rules:
+  - apiGroups: ["console.holos.run"]
+    resources: ["holosagents"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+EOF
+for ns in "$kro_ns" "$plain_ns"; do
+  kubectl create namespace "$ns"
+  kubectl -n "$ns" create rolebinding owner --clusterrole admin --user "$owner"
+done
+as_owner=(--as "$owner")
+eventually "admin aggregates the HolosAgent kind" 30 \
+  kubectl -n "$kro_ns" auth can-i create holosagents.console.holos.run "${as_owner[@]}"
+
+step "a HolosAgent expands into the agent"
+kubectl -n "$kro_ns" "${as_owner[@]}" apply -f - <<'EOF'
+apiVersion: console.holos.run/v1alpha1
+kind: HolosAgent
+metadata:
+  name: holos-agent
+EOF
+eventually "KRO makes the StatefulSet" 120 kubectl -n "$kro_ns" get statefulset holos-agent
+kubectl -n "$kro_ns" rollout status statefulset/holos-agent --timeout=180s
+kubectl -n "$kro_ns" get serviceaccount holos-agent >/dev/null
+equals "the RoleBinding's role" \
+  "$(kubectl -n "$kro_ns" get rolebinding holos-agent -o jsonpath='{.roleRef.kind}/{.roleRef.name}')" "ClusterRole/admin"
+equals "the RoleBinding's subjects" \
+  "$(kubectl -n "$kro_ns" get rolebinding holos-agent -o jsonpath='{.subjects}')" \
+  "[{\"kind\":\"ServiceAccount\",\"name\":\"holos-agent\",\"namespace\":\"$kro_ns\"}]"
+equals "the status ConfigMap's data" \
+  "$(kubectl -n "$kro_ns" get configmap holos-agent-status -o jsonpath='{.data}')" ""
+equals "the NetworkPolicy's policy types" \
+  "$(kubectl -n "$kro_ns" get networkpolicy holos-agent -o jsonpath='{.spec.policyTypes}')" '["Ingress","Egress"]'
+equals "the volume" "$(kubectl -n "$kro_ns" get pvc state-holos-agent-0 -o jsonpath='{.status.phase}')" "Bound"
+pvc_uid="$(kubectl -n "$kro_ns" get pvc state-holos-agent-0 -o jsonpath='{.metadata.uid}')"
+pod_spec="$(kubectl -n "$kro_ns" get pod holos-agent-0 -o json)"
+equals "the delivery mode" \
+  "$(jq -r '.spec.containers[0].env[] | select(.name == "HOLOS_AGENT_DELIVERY_MODE") | .value' <<<"$pod_spec")" "OverTheAir"
+equals "SSL_CERT_DIR with no caBundle" \
+  "$(jq -r '[.spec.containers[0].env[] | select(.name == "SSL_CERT_DIR")] | length' <<<"$pod_spec")" "0"
+equals "the CA volume with no caBundle" \
+  "$(jq -r '[.spec.volumes[] | select(.name == "ca")] | length' <<<"$pod_spec")" "0"
+equals "the token is mounted" "$(jq -r '.spec.automountServiceAccountToken' <<<"$pod_spec")" "true"
+eventually "the agent waits for a provisioning token" 60 \
+  sh -c "kubectl -n $kro_ns logs holos-agent-0 | grep -q 'Waiting for a provisioning token'"
+eventually "the HolosAgent is Running" 60 has_condition Running "True PodReady"
+eventually "the HolosAgent is Ready" 60 has_condition Ready "True AgentRunning"
+
+step "a second HolosAgent is refused"
+if out="$(kubectl -n "$kro_ns" "${as_owner[@]}" create -f - 2>&1 <<'EOF'
+apiVersion: console.holos.run/v1alpha1
+kind: HolosAgent
+metadata:
+  name: second
+EOF
+)"; then
+  fail "a second HolosAgent was admitted: $out"
+fi
+grep -q 'supported values: "holos-agent"' <<<"$out" || fail "a second HolosAgent was refused for another reason: $out"
+echo "refused: $out"
+
+step "the agent's conditions reach the HolosAgent"
+enrolled='{"conditions":[{"type":"Enrolled","status":"True","reason":"Provisioned","message":"enrolled"},{"type":"Running","status":"False","reason":"Spoofed","message":""},{"type":"Ready","status":"False","reason":"Spoofed","message":""},{"type":"ResourcesReady","status":"False","reason":"Spoofed","message":""}]}'
+write_status "$kro_ns" "$enrolled"
+eventually "the HolosAgent is Enrolled" 60 has_condition Enrolled "True Provisioned"
+equals "Running, which the agent may not write" "$(condition Running)" "True PodReady"
+equals "Ready, which the agent may not write" "$(condition Ready)" "True AgentRunning"
+equals "ResourcesReady, which the agent may not write" "$(condition ResourcesReady)" " "
+# KRO applies the ConfigMap again in each reconcile. A change to the spec
+# makes one, which ends when the conditions observe the new generation.
+kubectl -n "$kro_ns" "${as_owner[@]}" patch holosagent holos-agent --type merge -p '{"spec":{"publishRule":"false"}}'
+observed() {
+  local g
+  g="$(kubectl -n "$kro_ns" get holosagent holos-agent -o jsonpath='{.metadata.generation}')"
+  [[ "$(kubectl -n "$kro_ns" get holosagent holos-agent -o jsonpath='{.status.conditions[?(@.type=="Running")].observedGeneration}')" == "$g" ]]
+}
+eventually "KRO reconciles the new generation" 60 observed
+equals "the status KRO left" "$(status_json "$kro_ns")" "$enrolled"
+
+step "the spec sets the delivery mode, the publish rule and the CA"
+kubectl -n "$kro_ns" "${as_owner[@]}" create configmap corp-ca --from-literal=ca.crt=placeholder
+kubectl -n "$kro_ns" "${as_owner[@]}" patch holosagent holos-agent --type merge \
+  -p '{"spec":{"deliveryMode":"ChangeTicket","publishRule":"true","caBundle":"corp-ca"}}'
+eventually "the StatefulSet mounts the CA" 120 sh -c \
+  "kubectl -n $kro_ns get statefulset holos-agent -o jsonpath='{.spec.template.spec.volumes[?(@.name==\"ca\")].configMap.name}' | grep -qx corp-ca"
+kubectl -n "$kro_ns" rollout status statefulset/holos-agent --timeout=180s
+pod_spec="$(kubectl -n "$kro_ns" get pod holos-agent-0 -o json)"
+env_of() { jq -r --arg n "$1" '.spec.containers[0].env[] | select(.name == $n) | .value' <<<"$pod_spec"; }
+equals "the delivery mode" "$(env_of HOLOS_AGENT_DELIVERY_MODE)" "ChangeTicket"
+equals "the publish rule" "$(env_of HOLOS_AGENT_PUBLISH_RULE)" "true"
+equals "SSL_CERT_DIR" "$(env_of SSL_CERT_DIR)" "/etc/ssl/certs:/etc/holos-agent/ca"
+equals "the volume, kept" "$(kubectl -n "$kro_ns" get pvc state-holos-agent-0 -o jsonpath='{.metadata.uid}')" "$pvc_uid"
+equals "the status, kept" "$(status_json "$kro_ns")" "$enrolled"
+
+step "the agent's conditions are Unknown while it does not run"
+kubectl -n "$kro_ns" "${as_owner[@]}" patch holosagent holos-agent --type merge -p '{"spec":{"caBundle":"missing-ca"}}'
+eventually "the HolosAgent is not Running" 120 has_condition Running "False PodNotReady"
+eventually "Enrolled is Unknown" 60 has_condition Enrolled "Unknown AgentNotRunning"
+equals "Ready while the agent does not run" "$(condition Ready)" "False AgentNotRunning"
+# Parallel pod management replaces the pod that never started.
+kubectl -n "$kro_ns" "${as_owner[@]}" patch holosagent holos-agent --type merge -p '{"spec":{"caBundle":"corp-ca"}}'
+eventually "the StatefulSet mounts the CA again" 120 sh -c \
+  "kubectl -n $kro_ns get statefulset holos-agent -o jsonpath='{.spec.template.spec.volumes[?(@.name==\"ca\")].configMap.name}' | grep -qx corp-ca"
+kubectl -n "$kro_ns" rollout status statefulset/holos-agent --timeout=180s
+eventually "the HolosAgent is Running again" 60 has_condition Running "True PodReady"
+
+step "the agent's conditions are checked"
+write_status "$kro_ns" '{"conditions":[{"type":"Enrolled","status":"Yes"},{"type":"Replicating","status":"False","reason":7}]}'
+eventually "a malformed condition is left out" 60 has_condition Replicating "False "
+equals "Enrolled, whose status is not one" "$(condition Enrolled)" " "
+write_status "$kro_ns" '[1, 2]'
+eventually "a value that is not an object gives no conditions" 60 has_condition Replicating " "
+
+step "deleting the HolosAgent deletes the agent and its volume"
+kubectl -n "$kro_ns" "${as_owner[@]}" delete holosagent holos-agent --timeout=120s
+kubectl -n "$kro_ns" wait --for=delete pvc/state-holos-agent-0 --timeout=120s
+for obj in serviceaccount/holos-agent rolebinding/holos-agent configmap/holos-agent-status \
+  networkpolicy/holos-agent statefulset/holos-agent; do
+  eventually "$obj is deleted" 60 sh -c "! kubectl -n $kro_ns get $obj"
+done
+
+step "kubectl apply -n of holos-agent.yaml, as an owner with admin alone"
+kubectl -n "$plain_ns" "${as_owner[@]}" apply -f "$work/holos-agent.yaml"
+kubectl -n "$plain_ns" rollout status statefulset/holos-agent --timeout=180s
+equals "the volume" "$(kubectl -n "$plain_ns" get pvc state-holos-agent-0 -o jsonpath='{.status.phase}')" "Bound"
+write_status "$plain_ns" "$enrolled"
+kubectl -n "$plain_ns" "${as_owner[@]}" apply -f "$work/holos-agent.yaml"
+equals "the status, kept" "$(status_json "$plain_ns")" "$enrolled"
+
+step "kubectl apply -n of holos-agent-stacks-rbac.yaml, as an owner who reads Stacks"
+if out="$(kubectl -n "$plain_ns" "${as_owner[@]}" apply -f "$work/holos-agent-stacks-rbac.yaml" 2>&1)"; then
+  fail "an owner who does not read Stacks granted reading them: $out"
+fi
+# Where admin does not read Stacks, the owner reads them by a Role of their
+# own, so they may grant the agent the Role holos-agent-stacks. kubectl
+# create role refuses a resource the cluster does not serve.
+kubectl -n "$plain_ns" apply -f - <<'EOF'
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: stacks-reader
+rules:
+  - apiGroups: ["api.holos.run"]
+    resources: ["stacks"]
+    verbs: ["get", "list", "watch"]
+EOF
+kubectl -n "$plain_ns" create rolebinding stacks-reader --role stacks-reader --user "$owner"
+kubectl -n "$plain_ns" "${as_owner[@]}" apply -f "$work/holos-agent-stacks-rbac.yaml"
+# kubectl auth can-i cannot ask about a resource the cluster does not serve.
+allowed="$(kubectl create -o jsonpath='{.status.allowed}' -f - <<EOF
+apiVersion: authorization.k8s.io/v1
+kind: SubjectAccessReview
+spec:
+  user: system:serviceaccount:$plain_ns:holos-agent
+  groups: ["system:serviceaccounts", "system:serviceaccounts:$plain_ns", "system:authenticated"]
+  resourceAttributes:
+    namespace: $plain_ns
+    verb: list
+    group: api.holos.run
+    resource: stacks
+EOF
+)"
+equals "the agent reads Stacks" "$allowed" "true"
+
+echo "PASS"

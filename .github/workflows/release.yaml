@@ -24,7 +24,8 @@ jobs:
             exit 1
           fi
 
-  # The tests, the manifest check and the image build, on the tagged commit.
+  # The tests, the manifest checks, the end-to-end test and the image build,
+  # on the tagged commit.
   # Nothing is pushed, signed or released unless they pass.
   ci:
     needs: on-main
@@ -32,9 +33,10 @@ jobs:
 
   # Builds the image for amd64 and arm64, pushes it to GHCR with an SBOM and
   # provenance attached, signs its digest keyless with cosign, and releases
-  # holos-agent.yaml with the image pinned by that digest. The tags drop the
-  # v: tag v0.1.0 gives :0.1.0 and :0.1. The manifest names the digest, never
-  # a tag, so a tag that moves cannot change what an installed agent runs.
+  # holos-agent.yaml and holos-agent-rgd.yaml with the image pinned by that
+  # digest, and holos-agent-stacks-rbac.yaml. The tags drop the v: tag v0.1.0 gives :0.1.0 and :0.1. The
+  # manifests name the digest, never a tag, so a tag that moves cannot change
+  # what an installed agent runs.
   release:
     needs: ci
     runs-on: ubuntu-latest
@@ -93,13 +95,16 @@ jobs:
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
         run: cosign sign --yes "${IMAGE}@${DIGEST}"
-      - name: Render holos-agent.yaml
+      - name: Render the manifests
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
         run: |
           mkdir -p dist
           scripts/render-manifest "${IMAGE}@${DIGEST}" > dist/holos-agent.yaml
-          go run ./scripts/check-manifest dist/holos-agent.yaml
+          scripts/render-manifest "${IMAGE}@${DIGEST}" holos-agent-rgd.yaml > dist/holos-agent-rgd.yaml
+          cp deploy/holos-agent-stacks-rbac.yaml dist/
+          go run ./scripts/check-manifest dist/holos-agent.yaml dist/holos-agent-stacks-rbac.yaml
+          go run ./scripts/check-rgd dist/holos-agent.yaml dist/holos-agent-rgd.yaml
       - name: Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -109,11 +114,20 @@ jobs:
           cat > dist/notes.md <<NOTES
           Image: \`${IMAGE}@${DIGEST}\`
 
-          Install it in the namespace of a project you claimed:
+          On Holos, add a HolosAgent to the namespace of a project you
+          claimed. Elsewhere, read holos-agent.yaml, then apply it to the
+          namespace:
 
           \`\`\`
-          kubectl apply -n <namespace> -f https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/holos-agent.yaml
+          curl -fsSLO https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/holos-agent.yaml
+          kubectl apply -n <namespace> -f holos-agent.yaml
           \`\`\`
+
+          On a cluster whose admin does not read the Holos API's Stacks,
+          apply holos-agent-stacks-rbac.yaml too, if you read them there.
+
+          holos-agent-rgd.yaml is the ResourceGraphDefinition of the
+          HolosAgent kind, for a cluster that runs KRO v0.10.0 or later.
 
           Verify the image's signature:
 
@@ -125,6 +139,6 @@ jobs:
           NOTES
           prerelease=()
           if [[ "$TAG" == *-* ]]; then prerelease=(--prerelease); fi
-          gh release create "$TAG" dist/holos-agent.yaml \
+          gh release create "$TAG" dist/holos-agent.yaml dist/holos-agent-stacks-rbac.yaml dist/holos-agent-rgd.yaml \
             --verify-tag --title "$TAG" --notes-file dist/notes.md "${prerelease[@]}"
           echo "Released ${IMAGE}@${DIGEST}" >> "$GITHUB_STEP_SUMMARY"

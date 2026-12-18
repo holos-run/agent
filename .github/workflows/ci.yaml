@@ -31,11 +31,16 @@ jobs:
       - run: go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.13.2
       - run: golangci-lint run ./...
 
-  # The release's holos-agent.yaml, rendered with a dummy digest as the
-  # release renders it with the real one. A product engineer applies it with
-  # only the rights of their namespace, so check-manifest fails on a
-  # cluster-scoped kind, a metadata.namespace, or an image not pinned by
-  # digest. kubeconform checks each object against the Kubernetes schemas.
+  # The release's manifests, rendered with a dummy digest as the release
+  # renders them with the real one. A product engineer applies
+  # holos-agent.yaml and holos-agent-stacks-rbac.yaml with only the rights of
+  # their namespace, so check-manifest fails on any object but each file's
+  # own, a cluster-scoped kind, a metadata.namespace, an image not pinned by
+  # digest, a binding beyond admin and reading Stacks in the namespace, or
+  # egress beyond DNS and TCP 443 and 6443. check-rgd fails unless a
+  # HolosAgent expands into the objects of holos-agent.yaml and writes the
+  # conditions it should. kubeconform checks each object of the plain YAML
+  # against the Kubernetes schemas.
   manifest:
     runs-on: ubuntu-latest
     steps:
@@ -46,10 +51,31 @@ jobs:
       - name: Render with a dummy digest
         run: |
           mkdir -p dist
-          scripts/render-manifest "ghcr.io/holos-run/agent@sha256:$(printf '0%.0s' {1..64})" > dist/holos-agent.yaml
-      - run: go run ./scripts/check-manifest dist/holos-agent.yaml
+          image="ghcr.io/holos-run/agent@sha256:$(printf '0%.0s' {1..64})"
+          scripts/render-manifest "$image" > dist/holos-agent.yaml
+          scripts/render-manifest "$image" holos-agent-rgd.yaml > dist/holos-agent-rgd.yaml
+          cp deploy/holos-agent-stacks-rbac.yaml dist/
+      - run: go run ./scripts/check-manifest dist/holos-agent.yaml dist/holos-agent-stacks-rbac.yaml
+      - run: go run ./scripts/check-rgd dist/holos-agent.yaml dist/holos-agent-rgd.yaml
       - name: kubeconform
-        run: go run github.com/yannh/kubeconform/cmd/kubeconform@v0.7.0 -strict -summary dist/holos-agent.yaml
+        run: go run github.com/yannh/kubeconform/cmd/kubeconform@v0.7.0 -strict -summary dist/holos-agent.yaml dist/holos-agent-stacks-rbac.yaml
+
+  # The manifests on a kind cluster with KRO at the version Holos pins:
+  # test/e2e/run.sh builds the image from this commit and checks what a
+  # HolosAgent and kubectl apply -n of holos-agent.yaml make.
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+      # The version is pinned, so a new release of kind cannot fail a build
+      # that passed before. kubectl, helm, jq and docker come with the
+      # runner.
+      - run: go install sigs.k8s.io/kind@v0.33.0
+      - run: test/e2e/run.sh
 
   # The image builds for both platforms the release builds. Nothing is
   # pushed.

@@ -1,0 +1,273 @@
+# The Holos agent as a KRO kind, HolosAgent (console.holos.run/v1alpha1).
+#
+# A platform engineer applies this ResourceGraphDefinition once, on a cluster
+# that runs KRO v0.10.0 or later. KRO then serves the kind, and a product
+# engineer adds one HolosAgent to the namespace of a project they claimed:
+#
+#   apiVersion: console.holos.run/v1alpha1
+#   kind: HolosAgent
+#   metadata:
+#     name: holos-agent
+#   spec:
+#     deliveryMode: OverTheAir  # or ChangeTicket
+#     publishRule: ""           # a CEL expression over what the agent publishes
+#     caBundle: ""              # a ConfigMap of PEM certificates to trust
+#
+# Every field of the spec is optional. KRO expands the instance, in its own
+# namespace, into the objects of the release's holos-agent.yaml: the
+# ServiceAccount, the RoleBinding to admin, the empty status ConfigMap, the
+# NetworkPolicy and the StatefulSet, with the image pinned by digest.
+# scripts/check-rgd checks that an instance with the default spec expands
+# into exactly those objects, what each field of the spec changes, and the
+# conditions the status expressions write.
+#
+# One HolosAgent in a namespace: its name must be holos-agent, so the API
+# server refuses a second one as a name that exists. Its children have fixed
+# names too.
+#
+# This file is the source of the release's holos-agent-rgd.yaml.
+# scripts/render-manifest replaces the image with the release's digest.
+---
+apiVersion: kro.run/v1alpha1
+kind: ResourceGraphDefinition
+metadata:
+  name: holos-agent
+  labels:
+    app.kubernetes.io/name: holos-agent
+    app.kubernetes.io/part-of: holos
+spec:
+  schema:
+    apiVersion: v1alpha1
+    kind: HolosAgent
+    group: console.holos.run
+    plural: holosagents
+    scope: Namespaced
+    metadata:
+      validation:
+        name: enum=holos-agent
+    spec:
+      # How changes reach the site. The agent reports it as the fact
+      # delivery_mode.
+      deliveryMode: string | default=OverTheAir enum=OverTheAir,ChangeTicket
+      # A CEL expression over what the agent's own code publishes. Empty
+      # publishes all of it.
+      publishRule: string | default="" maxLength=4096
+      # The name of a ConfigMap in the namespace whose PEM certificates the
+      # agent trusts beside the system's, such as a TLS proxy's CA: a DNS
+      # subdomain, as a ConfigMap's name is.
+      caBundle: string | default="" maxLength=253 pattern=^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$
+    status:
+      # Declaring conditions replaces KRO's own, so the definition writes
+      # three kinds:
+      #
+      # Running, read first, from the StatefulSet: the status ConfigMap says
+      # nothing while its writer is not running, so the agent's own
+      # conditions are Unknown then.
+      #
+      # Ready, True when KRO's own InstanceManaged, GraphResolved and
+      # ResourcesReady are, which make KRO's Ready, and the agent is Running.
+      # KRO's Ready cannot be read where an author declares Ready, so Ready is
+      # made from the three it is made of.
+      #
+      # The agent's own: the conditions list of the JSON object under
+      # status.json in the ConfigMap holos-agent-status. An entry is left out
+      # unless it is an object with a type, a string not already in the list
+      # and none of Running, Ready, InstanceManaged, GraphResolved and
+      # ResourcesReady, and a status of True, False or Unknown. A reason or a
+      # message that is not a string is left out. A value that is not an
+      # object, or a conditions field that is not a list, gives no
+      # conditions. A value that is not JSON fails the expression: KRO then
+      # sets the instance's state to ERROR and keeps the agent's last
+      # conditions, while Running and Ready stay current.
+      conditions:
+        - >-
+          ${cel.bind(running, statefulSet.status.?readyReplicas.orValue(0) == 1,
+            runtime.newCondition({
+              type: 'Running',
+              status: running ? 'True' : 'False',
+              reason: running ? 'PodReady' : 'PodNotReady',
+              message: running ? 'the agent pod is ready' : 'the agent pod is not ready: it is not scheduled, starting, failing or evicted'
+            }))}
+        - >-
+          ${cel.bind(running, statefulSet.status.?readyReplicas.orValue(0) == 1,
+            cel.bind(pending, [
+                runtime.condition(schema, 'InstanceManaged'),
+                runtime.condition(schema, 'GraphResolved'),
+                runtime.condition(schema, 'ResourcesReady')
+              ].filter(c, c.status != 'True'),
+              runtime.newCondition({
+                type: 'Ready',
+                status: size(pending) > 0 ? (pending[0].status == 'False' ? 'False' : 'Unknown') : (running ? 'True' : 'False'),
+                reason: size(pending) > 0 ? (pending[0].reason != '' ? pending[0].reason : 'Reconciling') : (running ? 'AgentRunning' : 'AgentNotRunning'),
+                message: size(pending) > 0 ? pending[0].type + ': ' + pending[0].message : (running ? 'the agent is running' : 'the agent pod is not ready')
+              })))}
+        - >-
+          ${cel.bind(running, statefulSet.status.?readyReplicas.orValue(0) == 1,
+            cel.bind(raw, statusConfigMap.?data[?'status.json'].orValue(''),
+            cel.bind(doc, json.unmarshal(raw == '' ? '{}' : raw),
+            cel.bind(items, type(doc) == type({}) && 'conditions' in doc && type(doc.conditions) == type([]) ? doc.conditions : [],
+            cel.bind(valid, items.filter(c,
+                type(c) == type({})
+                && 'type' in c && type(c.type) == type('') && c.type != ''
+                && !(c.type in ['Running', 'Ready', 'InstanceManaged', 'GraphResolved', 'ResourcesReady'])
+                && 'status' in c && c.status in ['True', 'False', 'Unknown']),
+              valid.transformList(i, c, !valid.exists(j, d, j < i && d.type == c.type),
+                runtime.newCondition({
+                  type: c.type,
+                  status: running ? c.status : 'Unknown',
+                  reason: running ? ('reason' in c && type(c.reason) == type('') ? c.reason : '') : 'AgentNotRunning',
+                  message: 'message' in c && type(c.message) == type('') ? c.message : ''
+                })))))))}
+  resources:
+    - id: serviceAccount
+      template:
+        apiVersion: v1
+        kind: ServiceAccount
+        metadata:
+          name: holos-agent
+          labels:
+            app.kubernetes.io/name: holos-agent
+            app.kubernetes.io/part-of: holos
+    - id: roleBinding
+      template:
+        apiVersion: rbac.authorization.k8s.io/v1
+        kind: RoleBinding
+        metadata:
+          name: holos-agent
+          labels:
+            app.kubernetes.io/name: holos-agent
+            app.kubernetes.io/part-of: holos
+        roleRef:
+          apiGroup: rbac.authorization.k8s.io
+          kind: ClusterRole
+          name: admin
+        subjects:
+          - kind: ServiceAccount
+            name: holos-agent
+            namespace: ${schema.metadata.namespace}
+    - id: statusConfigMap
+      # No data: KRO applies it with server-side apply, so it owns no data
+      # and leaves what the agent writes.
+      template:
+        apiVersion: v1
+        kind: ConfigMap
+        metadata:
+          name: holos-agent-status
+          labels:
+            app.kubernetes.io/name: holos-agent
+            app.kubernetes.io/part-of: holos
+    - id: networkPolicy
+      template:
+        apiVersion: networking.k8s.io/v1
+        kind: NetworkPolicy
+        metadata:
+          name: holos-agent
+          labels:
+            app.kubernetes.io/name: holos-agent
+            app.kubernetes.io/part-of: holos
+        spec:
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: holos-agent
+          policyTypes:
+            - Ingress
+            - Egress
+          egress:
+            - ports:
+                - protocol: UDP
+                  port: 53
+                - protocol: TCP
+                  port: 53
+            - ports:
+                - protocol: TCP
+                  port: 443
+                - protocol: TCP
+                  port: 6443
+    - id: statefulSet
+      template:
+        apiVersion: apps/v1
+        kind: StatefulSet
+        metadata:
+          name: holos-agent
+          labels:
+            app.kubernetes.io/name: holos-agent
+            app.kubernetes.io/part-of: holos
+        spec:
+          replicas: 1
+          serviceName: holos-agent
+          podManagementPolicy: Parallel
+          selector:
+            matchLabels:
+              app.kubernetes.io/name: holos-agent
+          persistentVolumeClaimRetentionPolicy:
+            whenDeleted: Delete
+            whenScaled: Retain
+          template:
+            metadata:
+              labels:
+                app.kubernetes.io/name: holos-agent
+                app.kubernetes.io/part-of: holos
+            spec:
+              serviceAccountName: holos-agent
+              automountServiceAccountToken: true
+              securityContext:
+                runAsNonRoot: true
+                runAsUser: 65532
+                runAsGroup: 65532
+                fsGroup: 65532
+                fsGroupChangePolicy: OnRootMismatch
+                seccompProfile:
+                  type: RuntimeDefault
+              containers:
+                - name: agent
+                  image: HOLOS_AGENT_IMAGE
+                  # The lists below are expressions, since KRO v0.10.0 cannot
+                  # leave out one item of a list otherwise. With no caBundle
+                  # they are the lists of holos-agent.yaml.
+                  env: |-
+                    ${[
+                      {'name': 'HOLOS_AGENT_CONFIG_DIR', 'value': '/var/lib/holos-agent'},
+                      {'name': 'HOLOS_AGENT_NAMESPACE', 'valueFrom': {'fieldRef': {'fieldPath': 'metadata.namespace'}}},
+                      {'name': 'HOLOS_AGENT_ORGANIZATION', 'value': ''},
+                      {'name': 'HOLOS_AGENT_PROJECT', 'value': ''},
+                      {'name': 'HOLOS_AGENT_DELIVERY_MODE', 'value': schema.spec.deliveryMode},
+                      {'name': 'HOLOS_AGENT_PUBLISH_RULE', 'value': schema.spec.publishRule}
+                    ] + (schema.spec.caBundle == '' ? [] : [
+                      {'name': 'SSL_CERT_DIR', 'value': '/etc/ssl/certs:/etc/holos-agent/ca'}
+                    ])}
+                  resources:
+                    requests:
+                      cpu: 10m
+                      memory: 64Mi
+                    limits:
+                      memory: 512Mi
+                  securityContext:
+                    allowPrivilegeEscalation: false
+                    readOnlyRootFilesystem: true
+                    capabilities:
+                      drop: ["ALL"]
+                  volumeMounts: |-
+                    ${[
+                      {'name': 'state', 'mountPath': '/var/lib/holos-agent', 'subPath': 'config'},
+                      {'name': 'state', 'mountPath': '/var/lib/choria/machine-room', 'subPath': 'data'},
+                      {'name': 'tmp', 'mountPath': '/tmp'}
+                    ] + (schema.spec.caBundle == '' ? [] : [
+                      {'name': 'ca', 'mountPath': '/etc/holos-agent/ca', 'readOnly': true}
+                    ])}
+              volumes: |-
+                ${[
+                  {'name': 'tmp', 'emptyDir': {}}
+                ] + (schema.spec.caBundle == '' ? [] : [
+                  {'name': 'ca', 'configMap': {'name': schema.spec.caBundle}}
+                ])}
+          volumeClaimTemplates:
+            - metadata:
+                name: state
+                labels:
+                  app.kubernetes.io/name: holos-agent
+                  app.kubernetes.io/part-of: holos
+              spec:
+                accessModes: ["ReadWriteOnce"]
+                resources:
+                  requests:
+                    storage: 1Gi

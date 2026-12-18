@@ -22,9 +22,54 @@ func render(t *testing.T) string {
 	return string(out)
 }
 
+var (
+	agent  = files["holos-agent.yaml"]
+	stacks = files["holos-agent-stacks-rbac.yaml"]
+)
+
 func TestRelease(t *testing.T) {
-	if err := check(strings.NewReader(render(t))); err != nil {
+	if err := check(strings.NewReader(render(t)), agent); err != nil {
 		t.Fatalf("the rendered manifest fails its check:\n%v", err)
+	}
+	if err := checkFile("../../deploy/holos-agent-stacks-rbac.yaml", stacks); err != nil {
+		t.Fatalf("holos-agent-stacks-rbac.yaml fails its check:\n%v", err)
+	}
+}
+
+func TestStacksRefuses(t *testing.T) {
+	b, err := os.ReadFile("../../deploy/holos-agent-stacks-rbac.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := string(b)
+	tests := []struct {
+		name string
+		edit func(string) string
+		want string
+	}{
+		{
+			name: "stacks role writes",
+			edit: replace(`verbs: ["get", "list", "watch"]`, `verbs: ["get", "list", "watch", "update"]`),
+			want: "get, list and watch on stacks.api.holos.run alone",
+		},
+		{
+			name: "binds admin",
+			edit: replace("  kind: Role\n  name: holos-agent-stacks", "  kind: ClusterRole\n  name: admin"),
+			want: "must bind the Role holos-agent-stacks",
+		},
+		{
+			name: "agent objects",
+			edit: add("---\napiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: holos-agent\n"),
+			want: "not one of the objects of this file",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := check(strings.NewReader(tt.edit(base)), stacks)
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("want an error with %q, got %v", tt.want, err)
+			}
+		})
 	}
 }
 
@@ -33,7 +78,7 @@ func TestTemplateIsNotPinned(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := check(strings.NewReader(string(b))); err == nil || !strings.Contains(err.Error(), "not pinned by digest") {
+	if err := check(strings.NewReader(string(b)), agent); err == nil || !strings.Contains(err.Error(), "not pinned by digest") {
 		t.Fatalf("want an error for the template's placeholder image, got %v", err)
 	}
 }
@@ -69,12 +114,12 @@ func TestRefuses(t *testing.T) {
 		{
 			name: "other kind",
 			edit: add("---\napiVersion: v1\nkind: Service\nmetadata:\n  name: x\n"),
-			want: "not one of the kinds",
+			want: "not one of the objects of this file",
 		},
 		{
 			name: "second StatefulSet",
 			edit: func(s string) string { return s + s[strings.Index(s, "---\napiVersion: apps/v1"):] },
-			want: "want one StatefulSet, found 2",
+			want: "want one StatefulSet holos-agent, found 2",
 		},
 		{
 			name: "root allowed",
@@ -112,6 +157,60 @@ func TestRefuses(t *testing.T) {
 			want: "hostPath",
 		},
 		{
+			name: "no token",
+			edit: replace("automountServiceAccountToken: true", "automountServiceAccountToken: false"),
+			want: "automountServiceAccountToken",
+		},
+		{
+			name: "cluster-admin",
+			edit: replace("  kind: ClusterRole\n  name: admin", "  kind: ClusterRole\n  name: cluster-admin"),
+			want: "must bind the ClusterRole admin",
+		},
+		{
+			name: "second subject",
+			edit: replace("roleRef:\n  apiGroup: rbac.authorization.k8s.io\n  kind: ClusterRole\n  name: admin\nsubjects:\n", "roleRef:\n  apiGroup: rbac.authorization.k8s.io\n  kind: ClusterRole\n  name: admin\nsubjects:\n  - kind: ServiceAccount\n    name: default\n"),
+			want: "ServiceAccount holos-agent of its own namespace alone",
+		},
+		{
+			name: "subject in another namespace",
+			edit: replace("  name: admin\nsubjects:\n  - kind: ServiceAccount\n    name: holos-agent\n", "  name: admin\nsubjects:\n  - kind: ServiceAccount\n    name: holos-agent\n    namespace: kube-system\n"),
+			want: "ServiceAccount holos-agent of its own namespace alone",
+		},
+		{
+			name: "status data",
+			edit: replace("  name: holos-agent-status\n  labels:\n    app.kubernetes.io/name: holos-agent\n    app.kubernetes.io/part-of: holos\n", "  name: holos-agent-status\n  labels:\n    app.kubernetes.io/name: holos-agent\n    app.kubernetes.io/part-of: holos\ndata:\n  status.json: '{}'\n"),
+			want: "must hold no data",
+		},
+		{
+			name: "no network policy",
+			edit: func(s string) string {
+				start := strings.Index(s, "apiVersion: networking.k8s.io/v1")
+				end := strings.Index(s, "apiVersion: apps/v1")
+				return s[:start] + s[end:]
+			},
+			want: "want one NetworkPolicy holos-agent, found 0",
+		},
+		{
+			name: "ingress",
+			edit: replace("  egress:\n", "  ingress:\n    - {}\n  egress:\n"),
+			want: "must allow no ingress",
+		},
+		{
+			name: "egress port",
+			edit: replace("          port: 6443", "          port: 80"),
+			want: "allows TCP/80",
+		},
+		{
+			name: "egress every port",
+			edit: replace("  egress:\n", "  egress:\n    - to:\n        - ipBlock:\n            cidr: 0.0.0.0/0\n"),
+			want: "allows every port",
+		},
+		{
+			name: "selects another pod",
+			edit: replace("  podSelector:\n    matchLabels:\n      app.kubernetes.io/name: holos-agent", "  podSelector:\n    matchLabels:\n      app.kubernetes.io/name: other"),
+			want: "does not select the agent's pod",
+		},
+		{
 			name: "volume kept",
 			edit: func(s string) string { return strings.Replace(s, "whenDeleted: Delete", "whenDeleted: Retain", 1) },
 			want: "whenDeleted",
@@ -119,7 +218,7 @@ func TestRefuses(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := check(strings.NewReader(tt.edit(base)))
+			err := check(strings.NewReader(tt.edit(base)), agent)
 			if err == nil || !strings.Contains(err.Error(), tt.want) {
 				t.Fatalf("want an error with %q, got %v", tt.want, err)
 			}

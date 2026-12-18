@@ -1,25 +1,35 @@
 #!/usr/bin/env bash
-# render-manifest writes the release's holos-agent.yaml to stdout: the
-# template deploy/holos-agent.yaml with the image pinned by digest.
+# render-manifest writes one of the release's manifests to stdout: a template
+# in deploy/ with the image pinned by digest.
 #
 #   scripts/render-manifest ghcr.io/holos-run/agent@sha256:<64 hex> > holos-agent.yaml
+#   scripts/render-manifest ghcr.io/holos-run/agent@sha256:<64 hex> holos-agent-rgd.yaml > holos-agent-rgd.yaml
 #
-# It refuses an image that is not pinned by digest, so a release cannot ship
-# a manifest that follows a tag.
+# The template is deploy/holos-agent.yaml, the plain YAML, unless a second
+# argument names another file in deploy/. It refuses an image that is not
+# pinned by digest, so a release cannot ship a manifest that follows a tag.
 set -euo pipefail
 
-if [[ $# -ne 1 ]]; then
-  echo "usage: $0 <image>@sha256:<digest>" >&2
+if [[ $# -lt 1 || $# -gt 2 ]]; then
+  echo "usage: $0 <image>@sha256:<digest> [holos-agent.yaml|holos-agent-rgd.yaml]" >&2
   exit 2
 fi
 image="$1"
+name="${2:-holos-agent.yaml}"
 if [[ ! "$image" =~ ^[a-z0-9.:/_-]+@sha256:[0-9a-f]{64}$ ]]; then
   echo "render-manifest: $image is not pinned by digest: want <image>@sha256:<64 hex>" >&2
   exit 2
 fi
+case "$name" in
+  holos-agent.yaml | holos-agent-rgd.yaml) ;;
+  *)
+    echo "render-manifest: $name is not a template: want holos-agent.yaml or holos-agent-rgd.yaml" >&2
+    exit 2
+    ;;
+esac
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-template="$root/deploy/holos-agent.yaml"
+template="$root/deploy/$name"
 if [[ "$(grep -c 'HOLOS_AGENT_IMAGE' "$template")" -ne 1 ]]; then
   echo "render-manifest: $template must name HOLOS_AGENT_IMAGE once" >&2
   exit 1

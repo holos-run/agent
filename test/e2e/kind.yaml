@@ -1,0 +1,16 @@
+# The kind cluster of the end-to-end test. The node image is kind v0.33.0's
+# default, pulled from mirror.gcr.io, Google's mirror of Docker Hub, by the
+# same digest, so CI does not hit Docker Hub's pull limits.
+#
+# The node reads registry hosts from /etc/containerd/certs.d, where run.sh
+# points localhost:5001 at the test's registry. The image the test builds is
+# pulled from there by digest, as a release's is.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+containerdConfigPatches:
+  - |-
+    [plugins."io.containerd.grpc.v1.cri".registry]
+      config_path = "/etc/containerd/certs.d"
+nodes:
+  - role: control-plane
+    image: mirror.gcr.io/kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
