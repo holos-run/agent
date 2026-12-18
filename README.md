@@ -201,9 +201,12 @@ answer. Otherwise it starts again, moves the identity aside as Machine
 Room's reset command would remove it: the configuration, the site's NATS key
 and credentials, the broker's certificates, the facts, the autonomous agents
 and Machine Room's data. Then it enrolls with the token, with a new key. If
-the token expires before Machine Room enrolled with it, the agent puts the
-identity back and runs it; once the uplink accepts the new identity, it
-deletes the one moved aside. That is the one remedy for a revoked, expired
+the uplink has not accepted the new identity by the token's expiry, or 15
+minutes after the agent wrote the token if sooner, the agent puts the
+identity back, runs it, and does not try that token again; once the uplink
+accepts the new identity, it deletes the one moved aside. Only an identity
+the uplink accepted is moved aside: a site still enrolling discards what it
+has for the new token. That is the one remedy for a revoked, expired
 or half enrolled agent: issue a token in the console and apply its Secret.
 An expired token does not move an identity aside.
 
@@ -215,7 +218,7 @@ while it does not, with its reason and a remedy:
 | `ProvisioningTokenMissing` | No identity and no Secret. | Apply the Secret the project's install URL serves. |
 | `ProvisioningTokenInvalid` | The Secret lacks a key, its token does not parse or names no enroll address, or the site used it already. | Issue a new token and apply its Secret. |
 | `ProvisioningTokenExpired` | The token expired before the agent used it. | Issue a new token and apply its Secret. |
-| `ProvisioningFailed` | The token expired before Machine Room enrolled with it. The hub does not tell the site why it refused it. A site that had an identity runs it again. | Read the token's state in the console, which has the reason, then issue a new token. |
+| `ProvisioningFailed` | The token expired before Machine Room enrolled with it. The hub does not tell the site why it refused it. A site that had an identity runs it again, also when the uplink has not accepted the new identity within 15 minutes. | Read the token's state in the console, which has the reason, then issue a new token. |
 | `UplinkUnreachable` | The enroll address or the uplink did not answer: no name, no route, or no answer. | Allow DNS and TCP 443 out to the Holos endpoints. |
 | `CAUntrusted` | The enroll address or the uplink has a TLS certificate from a CA the agent does not trust, such as a TLS proxy's. | Set the `HolosAgent`'s `caBundle` to the proxy's CA. |
 | `CertificateInvalid` | The TLS certificate is not for the name the agent connected to, or not valid at the agent's time. | Check the pod's clock, and that no proxy presents its own certificate for the Holos names. |

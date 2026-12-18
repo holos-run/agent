@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"time"
 
 	"github.com/holos-run/agent/internal/layout"
 )
@@ -35,23 +36,48 @@ type State struct {
 	// with this token: the agent moves any older identity aside before it
 	// records a new token here.
 	Enrolling string `json:"enrolling,omitempty"`
+	// Started is when the agent wrote the enrolling token. An enrollment
+	// over an identity moved aside gives up at MaxEnrollTime after it.
+	Started time.Time `json:"started,omitzero"`
 	// Used are the ids of tokens the site enrolled with, oldest first. A
 	// token whose id is here is never enrolled with again.
 	Used []string `json:"used,omitempty"`
+	// Failed are the ids of tokens whose enrollment over an identity the
+	// agent gave up, oldest first. The agent does not try them again.
+	Failed []string `json:"failed,omitempty"`
 }
 
 // IsUsed reports whether the site enrolled with the token id already.
 func (s State) IsUsed(id string) bool { return slices.Contains(s.Used, id) }
 
+// IsSpent reports whether the site enrolled with the token id, or gave up
+// enrolling with it.
+func (s State) IsSpent(id string) bool { return s.IsUsed(id) || slices.Contains(s.Failed, id) }
+
 // markUsed records id as used and clears Enrolling.
 func (s *State) markUsed(id string) {
-	if !s.IsUsed(id) {
-		s.Used = append(s.Used, id)
-	}
-	if n := len(s.Used); n > maxUsed {
-		s.Used = s.Used[n-maxUsed:]
+	s.Used = appendCapped(s.Used, id)
+	s.Enrolling = ""
+	s.Started = time.Time{}
+}
+
+// markFailed records the enrolling token as given up and clears Enrolling.
+func (s *State) markFailed() {
+	if s.Enrolling != "" {
+		s.Failed = appendCapped(s.Failed, s.Enrolling)
 	}
 	s.Enrolling = ""
+	s.Started = time.Time{}
+}
+
+func appendCapped(ids []string, id string) []string {
+	if !slices.Contains(ids, id) {
+		ids = append(ids, id)
+	}
+	if n := len(ids); n > maxUsed {
+		ids = ids[n-maxUsed:]
+	}
+	return ids
 }
 
 // volume is the agent's volume: Machine Room's configuration directory and
@@ -138,22 +164,37 @@ func (v volume) sweep() error {
 			return err
 		}
 	}
-	return nil
+	// The data directory's move is committed by the configuration
+	// directory's, which follows it: without that, the data goes back.
+	backup, err := v.hasBackup()
+	if err != nil || backup {
+		return err
+	}
+	dataBackup := filepath.Join(v.data, backupName)
+	names, err := entries(dataBackup)
+	if err != nil {
+		return err
+	}
+	if err := move(dataBackup, v.data, names); err != nil {
+		return err
+	}
+	return removeAll(dataBackup)
 }
 
 // moveAside moves the site's identity, as Machine Room's reset command
 // removes it, and the data directory's contents to the backup directories,
-// and removes the provisioning token. The configuration directory's move
-// is committed first; the data directory's follows it.
+// and removes the provisioning token. The data directory goes first; the
+// configuration directory's move, last, commits both: until it is made,
+// sweep puts the data back.
 func (v volume) moveAside() error {
-	if err := moveToBackup(v.config, layout.Reset); err != nil {
-		return err
-	}
 	names, err := dataEntries(v.data)
 	if err != nil {
 		return err
 	}
 	if err := moveToBackup(v.data, names); err != nil {
+		return err
+	}
+	if err := moveToBackup(v.config, layout.Reset); err != nil {
 		return err
 	}
 	return removeAll(v.path(layout.TokenFile))
@@ -177,10 +218,15 @@ func moveToBackup(dir string, names []string) error {
 }
 
 // restore puts the previous identity back, over what a failed enrollment
-// left. Each file replaces its namesake, so a restore stopped half way can
-// run again. The configuration file goes back last, so the directory holds
-// an identity only once every file of it is back.
+// left. The failed identity's configuration file goes first, so the
+// directory holds no identity until the previous one is back. Each file
+// replaces its namesake, so a restore stopped half way can run again. The
+// configuration file goes back last, so the directory holds an identity
+// only once every file of it is back.
 func (v volume) restore() error {
+	if err := removeAll(v.path(layout.ConfigFile)); err != nil {
+		return err
+	}
 	if err := removeAll(v.path(layout.TokenFile)); err != nil {
 		return err
 	}

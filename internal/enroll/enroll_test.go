@@ -884,3 +884,138 @@ func TestStaleBackupDropped(t *testing.T) {
 		t.Fatalf("the backup holds %q, want the confirmed identity's key", got)
 	}
 }
+
+// reenrolled returns a fixture whose site, enrolled with tok-1 as key-1,
+// has moved its identity aside to enroll with tok-2, valid for validity.
+func reenrolled(t *testing.T, validity time.Duration) (*fixture, *Enroller) {
+	t.Helper()
+	f := newFixture(t)
+	f.enrolled("key-1")
+	f.setState(State{Used: []string{"tok-1"}})
+	f.apply("tok-2", token(t, "tok-2", validity))
+	e, _ := f.enroller()
+	if !f.prepare(e) {
+		t.Fatal("did not enroll")
+	}
+	if f.read(filepath.Join(backupName, layout.NKeyFile)) != "key-1" || f.state().Enrolling != "tok-2" {
+		t.Fatal("did not move the identity aside")
+	}
+	return f, e
+}
+
+func (f *fixture) wantRestored() {
+	f.t.Helper()
+	if f.read(layout.NKeyFile) != "key-1" || f.read(layout.SeedFile) != "seed" ||
+		f.readData(filepath.Join("jetstream", "store")) != "key-1" {
+		f.t.Fatalf("the previous identity is not back: key %q seed %q data %q",
+			f.read(layout.NKeyFile), f.read(layout.SeedFile), f.readData(filepath.Join("jetstream", "store")))
+	}
+	if got := f.state(); got.Enrolling != "" || got.IsUsed("tok-2") || !slices.Equal(got.Failed, []string{"tok-2"}) || !got.Started.IsZero() {
+		f.t.Fatalf("state is %+v", got)
+	}
+	for _, dir := range []string{f.dir, f.data} {
+		if _, err := os.Stat(filepath.Join(dir, backupName)); !errors.Is(err, os.ErrNotExist) {
+			f.t.Fatalf("the backup in %s is left: %v", dir, err)
+		}
+	}
+}
+
+// TestRestoreStoppedAfterConfig: a restore stopped once the configuration
+// was back, before the backup was removed. The previous identity runs, and
+// is never taken as enrolled with the failed token.
+func TestRestoreStoppedAfterConfig(t *testing.T) {
+	f, e := reenrolled(t, time.Hour)
+	f.enrolled("key-2")
+	f.hub.checkErr = &uplink.Error{Reason: status.UplinkUnauthorized, Err: errors.New("authorization violation")}
+	f.now = start.Add(time.Hour)
+	if err := f.supervise(e); !errors.Is(err, ErrRestart) {
+		t.Fatalf("got %v, want a restart", err)
+	}
+
+	// The next process stops after the configuration is back.
+	v := e.vol()
+	st := f.state()
+	if err := removeAll(v.path(layout.ConfigFile)); err != nil {
+		t.Fatal(err)
+	}
+	st.markFailed()
+	if err := v.writeState(st); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.restore(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(v.path(backupName), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	f.hub.checkErr = nil
+	checks := f.hub.checks
+	restarted, _ := f.enroller()
+	if !f.prepare(restarted) {
+		t.Fatal("did not start")
+	}
+	f.mustSupervise(restarted)
+	f.wantRestored()
+	if f.hub.checks != checks {
+		t.Fatal("checked the uplink as if the identity were the failed token's")
+	}
+}
+
+// TestMoveAsideStoppedBetweenDirs: the data was moved aside, but the agent
+// stopped before the configuration's move committed it. The data goes back,
+// and the next enrollment moves both aside, deleting neither.
+func TestMoveAsideStoppedBetweenDirs(t *testing.T) {
+	f := newFixture(t)
+	f.enrolled("key-1")
+	f.setState(State{Used: []string{"tok-1"}})
+	if err := moveToBackup(f.data, []string{"jetstream"}); err != nil {
+		t.Fatal(err)
+	}
+	f.apply("tok-2", token(t, "tok-2", time.Hour))
+	e, _ := f.enroller()
+	if !f.prepare(e) {
+		t.Fatal("did not enroll")
+	}
+	if f.read(filepath.Join(backupName, layout.NKeyFile)) != "key-1" ||
+		f.readData(filepath.Join(backupName, "jetstream", "store")) != "key-1" {
+		t.Fatal("the identity and its data are not both aside")
+	}
+}
+
+// TestEnrollTimeCapped: a token whose expiry is far off, over a working
+// identity, gives up after MaxEnrollTime, whether Machine Room never
+// enrolled or the uplink refuses what it enrolled.
+func TestEnrollTimeCapped(t *testing.T) {
+	t.Run("not enrolled", func(t *testing.T) {
+		f, e := reenrolled(t, 24*time.Hour)
+		f.now = start.Add(MaxEnrollTime - time.Second)
+		f.mustSupervise(e)
+		f.now = start.Add(MaxEnrollTime)
+		if err := f.supervise(e); !errors.Is(err, ErrRestart) {
+			t.Fatalf("got %v, want a restart", err)
+		}
+		restarted, _ := f.enroller()
+		if !f.prepare(restarted) {
+			t.Fatal("did not start")
+		}
+		f.wantRestored()
+	})
+	t.Run("refused by the uplink", func(t *testing.T) {
+		f, e := reenrolled(t, 24*time.Hour)
+		f.enrolled("key-2")
+		f.hub.checkErr = &uplink.Error{Reason: status.UplinkUnauthorized, Err: errors.New("authorization violation")}
+		f.mustSupervise(e)
+		f.now = start.Add(MaxEnrollTime)
+		if err := f.supervise(e); !errors.Is(err, ErrRestart) {
+			t.Fatalf("got %v, want a restart", err)
+		}
+		wantReason(t, e, status.False, status.ProvisioningFailed)
+		// The pod restarts instead: Prepare gives up too.
+		restarted, _ := f.enroller()
+		if !f.prepare(restarted) {
+			t.Fatal("did not start")
+		}
+		f.wantRestored()
+	})
+}

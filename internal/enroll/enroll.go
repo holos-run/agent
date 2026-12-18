@@ -15,8 +15,9 @@
 // the site has not used, it moves the identity aside, the site's NATS key,
 // its autonomous agents and Machine Room's data included, and enrolls with
 // the token: that is the remedy for a revoked, expired or half enrolled
-// site. If the token expires before Machine Room enrolled with it, the
-// identity moved aside is put back.
+// site. If the uplink has not accepted the new identity by the token's
+// expiry, or MaxEnrollTime after the agent wrote the token if sooner, the
+// identity moved aside is put back, and the token is not tried again.
 //
 // Supervise finishes an enrollment: once the site's own credentials
 // connect to the uplink, it deletes the Secret, provisioning.jwt and the
@@ -69,6 +70,13 @@ const (
 	DefaultPollInterval = 10 * time.Second
 	DefaultLogInterval  = time.Minute
 )
+
+// MaxEnrollTime bounds an enrollment over an identity moved aside: if the
+// uplink has not accepted the new identity this long after the agent wrote
+// the token, or by the token's expiry if sooner, the agent puts the previous
+// identity back. A token whose expiry is far off, or a new identity the
+// uplink refuses, cannot keep a working site down longer.
+const MaxEnrollTime = 15 * time.Minute
 
 // ErrRestart is what Supervise returns when the agent must start again,
 // as a new process, so Prepare decides with what Machine Room runs.
@@ -140,19 +148,25 @@ func (e *Enroller) prepare(ctx context.Context) (bool, error) {
 		return false, err
 	}
 
-	// An enrollment over an identity that did not finish: put the identity
-	// back.
-	if !identity && backup && (st.Enrolling == "" || e.pendingFailed()) {
+	// An enrollment over an identity that did not finish in time, or a
+	// restore that stopped half way: put the identity back. The failed
+	// identity's configuration goes first, then the record, so a restore
+	// stopped half way never leaves the previous identity recorded as
+	// enrolled with the failed token.
+	if backup && ((!identity && st.Enrolling == "") || (st.Enrolling != "" && e.givenUp(st))) {
 		id := st.Enrolling
-		if err := v.restore(); err != nil {
-			return false, fmt.Errorf("put the previous identity back: %w", err)
+		if err := removeAll(v.path(layout.ConfigFile)); err != nil {
+			return false, err
 		}
-		st.Enrolling = ""
+		st.markFailed()
 		if err := v.writeState(st); err != nil {
 			return false, err
 		}
+		if err := v.restore(); err != nil {
+			return false, fmt.Errorf("put the previous identity back: %w", err)
+		}
 		e.report(status.False, status.ProvisioningFailed,
-			fmt.Sprintf("token %s expired before enrollment with it finished; put back the identity the site had before", orNone(id)))
+			fmt.Sprintf("enrollment with token %s did not finish in time; put back the identity the site had before", orNone(id)))
 		identity, backup = true, false
 	}
 
@@ -190,7 +204,8 @@ func (e *Enroller) prepare(ctx context.Context) (bool, error) {
 			return true, nil
 		}
 		e.Log.Infof("The Secret %s holds token %s, which the site has not used: enrolling again with it", SecretName, tok.ID)
-		return e.enroll(ctx, st, tok, identity && !backup)
+		// Only an identity the uplink confirmed is worth keeping.
+		return e.enroll(ctx, st, tok, !backup && st.Enrolling == "")
 	}
 
 	switch {
@@ -204,9 +219,9 @@ func (e *Enroller) prepare(ctx context.Context) (bool, error) {
 	case tokErr != nil:
 		e.report(status.False, status.ProvisioningTokenInvalid, tokErr.Error())
 		return false, nil
-	case st.IsUsed(tok.ID):
+	case st.IsSpent(tok.ID):
 		e.report(status.False, status.ProvisioningTokenInvalid,
-			fmt.Sprintf("the site enrolled with token %s already, and a token enrolls once", tok.ID))
+			fmt.Sprintf("the site enrolled, or gave up enrolling, with token %s already, and a token is tried once", tok.ID))
 		return false, nil
 	case tok.Expired(e.now()) && tok.ID == st.Enrolling:
 		e.report(status.False, status.ProvisioningFailed,
@@ -239,7 +254,7 @@ func (e *Enroller) enroll(ctx context.Context, st State, tok *Token, keep bool) 
 		} else if err := v.discard(); err != nil {
 			return false, fmt.Errorf("discard what an earlier enrollment left: %w", err)
 		}
-		st.Enrolling = tok.ID
+		st.Enrolling, st.Started = tok.ID, e.now()
 		if err := v.writeState(st); err != nil {
 			return false, err
 		}
@@ -267,6 +282,16 @@ func (e *Enroller) reach(ctx context.Context, tok *Token) (string, error) {
 	return "", first
 }
 
+// givenUp reports whether an enrollment over an identity moved aside is to
+// be undone: the token can enroll no more, or MaxEnrollTime passed since
+// the agent wrote it.
+func (e *Enroller) givenUp(st State) bool {
+	if e.pendingFailed() {
+		return true
+	}
+	return !st.Started.IsZero() && !e.now().Before(st.Started.Add(MaxEnrollTime))
+}
+
 // pendingFailed reports whether the token being enrolled can enroll no
 // more: provisioning.jwt is gone, does not parse, or expired.
 func (e *Enroller) pendingFailed() bool {
@@ -282,10 +307,10 @@ func (e *Enroller) pendingFailed() bool {
 }
 
 // isNew reports whether tok is a token to enroll with over an identity:
-// one that parses, that the site has not used, and that is not the token
-// being enrolled.
+// one that parses, that the site has not used or given up, and that is not
+// the token being enrolled.
 func (e *Enroller) isNew(st State, tok *Token, tokErr error) bool {
-	return tok != nil && tokErr == nil && !st.IsUsed(tok.ID) && tok.ID != st.Enrolling
+	return tok != nil && tokErr == nil && !st.IsSpent(tok.ID) && tok.ID != st.Enrolling
 }
 
 // Supervise runs beside Machine Room until the context ends, and returns
@@ -335,22 +360,18 @@ func (e *Enroller) supervise(ctx context.Context) error {
 
 	switch {
 	case st.Enrolling != "" && identity:
-		if err := e.check(ctx); err != nil {
-			e.report(status.False, uplink.ReasonOf(err), "enrolled, but the site's connection to the uplink failed: "+err.Error())
-			return nil
+		err := e.check(ctx)
+		if err == nil {
+			return e.finish(ctx, st, tok)
 		}
-		return e.finish(ctx, st, tok)
+		e.report(status.False, uplink.ReasonOf(err), "enrolled, but the site's connection to the uplink failed: "+err.Error())
+		return e.giveUp(st, "the uplink did not accept the new identity in time")
 	case st.Enrolling != "" && e.pendingFailed():
 		e.report(status.False, status.ProvisioningFailed,
 			fmt.Sprintf("token %s expired before enrollment with it finished", st.Enrolling))
-		backup, err := v.hasBackup()
-		if err != nil {
-			return err
-		}
-		if backup {
-			e.Log.Info("Starting again to put back the identity the site had before")
-			return ErrRestart
-		}
+		return e.giveUp(st, "")
+	case st.Enrolling != "":
+		return e.giveUp(st, "enrollment did not finish in time")
 	case tok != nil && tokErr == nil && st.IsUsed(tok.ID) && identity:
 		e.Log.Infof("The Secret %s holds token %s, which the site used already: deleting the Secret", SecretName, tok.ID)
 		e.deleteSecret(ctx, tok)
@@ -358,18 +379,34 @@ func (e *Enroller) supervise(ctx context.Context) error {
 	return nil
 }
 
+// giveUp returns ErrRestart, so Prepare puts the previous identity back, if
+// there is one and the enrollment over it has given up.
+func (e *Enroller) giveUp(st State, why string) error {
+	backup, err := e.vol().hasBackup()
+	if err != nil || !backup || !e.givenUp(st) {
+		return err
+	}
+	if why != "" {
+		e.report(status.False, status.ProvisioningFailed, fmt.Sprintf("token %s: %s", st.Enrolling, why))
+	}
+	e.Log.Info("Starting again to put back the identity the site had before")
+	return ErrRestart
+}
+
 // finish records the enrolling token as used, once the site reached the
 // uplink with the credentials it enrolled with.
 func (e *Enroller) finish(ctx context.Context, st State, tok *Token) error {
 	v := e.vol()
 	id := st.Enrolling
+	// The previous identity goes first: with it gone, nothing undoes the
+	// new one.
+	if err := v.dropBackup(); err != nil {
+		return err
+	}
 	if tok != nil && tok.ID == id {
 		e.deleteSecret(ctx, tok)
 	}
 	if err := removeAll(v.path(layout.TokenFile)); err != nil {
-		return err
-	}
-	if err := v.dropBackup(); err != nil {
 		return err
 	}
 	st.markUsed(id)
