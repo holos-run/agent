@@ -18,8 +18,10 @@ runs on are turned off.
 
 ## Current state
 
-This release starts and waits for a provisioning token. It does not enroll,
-replicate, report or renew yet. Later releases add each of those.
+This release enrolls the site from a provisioning Secret and replicates to
+the uplink, as Machine Room does. It does not report or renew yet, and it
+logs its conditions but does not write them to `holos-agent-status`. Later
+releases add each of those.
 
 ## What it may reach
 
@@ -28,7 +30,7 @@ The agent connects out to two places, over TLS on port 443:
 - `enroll.holos.build`, to enroll,
 - `uplink.holos.build`, to replicate,
 
-and to the Kubernetes API, which this release does not use yet. It is
+and to the Kubernetes API, to read and delete its provisioning Secret. It is
 installed with a NetworkPolicy that allows no connection in, and out only DNS
 on port 53 and TCP to ports 443 and 6443, the usual port of the API's
 servers. A NetworkPolicy cannot name a host, so holding the agent to the two
@@ -38,9 +40,10 @@ The agent is a management agent that acts for the owner of the namespace: its
 ServiceAccount is bound to the Kubernetes `admin` ClusterRole in that
 namespace, and in no other. It can do in the namespace what the namespace
 owner can do, and so can anyone who may run a pod there as its
-ServiceAccount. This release does not use the binding or the token it
-mounts yet; they are there so an install does not change when a later
-release does.
+ServiceAccount. This release uses the binding for one Secret alone,
+`holos-agent-provisioning` in its namespace, which it reads and deletes;
+the rest is there so an install does not change when a later release uses
+more of it.
 
 [docs/rbac-and-egress.md](docs/rbac-and-egress.md) states the agent's rights
 and network in full, for a reviewer.
@@ -155,14 +158,79 @@ The StatefulSet manages its pod in `Parallel`, so a pod that never started,
 such as one whose `caBundle` names a ConfigMap that does not exist, is
 replaced when the spec is fixed.
 
-The agent waits until the configuration directory holds a provisioning token,
-`provisioning.jwt`, that parses, or the configuration of an earlier
-enrollment: `machine-room.conf`, `server.jwt`, `server.seed` and `nats.nkey`.
-It logs what it waits for, and what is missing, once a minute. Deliver the
-token by writing a temporary file in the directory and renaming it to
-`provisioning.jwt`.
+The configuration directory holds the site's identity once it enrolled:
+`machine-room.conf`, `server.jwt`, `server.seed`, `nats.nkey` and
+`nats.creds`. It also holds `enrollment.json`, the agent's record of the
+token it enrolls with and of the tokens it enrolled with, and while a new
+token enrolls over an identity, the identity moved aside, in
+`.holos-agent-previous`. The data directory holds Machine Room's data moved
+aside in its own `.holos-agent-previous`.
+
+## Enroll
+
+The Holos console's install URL for a project serves a Secret,
+`holos-agent-provisioning`, with the keys `token`, a provisioning JWT, and
+`token-id`, the console's id of the token. The agent takes the token's id
+from the JWT's `jti`, and refuses a Secret whose `token-id` differs, or
+whose JWT has no `jti` or no expiry. Apply it to the agent's namespace:
+
+```bash
+kubectl apply -n <namespace> -f <install URL>
+```
+
+With no identity on its volume, the agent waits for the Secret without
+limit, reading it every 10 seconds. When it holds a token, the agent reads
+the token's expiry and its enroll address from the JWT, refuses a token
+that expired, and makes a TLS connection to the enroll address. Then it
+writes the token to `provisioning.jwt` in the configuration directory and
+starts Machine Room, which enrolls. Once the site's own credentials connect
+to the uplink, the agent deletes the Secret, if it has not changed since the
+agent read it, and `provisioning.jwt`, and records the token as used. A
+token enrolls once.
+
+The TLS connection to the enroll address is a diagnosis, to name a missing
+route or an untrusted CA before enrolling. Choria itself sends the token to
+the enroll address without verifying its certificate, as the console's
+tokens say, so a site behind a TLS proxy may enroll even where this check
+says `CAUntrusted`; the agent then waits for the check to pass.
+
+A Secret holding a token the site has not used, applied to a site that has
+an identity, enrolls the site again. While the site runs, the agent checks
+the new token's enroll address, and keeps running as it is if it does not
+answer. Otherwise it starts again, moves the identity aside as Machine
+Room's reset command would remove it: the configuration, the site's NATS key
+and credentials, the broker's certificates, the facts, the autonomous agents
+and Machine Room's data. Then it enrolls with the token, with a new key. If
+the uplink has not accepted the new identity by the token's expiry, or 15
+minutes after the agent wrote the token if sooner, the agent puts the
+identity back, runs it, and does not try that token again; once the uplink
+accepts the new identity, it deletes the one moved aside. Only an identity
+the uplink accepted is moved aside: a site still enrolling discards what it
+has for the new token. That is the one remedy for a revoked, expired
+or half enrolled agent: issue a token in the console and apply its Secret.
+An expired token does not move an identity aside.
+
+The agent logs the `Enrolled` condition when it changes, and once a minute
+while it does not, with its reason and a remedy:
+
+| Reason | Meaning | Remedy |
+|---|---|---|
+| `ProvisioningTokenMissing` | No identity and no Secret. | Apply the Secret the project's install URL serves. |
+| `ProvisioningTokenInvalid` | The Secret lacks a key, its token does not parse or names no enroll address, or the site used it already. | Issue a new token and apply its Secret. |
+| `ProvisioningTokenExpired` | The token expired before the agent used it. | Issue a new token and apply its Secret. |
+| `ProvisioningFailed` | The token expired before Machine Room enrolled with it. The hub does not tell the site why it refused it. A site that had an identity runs it again, also when the uplink has not accepted the new identity within 15 minutes. | Read the token's state in the console, which has the reason, then issue a new token. |
+| `UplinkUnreachable` | The enroll address or the uplink did not answer: no name, no route, or no answer. | Allow DNS and TCP 443 out to the Holos endpoints. |
+| `CAUntrusted` | The enroll address or the uplink has a TLS certificate from a CA the agent does not trust, such as a TLS proxy's. | Set the `HolosAgent`'s `caBundle` to the proxy's CA. |
+| `CertificateInvalid` | The TLS certificate is not for the name the agent connected to, or not valid at the agent's time. | Check the pod's clock, and that no proxy presents its own certificate for the Holos names. |
+| `UplinkUnauthorized` | The uplink refused the site's credentials. | Issue a new token and apply its Secret. |
+| `UplinkConnectionLimit` | The uplink refused the connection for a connection limit. | Stop other agents enrolled as the site. |
+| `Provisioned` | The site enrolled and reached the uplink. | |
 
 ## Upgrade notes
+
+From v0.2.0: the agent enrolls from the Secret `holos-agent-provisioning`
+alone. A `provisioning.jwt` written into the configuration directory by
+hand no longer makes it start Machine Room; apply the Secret instead.
 
 From v0.1.0: the StatefulSet's `podManagementPolicy` is now `Parallel`, which
 Kubernetes does not let change on an existing StatefulSet, so applying this
@@ -194,7 +262,11 @@ docker build -t holos-agent .
 ```
 
 The tests include a smoke test that builds `holos-agent`, starts it with an
-empty configuration directory, and stops it with SIGTERM.
+empty configuration directory against a fake Kubernetes API, checks that it
+waits for the provisioning Secret and refuses an expired token, and stops
+it with SIGTERM. The unit tests of `internal/enroll` follow enrollment
+across Machine Room's restart against a fake API and hub, and those of
+`internal/uplink` connect to a NATS server in operator mode.
 
 Check the manifests the release renders, with a dummy digest. check-manifest
 checks the plain YAML's objects, rights and network; check-rgd checks that a
@@ -213,7 +285,8 @@ go run ./scripts/check-rgd dist/holos-agent.yaml dist/holos-agent-rgd.yaml
 
 The end-to-end test makes a kind cluster, installs KRO v0.10.0, builds the
 image, and checks what a `HolosAgent` and `kubectl apply -n` of
-`holos-agent.yaml` make, as a namespace owner. It does not check the
+`holos-agent.yaml` make, as a namespace owner, and that the agent leaves
+its wait for a provisioning Secret and says why tokens no hub enrolls fail. It does not check the
 platform's admission policies, that the NetworkPolicy is enforced, or that
 the agent trusts the CA. It needs docker, kind,
 kubectl, helm, jq and go, and deletes the cluster when it ends:
@@ -232,6 +305,7 @@ test/e2e/run.sh
 | `HOLOS_AGENT_PROJECT` | The project the namespace belongs to. The manifests leave it empty: enrollment will set it from the provisioning token. |
 | `HOLOS_AGENT_DELIVERY_MODE` | `OverTheAir`, the default, or `ChangeTicket`. A `HolosAgent` sets it from `deliveryMode`. |
 | `HOLOS_AGENT_PUBLISH_RULE` | A CEL expression over what the agent publishes. A `HolosAgent` sets it from `publishRule`. This release ignores it; a later one applies it. |
+| `KUBECONFIG` | Read only outside a pod: the kubeconfig to reach the API with. In a pod the agent uses its ServiceAccount. |
 | `SSL_CERT_DIR` | Set only with a CA: `/etc/ssl/certs:/etc/holos-agent/ca`, the system's certificates and the CA ConfigMap's. |
 
 With no arguments, `holos-agent` runs the site. With arguments, it passes them

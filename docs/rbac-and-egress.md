@@ -44,14 +44,21 @@ ResourceQuotas or anything cluster-scoped. A cluster may aggregate more into
 `admin`; the agent holds that too. On Holos, `admin` also reads the
 namespace's Stacks and writes its `HolosAgent`.
 
-This release's binary does not use the Kubernetes API yet. Later releases
-read the agent's provisioning Secret, write its status to the ConfigMap
-`holos-agent-status` and count the namespace's Stacks with it, and use the
-rest of `admin` to make the changes the namespace's owner sends through
-Holos. The pod mounts the ServiceAccount's token
-(`automountServiceAccountToken: true`) and the RoleBinding is made now, so
-an install does not change when they do: review them as what the agent
-holds.
+This release uses the Kubernetes API for one Secret, in the agent's own
+namespace, the one `HOLOS_AGENT_NAMESPACE` names:
+
+| Verb | Object | Why |
+|---|---|---|
+| `get` | the Secret `holos-agent-provisioning` | to read the provisioning token the Holos console's install URL serves, each 10 seconds |
+| `delete` | the Secret `holos-agent-provisioning` | to remove the token once the site enrolled with it, or when it holds a token the site used already |
+
+It reads no other object and writes none. Later releases write its status
+to the ConfigMap `holos-agent-status` and count the namespace's Stacks with
+the same token, and use the rest of `admin` to make the changes the
+namespace's owner sends through Holos. The pod mounts the ServiceAccount's
+token (`automountServiceAccountToken: true`) and the RoleBinding grants
+`admin` now, so an install does not change when they do: review them as
+what the agent holds.
 
 ### Who else acts as the agent
 
@@ -138,8 +145,9 @@ A NetworkPolicy applies to a connection after the cluster translates a
 Service's address, so the API's Service, `kubernetes.default` on port 443,
 is reached on its servers' own port. That is usually 6443, but distributions
 differ: some serve the API on 443, MicroK8s on 16443, and OpenShift's DNS
-listens on 5353. Edit the policy's ports on such a cluster. This release does
-not use the API yet, so a wrong API port shows only when a later one does.
+listens on 5353. Edit the policy's ports on such a cluster. With a wrong API
+port the agent cannot read its provisioning Secret, and logs that it could
+not, each 10 seconds.
 
 ### What the NetworkPolicy cannot say
 

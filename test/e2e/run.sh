@@ -24,6 +24,11 @@
 #   - deleting the HolosAgent deletes its objects and the volume;
 #   - kubectl apply -n of holos-agent.yaml installs the agent with admin
 #     alone, and applying it again leaves the data the agent wrote;
+#   - the agent waits for the provisioning Secret, says why it does not
+#     enroll with an expired token or one whose enroll address has a
+#     certificate it does not trust, enrolls with a token whose address
+#     answers, and says ProvisioningFailed when that token expires, since no
+#     hub enrolls it;
 #   - holos-agent-stacks-rbac.yaml applies only for an owner who reads
 #     Stacks, and lets the agent read them.
 #
@@ -129,6 +134,28 @@ write_status() {
     -p "$(jq -n --arg v "$json" '{data: {"status.json": $v}}')"
 }
 
+# logged succeeds once the agent's log in the namespace holds the text, in
+# its container now or the one before it. It reads the log whole before it
+# looks, since grep -q stopping early would fail kubectl under pipefail.
+logged() {
+  local out
+  out="$(kubectl -n "$1" logs holos-agent-0 2>/dev/null || true)"
+  grep -qF -- "$2" <<<"$out" && return 0
+  out="$(kubectl -n "$1" logs holos-agent-0 --previous 2>/dev/null || true)"
+  grep -qF -- "$2" <<<"$out"
+}
+
+# provisioning applies the provisioning Secret the console's install URL
+# serves, as the namespace's owner, with a token of the id, enroll address
+# and validity given. No hub enrolls it.
+provisioning() {
+  local ns="$1" id="$2" url="$3" validity="$4" token
+  token="$(go run ./test/e2e/mint-token -id "$id" -url "$url" -validity "$validity")"
+  kubectl -n "$ns" create secret generic holos-agent-provisioning \
+    --from-literal=token="$token" --from-literal=token-id="$id" --dry-run=client -o yaml |
+    kubectl -n "$ns" "${as_owner[@]}" apply -f -
+}
+
 status_json() {
   kubectl -n "$1" get configmap holos-agent-status -o jsonpath='{.data.status\.json}'
 }
@@ -229,8 +256,7 @@ equals "SSL_CERT_DIR with no caBundle" \
 equals "the CA volume with no caBundle" \
   "$(jq -r '[.spec.volumes[] | select(.name == "ca")] | length' <<<"$pod_spec")" "0"
 equals "the token is mounted" "$(jq -r '.spec.automountServiceAccountToken' <<<"$pod_spec")" "true"
-eventually "the agent waits for a provisioning token" 60 \
-  sh -c "kubectl -n $kro_ns logs holos-agent-0 | grep -q 'Waiting for a provisioning token'"
+eventually "the agent waits for a provisioning token" 60 logged "$kro_ns" reason=ProvisioningTokenMissing
 eventually "the HolosAgent is Running" 60 has_condition Running "True PodReady"
 eventually "the HolosAgent is Ready" 60 has_condition Ready "True AgentRunning"
 
@@ -314,6 +340,22 @@ equals "the volume" "$(kubectl -n "$plain_ns" get pvc state-holos-agent-0 -o jso
 write_status "$plain_ns" "$enrolled"
 kubectl -n "$plain_ns" "${as_owner[@]}" apply -f "$work/holos-agent.yaml"
 equals "the status, kept" "$(status_json "$plain_ns")" "$enrolled"
+
+step "the agent enrolls from the provisioning Secret"
+eventually "the agent waits for the Secret" 60 logged "$plain_ns" reason=ProvisioningTokenMissing
+provisioning "$plain_ns" e2e-expired wss://enroll.invalid:443 -1h
+eventually "the agent refuses the expired token" 60 logged "$plain_ns" reason=ProvisioningTokenExpired
+# The API's certificate is signed by the cluster's CA, which the agent does
+# not trust.
+provisioning "$plain_ns" e2e-untrusted wss://kubernetes.default.svc:443 1h
+eventually "the agent does not trust the enroll address" 60 logged "$plain_ns" reason=CAUntrusted
+# A nats address is checked by a TCP connection alone, so the agent writes
+# the token and Machine Room tries to enroll with it, which no hub answers.
+provisioning "$plain_ns" e2e-unenrollable nats://kubernetes.default.svc:443 45s
+eventually "the agent enrolls with the token" 60 logged "$plain_ns" "Enrolling with token e2e-unenrollable"
+eventually "the agent says the enrollment failed" 120 logged "$plain_ns" reason=ProvisioningFailed
+equals "the Secret of the failed token" \
+  "$(kubectl -n "$plain_ns" get secret holos-agent-provisioning -o jsonpath='{.data.token-id}' | base64 -d)" "e2e-unenrollable"
 
 step "kubectl apply -n of holos-agent-stacks-rbac.yaml, as an owner who reads Stacks"
 if out="$(kubectl -n "$plain_ns" "${as_owner[@]}" apply -f "$work/holos-agent-stacks-rbac.yaml" 2>&1)"; then
