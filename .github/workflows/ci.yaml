@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  # The release runs it on the tagged commit.
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+      - name: go mod tidy leaves no diff
+        run: |
+          go mod tidy
+          git diff --exit-code go.mod go.sum
+      - run: go vet ./...
+      # The tests include a smoke test that builds holos-agent, starts it with
+      # an empty configuration directory, and stops it with SIGTERM.
+      - run: go test -race -count=1 ./...
+      # The version is pinned, so a new release of the linter cannot fail
+      # a build that passed before.
+      - run: go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.13.2
+      - run: golangci-lint run ./...
+
+  # The release's holos-agent.yaml, rendered with a dummy digest as the
+  # release renders it with the real one. A product engineer applies it with
+  # only the rights of their namespace, so check-manifest fails on a
+  # cluster-scoped kind, a metadata.namespace, or an image not pinned by
+  # digest. kubeconform checks each object against the Kubernetes schemas.
+  manifest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+      - name: Render with a dummy digest
+        run: |
+          mkdir -p dist
+          scripts/render-manifest "ghcr.io/holos-run/agent@sha256:$(printf '0%.0s' {1..64})" > dist/holos-agent.yaml
+      - run: go run ./scripts/check-manifest dist/holos-agent.yaml
+      - name: kubeconform
+        run: go run github.com/yannh/kubeconform/cmd/kubeconform@v0.7.0 -strict -summary dist/holos-agent.yaml
+
+  # The image builds for both platforms the release builds. Nothing is
+  # pushed.
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        with:
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: false

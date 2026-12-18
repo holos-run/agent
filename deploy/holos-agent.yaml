@@ -1,0 +1,115 @@
+# The Holos agent, for one namespace.
+#
+# Apply it to the namespace of a project you claimed:
+#
+#   kubectl apply -n <namespace> -f holos-agent.yaml
+#
+# Every object is namespaced and none sets a namespace, so -n decides where it
+# goes.
+#
+# This file is the source of the release's holos-agent.yaml.
+# scripts/render-manifest replaces the image with the release's digest.
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: holos-agent
+  labels:
+    app.kubernetes.io/name: holos-agent
+    app.kubernetes.io/part-of: holos
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: holos-agent
+  labels:
+    app.kubernetes.io/name: holos-agent
+    app.kubernetes.io/part-of: holos
+spec:
+  # One agent per namespace: the namespace is one Machine Room site.
+  replicas: 1
+  # The agent serves nothing, so no Service of this name exists. Older
+  # versions of Kubernetes require the field.
+  serviceName: holos-agent
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: holos-agent
+  # The volume holds the site's identity. It goes when the agent goes.
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Delete
+    whenScaled: Retain
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: holos-agent
+        app.kubernetes.io/part-of: holos
+    spec:
+      serviceAccountName: holos-agent
+      # This release does not call the Kubernetes API.
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        # The volume is owned by this group, so the agent can write it.
+        fsGroup: 65532
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: agent
+          image: HOLOS_AGENT_IMAGE
+          env:
+            # Machine Room's configuration directory: the provisioning token,
+            # and the seed, JWT, NATS key and credentials provisioning writes.
+            - name: HOLOS_AGENT_CONFIG_DIR
+              value: /var/lib/holos-agent
+            - name: HOLOS_AGENT_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            # The HolosAgent definition sets these later.
+            - name: HOLOS_AGENT_ORGANIZATION
+              value: ""
+            - name: HOLOS_AGENT_PROJECT
+              value: ""
+            # OverTheAir or ChangeTicket.
+            - name: HOLOS_AGENT_DELIVERY_MODE
+              value: OverTheAir
+          resources:
+            requests:
+              cpu: 10m
+              memory: 64Mi
+            limits:
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          # One volume, mounted twice: Machine Room's configuration directory,
+          # and its data directory, which Machine Room fixes at
+          # /var/lib/choria/machine-room.
+          volumeMounts:
+            - name: state
+              mountPath: /var/lib/holos-agent
+              subPath: config
+            - name: state
+              mountPath: /var/lib/choria/machine-room
+              subPath: data
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+  volumeClaimTemplates:
+    - metadata:
+        name: state
+        labels:
+          app.kubernetes.io/name: holos-agent
+          app.kubernetes.io/part-of: holos
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 1Gi
