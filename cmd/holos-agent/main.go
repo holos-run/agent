@@ -279,14 +279,20 @@ func options() machineroom.Options {
 }
 
 // additionalFacts returns the site's facts from the file the agent wrote in
-// the configuration directory when it started, and the count of the
-// uplink's reconnects from the status the agent last wrote there, if it
-// counts them.
+// the configuration directory when it started, with the organization and
+// project from the enrolled configuration file where the environment set
+// none, and the count of the uplink's reconnects from the status the agent
+// last wrote there, if it counts them.
 func additionalFacts(_ context.Context, opts machineroom.RuntimeOptions, _ *logrus.Entry) (map[string]any, error) {
 	dir := opts.ConfigurationDirectory()
 	site, err := facts.Read(dir)
 	if err != nil {
 		return nil, err
+	}
+	// Before enrollment the file is missing or names neither, and the
+	// facts stay as the environment set them.
+	if cfg, err := uplink.ReadConfig(filepath.Join(dir, layout.ConfigFile)); err == nil {
+		site = site.Enrolled(cfg.Organization(), cfg.Project())
 	}
 	m := site.Map()
 	if st, err := status.ReadFile(filepath.Join(dir, layout.StatusFile)); err == nil && st.UplinkReconnects != nil {

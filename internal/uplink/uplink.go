@@ -42,6 +42,12 @@ const (
 	NatsJWTKey = "machine_room.source.nats_jwt"
 	// AgentIDKey is the console's id of the site's agent.
 	AgentIDKey = "plugin.holos.agent_id"
+	// OrganizationKey is the console's id of the organization the
+	// provisioning token was issued for.
+	OrganizationKey = "plugin.holos.organization"
+	// ProjectKey is the console's id of the project the provisioning token
+	// was issued for.
+	ProjectKey = "plugin.holos.project"
 )
 
 // DefaultTimeout bounds one check when its context has no deadline.
@@ -102,6 +108,14 @@ func ReadConfig(name string) (Config, error) {
 // AgentID returns the console's id of the site's agent, or "" if
 // enrollment did not set one.
 func (c Config) AgentID() string { return c[AgentIDKey] }
+
+// Organization returns the console's id of the organization the site
+// enrolled for, or "" if enrollment did not set one.
+func (c Config) Organization() string { return c[OrganizationKey] }
+
+// Project returns the console's id of the project the site enrolled for,
+// or "" if enrollment did not set one.
+func (c Config) Project() string { return c[ProjectKey] }
 
 // Check connects to the uplink named in the configuration file in
 // configDir, as the site, and closes the connection. It returns nil if the

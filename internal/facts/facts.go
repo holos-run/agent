@@ -11,6 +11,10 @@
 // only a few variables of Machine Room's own and none of HOLOS_AGENT_*, so the
 // facts are read back from that file rather than from the environment.
 //
+// The organization and project come from enrollment, which writes the ones
+// the provisioning token was issued for to Machine Room's configuration file.
+// The environment overrides them only where it sets them: see Enrolled.
+//
 // Machine Room reports the facts under machine_room.additional_facts, beside
 // its own facts.
 package facts
@@ -25,8 +29,8 @@ import (
 
 // The environment variables the facts come from. The namespace comes from the
 // downward API, and a HolosAgent's deliveryMode sets the delivery mode. The
-// manifests leave the organization and project empty: enrollment will set
-// them from the provisioning token.
+// manifests leave the organization and project empty, so they come from
+// enrollment; set, they override it.
 const (
 	NamespaceEnv    = "HOLOS_AGENT_NAMESPACE"
 	OrganizationEnv = "HOLOS_AGENT_ORGANIZATION"
@@ -82,6 +86,18 @@ func FromEnv(getenv func(string) string, version string) (Site, error) {
 		return Site{}, fmt.Errorf("facts from %s, %s, %s and %s: %w", NamespaceEnv, OrganizationEnv, ProjectEnv, DeliveryModeEnv, err)
 	}
 	return s, nil
+}
+
+// Enrolled returns the facts with the organization and project the site
+// enrolled for, each only where the environment set none.
+func (s Site) Enrolled(organization, project string) Site {
+	if s.Organization == "" {
+		s.Organization = organization
+	}
+	if s.Project == "" {
+		s.Project = project
+	}
+	return s
 }
 
 // Validate returns an error if the namespace is empty or the delivery mode is

@@ -144,7 +144,8 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
-            # Enrollment sets these from the provisioning token.
+            # Empty, the agent reports the organization and project the
+            # provisioning token was issued for. Set, they override them.
             - name: HOLOS_AGENT_ORGANIZATION
               value: ""
             - name: HOLOS_AGENT_PROJECT

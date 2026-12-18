@@ -80,6 +80,41 @@ func TestFromEnv(t *testing.T) {
 	}
 }
 
+func TestEnrolled(t *testing.T) {
+	tests := []struct {
+		name string
+		env  Site
+		want Site
+	}{
+		{
+			name: "from enrollment",
+			env:  Site{Namespace: "tax-team"},
+			want: Site{Namespace: "tax-team", Organization: "acme", Project: "tax"},
+		},
+		{
+			name: "the environment overrides",
+			env:  Site{Namespace: "tax-team", Organization: "other", Project: "books"},
+			want: Site{Namespace: "tax-team", Organization: "other", Project: "books"},
+		},
+		{
+			name: "the environment overrides only the project",
+			env:  Site{Namespace: "tax-team", Project: "books"},
+			want: Site{Namespace: "tax-team", Organization: "acme", Project: "books"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.env.Enrolled("acme", "tax"); got != tt.want {
+				t.Fatalf("got %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+	// Before enrollment there is neither, and the facts stay as they are.
+	if got := (Site{Namespace: "tax-team"}).Enrolled("", ""); got != (Site{Namespace: "tax-team"}) {
+		t.Fatalf("before enrollment got %+v", got)
+	}
+}
+
 func TestMap(t *testing.T) {
 	s := Site{
 		Namespace:    "tax-team",

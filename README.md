@@ -413,8 +413,8 @@ test/e2e/run.sh
 |---|---|
 | `HOLOS_AGENT_CONFIG_DIR` | Machine Room's configuration directory. Default `/var/lib/holos-agent`. It must not hold white space, quotes, backslashes, `#` or `{{`. |
 | `HOLOS_AGENT_NAMESPACE` | The namespace of the site. Required. The manifests set it from the downward API. |
-| `HOLOS_AGENT_ORGANIZATION` | The organization the namespace belongs to. The manifests leave it empty: enrollment will set it from the provisioning token. |
-| `HOLOS_AGENT_PROJECT` | The project the namespace belongs to. The manifests leave it empty: enrollment will set it from the provisioning token. |
+| `HOLOS_AGENT_ORGANIZATION` | The organization the namespace belongs to. The manifests leave it empty, and the agent reports the organization the provisioning token was issued for, which enrollment writes to `plugin.holos.organization` in Machine Room's configuration file. Set, it overrides that. |
+| `HOLOS_AGENT_PROJECT` | The project the namespace belongs to. The manifests leave it empty, and the agent reports the project the provisioning token was issued for, which enrollment writes to `plugin.holos.project` in Machine Room's configuration file. Set, it overrides that. |
 | `HOLOS_AGENT_DELIVERY_MODE` | `OverTheAir`, the default, or `ChangeTicket`. A `HolosAgent` sets it from `deliveryMode`. |
 | `HOLOS_AGENT_PUBLISH_RULE` | A CEL expression over what the agent publishes. A `HolosAgent` sets it from `publishRule`. This release ignores it; a later one applies it. |
 | `KUBECONFIG` | Read only outside a pod: the kubeconfig to reach the API with. In a pod the agent uses its ServiceAccount. |

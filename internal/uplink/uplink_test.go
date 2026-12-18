@@ -360,12 +360,14 @@ func TestHostPort(t *testing.T) {
 
 func TestReadConfig(t *testing.T) {
 	name := filepath.Join(t.TempDir(), layout.ConfigFile)
-	write(t, name, "# comment\n\nplugin.holos.agent_id = agent-1\nnot a setting\nmachine_room.source.host=wss://u:443?credentials=/x\n")
+	write(t, name, "# comment\n\nplugin.holos.agent_id = agent-1\nnot a setting\nmachine_room.source.host=wss://u:443?credentials=/x\n"+
+		"plugin.holos.organization=acme\nplugin.holos.project=tax\n")
 	cfg, err := ReadConfig(name)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.AgentID() != "agent-1" || cfg[SourceHostKey] != "wss://u:443?credentials=/x" || len(cfg) != 2 {
+	if cfg.AgentID() != "agent-1" || cfg[SourceHostKey] != "wss://u:443?credentials=/x" ||
+		cfg.Organization() != "acme" || cfg.Project() != "tax" || len(cfg) != 4 {
 		t.Fatalf("got %v", cfg)
 	}
 }
