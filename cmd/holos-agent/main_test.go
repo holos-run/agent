@@ -380,6 +380,37 @@ type runtimeOptions struct {
 
 func (o runtimeOptions) ConfigurationDirectory() string { return o.dir }
 
+// TestFactsReadEnrollment: the facts report the organization and project
+// the enrolled configuration file names, unless the environment set them.
+func TestFactsReadEnrollment(t *testing.T) {
+	dir := t.TempDir()
+	opts := runtimeOptions{dir: dir}
+	if err := facts.Write(dir, facts.Site{Namespace: "tax-team", Project: "books", DeliveryMode: facts.OverTheAir}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Before enrollment there is no configuration file.
+	m, err := additionalFacts(t.Context(), opts, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m["organization"] != "" || m["project"] != "books" {
+		t.Fatalf("before enrollment got organization %q and project %q, want \"\" and books", m["organization"], m["project"])
+	}
+
+	conf := "plugin.holos.agent_id=0f8b2c1e-1d2a-4b3c-8d4e-5f6a7b8c9d0e\nplugin.holos.organization=acme\nplugin.holos.project=tax\n"
+	if err := os.WriteFile(filepath.Join(dir, layout.ConfigFile), []byte(conf), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m, err = additionalFacts(t.Context(), opts, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m["organization"] != "acme" || m["project"] != "books" {
+		t.Fatalf("got organization %q and project %q, want acme from enrollment and books from the environment", m["organization"], m["project"])
+	}
+}
+
 // TestReadyCountsReconnects: ready hooks the logger Machine Room hands it,
 // and the count reaches the status and, from the status file, the facts.
 func TestReadyCountsReconnects(t *testing.T) {
