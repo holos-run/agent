@@ -30,6 +30,8 @@
 #     certificate it does not trust, enrolls with a token whose address
 #     answers, and says ProvisioningFailed when that token expires, since no
 #     hub enrolls it, in its log and in the status ConfigMap;
+#   - the site enrolls as an identity of its own, which Machine Room runs
+#     as, a restart keeps and a new install replaces;
 #   - holos-agent-stacks-rbac.yaml applies only for an owner who reads
 #     Stacks, and lets the agent read them.
 #
@@ -149,6 +151,12 @@ logged() {
   grep -qF -- "$2" <<<"$out" && return 0
   out="$(kubectl -n "$1" logs holos-agent-0 --previous 2>/dev/null || true)"
   grep -qF -- "$2" <<<"$out"
+}
+
+# site_identity prints the site identity the agent in the namespace last
+# logged.
+site_identity() {
+  kubectl -n "$1" logs holos-agent-0 2>/dev/null | grep -oE 'identity (is )?site-[a-z2-7]{26}' | tail -n 1 | awk '{print $NF}' || true
 }
 
 # provisioning applies the provisioning Secret the console's install URL
@@ -364,11 +372,33 @@ eventually "the status says the CA is untrusted" 30 has_agent_condition "$plain_
 provisioning "$plain_ns" e2e-unenrollable nats://kubernetes.default.svc:443 3m
 eventually "the agent enrolls with the token" 60 logged "$plain_ns" "Enrolling with token e2e-unenrollable"
 eventually "the status says the agent enrolls" 30 has_agent_condition "$plain_ns" Enrolled "False Enrolling"
+eventually "the agent makes the site's identity" 30 logged "$plain_ns" "Made a new site identity site-"
+first_identity="$(site_identity "$plain_ns")"
+[[ -n "$first_identity" ]] || fail "the agent logged no site identity"
+echo "site identity: $first_identity"
+eventually "Machine Room enrolls as the site's identity" 60 logged "$plain_ns" "identity=$first_identity"
+kubectl -n "$plain_ns" delete pod holos-agent-0 --wait=true
+kubectl -n "$plain_ns" rollout status statefulset/holos-agent --timeout=180s
+eventually "a restart keeps the site's identity" 60 logged "$plain_ns" "Site identity is $first_identity"
 eventually "the agent says the enrollment failed" 300 logged "$plain_ns" reason=ProvisioningFailed
 eventually "the status says the enrollment failed" 30 has_agent_condition "$plain_ns" Enrolled "False ProvisioningFailed"
 equals "UplinkConnected with no identity" "$(agent_condition "$plain_ns" UplinkConnected)" "Unknown NotEnrolled"
 equals "the Secret of the failed token" \
   "$(kubectl -n "$plain_ns" get secret holos-agent-provisioning -o jsonpath='{.data.token-id}' | base64 -d)" "e2e-unenrollable"
+
+step "a new install of the agent enrolls as a new identity"
+kubectl -n "$plain_ns" "${as_owner[@]}" delete -f "$work/holos-agent.yaml" --wait=true
+kubectl -n "$plain_ns" wait --for=delete pvc/state-holos-agent-0 --timeout=120s
+kubectl -n "$plain_ns" "${as_owner[@]}" apply -f "$work/holos-agent.yaml"
+kubectl -n "$plain_ns" rollout status statefulset/holos-agent --timeout=180s
+provisioning "$plain_ns" e2e-reinstalled nats://kubernetes.default.svc:443 3m
+eventually "the new install enrolls with the token" 60 logged "$plain_ns" "Enrolling with token e2e-reinstalled"
+eventually "the new install makes a site identity" 30 logged "$plain_ns" "Made a new site identity site-"
+second_identity="$(site_identity "$plain_ns")"
+[[ -n "$second_identity" ]] || fail "the new install logged no site identity"
+echo "site identity: $second_identity"
+[[ "$second_identity" != "$first_identity" ]] ||
+  fail "the new install enrolls as $first_identity, the first install's identity"
 
 step "kubectl apply -n of holos-agent-stacks-rbac.yaml, as an owner who reads Stacks"
 if out="$(kubectl -n "$plain_ns" "${as_owner[@]}" apply -f "$work/holos-agent-stacks-rbac.yaml" 2>&1)"; then

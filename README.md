@@ -12,9 +12,11 @@ The agent:
 - renews its own identity before it expires.
 
 It adds five facts about the site to Machine Room's own facts: the
-namespace, organization, project, agent version and delivery mode, and once
-the site runs enrolled a sixth, `uplink_reconnects`, which the
-[Conditions](#conditions) section describes. They appear under
+namespace, organization, project, agent version and delivery mode. It adds
+`site_identity`, the site's [identity](#site-identity), once the site has
+one; `agent_id`, the console's id of the site's agent, once the site
+enrolled; and `uplink_reconnects`, which [Conditions](#conditions)
+describes, once the site runs enrolled. They appear under
 `machine_room.additional_facts`. Machine Room's facts about the host it
 runs on are turned off.
 
@@ -173,7 +175,8 @@ replaced when the spec is fixed.
 
 The configuration directory holds the site's identity once it enrolled:
 `machine-room.conf`, `server.jwt`, `server.seed`, `nats.nkey` and
-`nats.creds`. It also holds `enrollment.json`, the agent's record of the
+`nats.creds`. It also holds `site-identity`, the site's Choria identity,
+`enrollment.json`, the agent's record of the
 token it enrolls with and of the tokens it enrolled with, and while a new
 token enrolls over an identity, the identity moved aside, in
 `.holos-agent-previous`. The data directory holds Machine Room's data moved
@@ -213,7 +216,7 @@ the new token's enroll address, and keeps running as it is if it does not
 answer. Otherwise it starts again, moves the identity aside as Machine
 Room's reset command would remove it: the configuration, the site's NATS key
 and credentials, the broker's certificates, the facts, the autonomous agents
-and Machine Room's data. Then it enrolls with the token, with a new key. If
+and Machine Room's data, and with them the site's Choria identity. Then it enrolls with the token, with a new key. If
 the uplink has not accepted the new identity by the token's expiry, or 15
 minutes after the agent wrote the token if sooner, the agent puts the
 identity back, runs it, and does not try that token again; once the uplink
@@ -225,6 +228,36 @@ An expired token does not move an identity aside.
 
 The agent sets the `Enrolled` condition at each step, and
 [Conditions](#conditions) says what each of its reasons means.
+
+### Site identity
+
+Choria names a site by its host name unless its configuration names one, and
+every agent's pod is `holos-agent-0`. The enrollment service keeps a name it
+has just enrolled on its list for a while and ignores another site that
+starts under the same name, so a `HolosAgent` re-created within that time
+would wait for the service's next search, five minutes away, to enroll.
+
+So the agent gives the site a name of its own: `site-` and 26 random
+lower-case letters and digits, which it makes once, when it first starts
+Machine Room, and keeps in `site-identity` in the configuration directory.
+Machine Room enrolls under that name, through a Choria provisioning target
+resolver that names the server from the file, and the enrolled
+configuration's `identity` keeps it. The name lasts as long as the volume:
+it survives restarts, and a new install, a re-created `HolosAgent` or a new
+token over an enrolled site, which moves the file aside with the rest of the
+identity, gets a new one. An enrollment that the agent gives up puts the old
+name back with the old identity.
+
+A site enrolled, or enrolling, before this release keeps its host name: the
+hub binds a token to the site's NATS key and its name together, so the agent
+makes no name while the key Machine Room made under the host name is there.
+The site gets a name of its own the next time it enrolls with a new token.
+A `site-identity` that is not a valid name is replaced while there is no
+key, and only logged while there is one.
+
+The agent logs the name as it starts Machine Room, and reports it as the
+fact `site_identity`, beside the fact `agent_id` of an enrolled site, so the
+console can match the two.
 
 ## Conditions
 
@@ -327,6 +360,10 @@ misses reconnects the log leaves out. They are absent before then.
 | `IdentityValid` | `False` | `RenewalFailed` | The agent could not renew the identity. A later release renews. | Read the agent's state in the console, then issue a new token. |
 
 ## Upgrade notes
+
+From v0.4.0: a site enrolls under a [name of its own](#site-identity), not
+the pod's host name. A site enrolled, or enrolling, already keeps its host
+name; it gets its own name the next time it enrolls with a new token.
 
 From v0.3.0: the agent writes its conditions to the ConfigMap
 `holos-agent-status`, which every install already has, with rights the

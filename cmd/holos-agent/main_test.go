@@ -36,6 +36,7 @@ import (
 	"github.com/holos-run/agent/internal/enroll"
 	"github.com/holos-run/agent/internal/facts"
 	"github.com/holos-run/agent/internal/layout"
+	"github.com/holos-run/agent/internal/siteid"
 	"github.com/holos-run/agent/internal/status"
 )
 
@@ -408,6 +409,63 @@ func TestFactsReadEnrollment(t *testing.T) {
 	}
 	if m["organization"] != "acme" || m["project"] != "books" {
 		t.Fatalf("got organization %q and project %q, want acme from enrollment and books from the environment", m["organization"], m["project"])
+	}
+}
+
+// TestFactsSiteIdentity: before enrollment the facts report the identity the
+// agent keeps, and no agent; once enrolled, the identity and the agent the
+// configuration file names.
+func TestFactsSiteIdentity(t *testing.T) {
+	dir := t.TempDir()
+	opts := runtimeOptions{dir: dir}
+	if err := facts.Write(dir, facts.Site{Namespace: "tax-team", DeliveryMode: facts.OverTheAir}); err != nil {
+		t.Fatal(err)
+	}
+	m, err := additionalFacts(t.Context(), opts, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := m[facts.SiteIdentityKey]; ok {
+		t.Fatalf("reported an identity the agent has not made: %v", m)
+	}
+
+	id, _, err := siteid.Ensure(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err = additionalFacts(t.Context(), opts, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := m[facts.AgentIDKey]; ok || m[facts.SiteIdentityKey] != id {
+		t.Fatalf("before enrollment got %v, want %s %q and no %s", m, facts.SiteIdentityKey, id, facts.AgentIDKey)
+	}
+
+	agent := "0f8b2c1e-1d2a-4b3c-8d4e-5f6a7b8c9d0e"
+	conf := "identity=" + id + "\nplugin.holos.agent_id=" + agent + "\n"
+	if err := os.WriteFile(filepath.Join(dir, layout.ConfigFile), []byte(conf), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m, err = additionalFacts(t.Context(), opts, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m[facts.AgentIDKey] != agent || m[facts.SiteIdentityKey] != id {
+		t.Fatalf("once enrolled got %v, want agent %s as %s", m, agent, id)
+	}
+
+	// A site enrolled before the agent kept an identity runs as the one
+	// its configuration names.
+	conf = "identity=holos-agent-0\nplugin.holos.agent_id=" + agent + "\n"
+	if err := os.WriteFile(filepath.Join(dir, layout.ConfigFile), []byte(conf), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m, err = additionalFacts(t.Context(), opts, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m[facts.SiteIdentityKey] != "holos-agent-0" {
+		t.Fatalf("got %s %v, want the enrolled holos-agent-0", facts.SiteIdentityKey, m[facts.SiteIdentityKey])
 	}
 }
 

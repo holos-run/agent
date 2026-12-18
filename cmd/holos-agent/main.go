@@ -7,8 +7,9 @@
 // With no arguments it runs the site. It reads the site's facts from its
 // environment, enrolls the site from the provisioning Secret unless
 // Machine Room's configuration directory holds an identity to keep, then
-// runs Machine Room's run command with the configuration file in that
-// directory, and beside it finishes the enrollment once the site reaches the
+// keeps the site's Choria identity in that directory, making it if there is
+// none, then runs Machine Room's run command with the configuration file in
+// that directory, and beside it finishes the enrollment once the site reaches the
 // uplink, and probes the uplink once it did. From its start it writes its
 // conditions to the ConfigMap holos-agent-status. The directory is
 // HOLOS_AGENT_CONFIG_DIR, /var/lib/holos-agent by default. The agent reaches
@@ -43,6 +44,7 @@ import (
 	"github.com/holos-run/agent/internal/enroll"
 	"github.com/holos-run/agent/internal/facts"
 	"github.com/holos-run/agent/internal/layout"
+	"github.com/holos-run/agent/internal/siteid"
 	"github.com/holos-run/agent/internal/status"
 	"github.com/holos-run/agent/internal/uplink"
 )
@@ -162,6 +164,11 @@ func run() error {
 		}
 		return err
 	}
+	// Prepare may have reset the site, its identity with it, so the
+	// identity is made after it.
+	if err := ensureIdentity(configDir, log); err != nil {
+		return err
+	}
 
 	// Machine Room tells nothing of the uplink: its ReadyFunc runs once the
 	// site's server connects to the site's own broker. So the enrollment is
@@ -193,6 +200,30 @@ func run() error {
 		flushStatus(conditions)
 		return restart()
 	}
+}
+
+// ensureIdentity makes the site's Choria identity if it needs one, and logs
+// the identity Machine Room runs as: the one the enrolled configuration
+// names, or else the one the agent keeps, or else Choria's host name.
+func ensureIdentity(configDir string, log *logrus.Entry) error {
+	id, created, err := siteid.Ensure(configDir)
+	if errors.Is(err, siteid.ErrInvalid) {
+		log.Warnf("The site keeps an identity that is not valid, and Machine Room made its key under another name already; Machine Room runs as Choria's host name: %v", err)
+	} else if err != nil {
+		return err
+	}
+	cfg, _ := uplink.ReadConfig(filepath.Join(configDir, layout.ConfigFile))
+	switch {
+	case cfg.Identity() != "":
+		log.Infof("Site identity is %s, as the site enrolled", cfg.Identity())
+	case created:
+		log.Infof("Made a new site identity %s", id)
+	case id != "":
+		log.Infof("Site identity is %s", id)
+	default:
+		log.Info("Site identity is Choria's host name, under which Machine Room made the site's key")
+	}
+	return nil
 }
 
 // flushTimeout bounds the last write of the conditions as the agent stops.
@@ -273,28 +304,46 @@ func options() machineroom.Options {
 		NoDiskFacts:     true,
 		AdditionalFacts: additionalFacts,
 
-		// Later work adds the agent's plugins. run sets ReadyFunc.
-		Plugins: map[string]plugin.Pluggable{},
+		// The provisioning target resolver names the site by its own
+		// identity. Later work adds the agent's other plugins. run sets
+		// ReadyFunc.
+		Plugins: map[string]plugin.Pluggable{
+			"holos_site_identity": siteid.Plugin(),
+		},
 	}
 }
 
 // additionalFacts returns the site's facts from the file the agent wrote in
 // the configuration directory when it started, with the organization and
 // project from the enrolled configuration file where the environment set
-// none, and the count of the uplink's reconnects from the status the agent
-// last wrote there, if it counts them.
+// none, the agent's id and the site's Choria identity, and the count of the
+// uplink's reconnects from the status the agent last wrote there, if it
+// counts them.
 func additionalFacts(_ context.Context, opts machineroom.RuntimeOptions, _ *logrus.Entry) (map[string]any, error) {
 	dir := opts.ConfigurationDirectory()
 	site, err := facts.Read(dir)
 	if err != nil {
 		return nil, err
 	}
-	// Before enrollment the file is missing or names neither, and the
+	// Before enrollment the file is missing or names none of them, and the
 	// facts stay as the environment set them.
+	var agentID, identity string
 	if cfg, err := uplink.ReadConfig(filepath.Join(dir, layout.ConfigFile)); err == nil {
 		site = site.Enrolled(cfg.Organization(), cfg.Project())
+		agentID, identity = cfg.AgentID(), cfg.Identity()
+	}
+	// The enrolled configuration names the identity the site runs with;
+	// before enrollment, it is the one the agent keeps.
+	if identity == "" {
+		identity, _ = siteid.Read(dir)
 	}
 	m := site.Map()
+	if agentID != "" {
+		m[facts.AgentIDKey] = agentID
+	}
+	if identity != "" {
+		m[facts.SiteIdentityKey] = identity
+	}
 	if st, err := status.ReadFile(filepath.Join(dir, layout.StatusFile)); err == nil && st.UplinkReconnects != nil {
 		m[facts.UplinkReconnectsKey] = *st.UplinkReconnects
 	}
