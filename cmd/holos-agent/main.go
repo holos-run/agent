@@ -5,11 +5,13 @@
 // one namespace.
 //
 // With no arguments it runs the site. It reads the site's facts from its
-// environment, waits until Machine Room's configuration directory holds a
-// provisioning token or the configuration of an earlier provisioning, then
+// environment, enrolls the site from the provisioning Secret unless
+// Machine Room's configuration directory holds an identity to keep, then
 // runs Machine Room's run command with the configuration file in that
-// directory. The directory is HOLOS_AGENT_CONFIG_DIR, /var/lib/holos-agent by
-// default.
+// directory, and beside it finishes the enrollment once the site reaches the
+// uplink. The directory is HOLOS_AGENT_CONFIG_DIR, /var/lib/holos-agent by
+// default. The agent reaches the Kubernetes API from inside its pod, or
+// through the kubeconfig KUBECONFIG names.
 //
 // With arguments it hands them to Machine Room's command line unchanged.
 // Machine Room refreshes its facts that way, by running
@@ -25,14 +27,19 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 	"unicode"
 
 	"github.com/choria-io/go-choria/plugin"
 	machineroom "github.com/choria-io/machine-room"
 	"github.com/sirupsen/logrus"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/clientcmd"
 
+	"github.com/holos-run/agent/internal/enroll"
 	"github.com/holos-run/agent/internal/facts"
-	"github.com/holos-run/agent/internal/provision"
+	"github.com/holos-run/agent/internal/layout"
 )
 
 // version is set at build time with -ldflags "-X main.version=<tag>".
@@ -46,7 +53,17 @@ const (
 	// configFileName is the configuration file provisioning writes in the
 	// configuration directory. Machine Room takes its configuration
 	// directory to be the directory of this file.
-	configFileName = "machine-room.conf"
+	configFileName = layout.ConfigFile
+
+	// pollIntervalEnv sets how often the agent reads its provisioning
+	// Secret, for the tests. It is not documented.
+	pollIntervalEnv = "HOLOS_AGENT_TEST_POLL_INTERVAL"
+
+	// apiTimeout bounds each request to the Kubernetes API.
+	apiTimeout = 15 * time.Second
+	// stopGrace is how long the agent waits for Machine Room to stop before
+	// it starts again anyway.
+	stopGrace = 15 * time.Second
 )
 
 // machineSigningKey is the hex encoded ed25519 public key Machine Room
@@ -106,16 +123,92 @@ func run() error {
 		return err
 	}
 
-	w := provision.Waiter{ConfigFile: configFile, Log: log}
-	if err := w.Wait(ctx); err != nil {
+	client, err := kubeClient()
+	if err != nil {
+		return err
+	}
+	e := &enroll.Enroller{
+		ConfigDir: configDir,
+		DataDir:   layout.DataDir,
+		Namespace: site.Namespace,
+		Client:    client,
+		Log:       log,
+	}
+	if v := os.Getenv(pollIntervalEnv); v != "" {
+		if e.PollInterval, err = time.ParseDuration(v); err != nil {
+			return fmt.Errorf("%s: %w", pollIntervalEnv, err)
+		}
+	}
+	if err := e.Prepare(ctx); err != nil {
 		if errors.Is(err, context.Canceled) {
-			log.Info("Stopped before provisioning")
+			log.Info("Stopped before enrolling")
 			return nil
 		}
 		return err
 	}
 
-	return app.Run(ctx)
+	// Machine Room tells nothing of the uplink: its ReadyFunc runs once the
+	// site's server connects to the site's own broker. So the enrollment is
+	// finished beside it, by connecting to the uplink as the site.
+	supervised := make(chan error, 1)
+	go func() {
+		if err := e.Supervise(ctx); err != nil {
+			supervised <- err
+		}
+	}()
+	ran := make(chan error, 1)
+	go func() { ran <- app.Run(ctx) }()
+
+	select {
+	case err := <-ran:
+		return err
+	case err := <-supervised:
+		stop()
+		select {
+		case <-ran:
+		case <-time.After(stopGrace):
+			log.Warnf("Machine Room did not stop within %s", stopGrace)
+		}
+		if !errors.Is(err, enroll.ErrRestart) {
+			return err
+		}
+		log.Info("Starting again")
+		return restart()
+	}
+}
+
+// kubeClient returns a client of the Kubernetes API: the one of the pod's
+// ServiceAccount, or outside a cluster, of the kubeconfig KUBECONFIG names.
+func kubeClient() (kubernetes.Interface, error) {
+	cfg, err := rest.InClusterConfig()
+	if errors.Is(err, rest.ErrNotInCluster) {
+		path := os.Getenv(clientcmd.RecommendedConfigPathEnvVar)
+		if path == "" {
+			return nil, fmt.Errorf("not in a Kubernetes pod, and %s is not set", clientcmd.RecommendedConfigPathEnvVar)
+		}
+		cfg, err = clientcmd.BuildConfigFromFlags("", path)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("configure the Kubernetes client: %w", err)
+	}
+	cfg.UserAgent = "holos-agent/" + version
+	cfg.Timeout = apiTimeout
+	return kubernetes.NewForConfig(cfg)
+}
+
+// restart replaces the process with a new one of the same binary, as
+// Machine Room does once it enrolled, so the new process starts from what
+// is in the configuration directory and the Secret. It returns only if it
+// fails.
+func restart() error {
+	exe, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("start again: %w", err)
+	}
+	if err := syscall.Exec(exe, os.Args, os.Environ()); err != nil {
+		return fmt.Errorf("start again: %w", err)
+	}
+	return nil
 }
 
 // checkConfigDir returns an error if Machine Room cannot use dir as its

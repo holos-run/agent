@@ -1,0 +1,49 @@
+// Copyright 2026 The Holos Authors
+// SPDX-License-Identifier: Apache-2.0
+
+// Package layout names the files and directories of Machine Room and of the
+// agent on the agent's volume.
+package layout
+
+// DataDir is Machine Room's data directory, which Machine Room fixes: its
+// JetStream store, replication state, submission spool and status file.
+const DataDir = "/var/lib/choria/machine-room"
+
+// The names of the files and directories in Machine Room's configuration
+// directory.
+const (
+	// ConfigFile is the configuration enrollment writes. Choria writes it
+	// last, after server.jwt, by renaming a temporary file.
+	ConfigFile = "machine-room.conf"
+	// TokenFile is the provisioning token Machine Room enrolls with.
+	TokenFile = "provisioning.jwt"
+	JWTFile   = "server.jwt"
+	SeedFile  = "server.seed"
+	// NKeyFile is the site's NATS key. Machine Room makes it when it starts
+	// and it has none.
+	NKeyFile = "nats.nkey"
+	// CredsFile is the site's NATS credentials, which Machine Room writes
+	// from the enrolled configuration.
+	CredsFile = "nats.creds"
+	// The broker's single use CA, certificate and key, which Machine Room
+	// makes at each start.
+	CAFile   = "ca.pem"
+	CertFile = "cert.pem"
+	KeyFile  = "key.pem"
+	// FactsFile is the facts Machine Room writes.
+	FactsFile = "instance.json"
+	// MachinesDir is Machine Room's store of autonomous agents.
+	MachinesDir = "machines"
+	// StateFile is the agent's own record of enrollment.
+	StateFile = "enrollment.json"
+)
+
+// Identity are the files of an enrolled site. Machine Room runs from them,
+// without enrolling, when every one is present.
+var Identity = []string{ConfigFile, JWTFile, SeedFile, NKeyFile}
+
+// Reset are what Machine Room's reset command removes from the
+// configuration directory: the identity, the NATS credentials, the broker's
+// certificates, the facts and the autonomous agents. The configuration file
+// is first, so a site whose reset stopped half way has no identity.
+var Reset = []string{ConfigFile, JWTFile, SeedFile, NKeyFile, CredsFile, CAFile, CertFile, KeyFile, FactsFile, MachinesDir}

@@ -118,10 +118,9 @@ spec:
         app.kubernetes.io/part-of: holos
     spec:
       serviceAccountName: holos-agent
-      # This release does not use the Kubernetes API yet. Later ones read
-      # the provisioning Secret, write the status ConfigMap and count the
-      # namespace's Stacks with it. The token and the RoleBinding are here
-      # now, so an install does not change when they do.
+      # The agent reads and deletes its provisioning Secret with the token.
+      # Later releases write the status ConfigMap and count the namespace's
+      # Stacks with it too.
       automountServiceAccountToken: true
       securityContext:
         runAsNonRoot: true
@@ -137,7 +136,8 @@ spec:
           image: HOLOS_AGENT_IMAGE
           env:
             # Machine Room's configuration directory: the provisioning token,
-            # and the seed, JWT, NATS key and credentials provisioning writes.
+            # the seed, JWT, NATS key and credentials enrollment writes, and
+            # the agent's record of the tokens it enrolled with.
             - name: HOLOS_AGENT_CONFIG_DIR
               value: /var/lib/holos-agent
             - name: HOLOS_AGENT_NAMESPACE
