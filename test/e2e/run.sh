@@ -14,21 +14,22 @@
 #     the status ConfigMap, the NetworkPolicy and the StatefulSet, whose claim
 #     template makes the volume, and the agent runs and is Ready;
 #   - a second HolosAgent in the namespace is refused;
-#   - the agent's conditions in the status ConfigMap reach the instance, but
-#     not Running, Ready or KRO's own types, nor a malformed one, and KRO
-#     leaves the data the agent wrote;
+#   - the agent writes its own conditions to the status ConfigMap, as the
+#     field manager holos-agent, and they reach the instance; KRO's
+#     reconcile leaves the key to the agent;
 #   - the spec sets the delivery mode, the publish rule and the CA, and
 #     keeps the volume;
 #   - a misnamed CA stops the agent, its conditions turn Unknown, and naming
 #     the CA again starts it;
-#   - deleting the HolosAgent deletes its objects and the volume;
+#   - deleting the HolosAgent deletes the agent and its volume, and the
+#     agent does not make the status ConfigMap again;
 #   - kubectl apply -n of holos-agent.yaml installs the agent with admin
-#     alone, and applying it again leaves the data the agent wrote;
+#     alone, and applying it again leaves the key the agent wrote;
 #   - the agent waits for the provisioning Secret, says why it does not
 #     enroll with an expired token or one whose enroll address has a
 #     certificate it does not trust, enrolls with a token whose address
 #     answers, and says ProvisioningFailed when that token expires, since no
-#     hub enrolls it;
+#     hub enrolls it, in its log and in the status ConfigMap;
 #   - holos-agent-stacks-rbac.yaml applies only for an owner who reads
 #     Stacks, and lets the agent read them.
 #
@@ -125,13 +126,18 @@ condition() {
 }
 has_condition() { [[ "$(condition "$1")" == "$2" ]]; }
 
-# write_status writes the agent's status as the agent does: as its own
-# ServiceAccount, with its own field manager.
-write_status() {
-  local ns="$1" json="$2"
-  kubectl -n "$ns" patch configmap holos-agent-status --type merge \
-    --as "system:serviceaccount:$ns:holos-agent" --field-manager holos-agent \
-    -p "$(jq -n --arg v "$json" '{data: {"status.json": $v}}')"
+# agent_condition prints the status and reason of the condition of the type
+# given that the agent wrote to the status ConfigMap of the namespace.
+agent_condition() {
+  status_json "$1" | jq -r --arg t "$2" '.conditions[] | select(.type == $t) | "\(.status) \(.reason)"'
+}
+has_agent_condition() { [[ "$(agent_condition "$1" "$2")" == "$3" ]]; }
+
+# key_owners prints the field managers that own a field of the status
+# ConfigMap's data, each with the fields it owns there.
+key_owners() {
+  kubectl -n "$1" get configmap holos-agent-status --show-managed-fields -o json |
+    jq -c '[.metadata.managedFields[] | select(.fieldsV1["f:data"]) | {manager, operation, keys: (.fieldsV1["f:data"] | keys)}]'
 }
 
 # logged succeeds once the agent's log in the namespace holds the text, in
@@ -242,8 +248,6 @@ equals "the RoleBinding's role" \
 equals "the RoleBinding's subjects" \
   "$(kubectl -n "$kro_ns" get rolebinding holos-agent -o jsonpath='{.subjects}')" \
   "[{\"kind\":\"ServiceAccount\",\"name\":\"holos-agent\",\"namespace\":\"$kro_ns\"}]"
-equals "the status ConfigMap's data" \
-  "$(kubectl -n "$kro_ns" get configmap holos-agent-status -o jsonpath='{.data}')" ""
 equals "the NetworkPolicy's policy types" \
   "$(kubectl -n "$kro_ns" get networkpolicy holos-agent -o jsonpath='{.spec.policyTypes}')" '["Ingress","Egress"]'
 equals "the volume" "$(kubectl -n "$kro_ns" get pvc state-holos-agent-0 -o jsonpath='{.status.phase}')" "Bound"
@@ -274,12 +278,15 @@ grep -q 'supported values: "holos-agent"' <<<"$out" || fail "a second HolosAgent
 echo "refused: $out"
 
 step "the agent's conditions reach the HolosAgent"
-enrolled='{"conditions":[{"type":"Enrolled","status":"True","reason":"Provisioned","message":"enrolled"},{"type":"Running","status":"False","reason":"Spoofed","message":""},{"type":"Ready","status":"False","reason":"Spoofed","message":""},{"type":"ResourcesReady","status":"False","reason":"Spoofed","message":""}]}'
-write_status "$kro_ns" "$enrolled"
-eventually "the HolosAgent is Enrolled" 60 has_condition Enrolled "True Provisioned"
-equals "Running, which the agent may not write" "$(condition Running)" "True PodReady"
-equals "Ready, which the agent may not write" "$(condition Ready)" "True AgentRunning"
+eventually "the HolosAgent says the agent waits for a token" 60 has_condition Enrolled "False ProvisioningTokenMissing"
+equals "UplinkConnected before the site enrolls" "$(condition UplinkConnected)" "Unknown NotEnrolled"
+equals "Reporting in this release" "$(condition Reporting)" "Unknown NotStarted"
+equals "IdentityValid before the site enrolls" "$(condition IdentityValid)" "Unknown NotEnrolled"
 equals "ResourcesReady, which the agent may not write" "$(condition ResourcesReady)" " "
+status_json "$kro_ns" | jq -e '.lastProbeTime | fromdateiso8601' >/dev/null || fail "the status has no lastProbeTime: $(status_json "$kro_ns")"
+grep -q 'Remedy: open the project' <<<"$(status_json "$kro_ns")" || fail "the message has no remedy: $(status_json "$kro_ns")"
+owners='[{"manager":"holos-agent","operation":"Apply","keys":["f:status.json"]}]'
+equals "the owners of the status ConfigMap's data" "$(key_owners "$kro_ns")" "$owners"
 # KRO applies the ConfigMap again in each reconcile. A change to the spec
 # makes one, which ends when the conditions observe the new generation.
 kubectl -n "$kro_ns" "${as_owner[@]}" patch holosagent holos-agent --type merge -p '{"spec":{"publishRule":"false"}}'
@@ -289,7 +296,8 @@ observed() {
   [[ "$(kubectl -n "$kro_ns" get holosagent holos-agent -o jsonpath='{.status.conditions[?(@.type=="Running")].observedGeneration}')" == "$g" ]]
 }
 eventually "KRO reconciles the new generation" 60 observed
-equals "the status KRO left" "$(status_json "$kro_ns")" "$enrolled"
+equals "the owners after KRO's reconcile" "$(key_owners "$kro_ns")" "$owners"
+equals "Enrolled after KRO's reconcile" "$(agent_condition "$kro_ns" Enrolled)" "False ProvisioningTokenMissing"
 
 step "the spec sets the delivery mode, the publish rule and the CA"
 kubectl -n "$kro_ns" "${as_owner[@]}" create configmap corp-ca --from-literal=ca.crt=placeholder
@@ -304,7 +312,8 @@ equals "the delivery mode" "$(env_of HOLOS_AGENT_DELIVERY_MODE)" "ChangeTicket"
 equals "the publish rule" "$(env_of HOLOS_AGENT_PUBLISH_RULE)" "true"
 equals "SSL_CERT_DIR" "$(env_of SSL_CERT_DIR)" "/etc/ssl/certs:/etc/holos-agent/ca"
 equals "the volume, kept" "$(kubectl -n "$kro_ns" get pvc state-holos-agent-0 -o jsonpath='{.metadata.uid}')" "$pvc_uid"
-equals "the status, kept" "$(status_json "$kro_ns")" "$enrolled"
+equals "the owners, kept" "$(key_owners "$kro_ns")" "$owners"
+eventually "the new pod writes its conditions" 60 has_condition Enrolled "False ProvisioningTokenMissing"
 
 step "the agent's conditions are Unknown while it does not run"
 kubectl -n "$kro_ns" "${as_owner[@]}" patch holosagent holos-agent --type merge -p '{"spec":{"caBundle":"missing-ca"}}'
@@ -317,43 +326,47 @@ eventually "the StatefulSet mounts the CA again" 120 sh -c \
   "kubectl -n $kro_ns get statefulset holos-agent -o jsonpath='{.spec.template.spec.volumes[?(@.name==\"ca\")].configMap.name}' | grep -qx corp-ca"
 kubectl -n "$kro_ns" rollout status statefulset/holos-agent --timeout=180s
 eventually "the HolosAgent is Running again" 60 has_condition Running "True PodReady"
-
-step "the agent's conditions are checked"
-write_status "$kro_ns" '{"conditions":[{"type":"Enrolled","status":"Yes"},{"type":"Replicating","status":"False","reason":7}]}'
-eventually "a malformed condition is left out" 60 has_condition Replicating "False "
-equals "Enrolled, whose status is not one" "$(condition Enrolled)" " "
-write_status "$kro_ns" '[1, 2]'
-eventually "a value that is not an object gives no conditions" 60 has_condition Replicating " "
+eventually "Enrolled is the agent's again" 60 has_condition Enrolled "False ProvisioningTokenMissing"
 
 step "deleting the HolosAgent deletes the agent and its volume"
 kubectl -n "$kro_ns" "${as_owner[@]}" delete holosagent holos-agent --timeout=120s
 kubectl -n "$kro_ns" wait --for=delete pvc/state-holos-agent-0 --timeout=120s
 for obj in serviceaccount/holos-agent rolebinding/holos-agent configmap/holos-agent-status \
-  networkpolicy/holos-agent statefulset/holos-agent; do
+  networkpolicy/holos-agent statefulset/holos-agent pod/holos-agent-0; do
   eventually "$obj is deleted" 60 sh -c "! kubectl -n $kro_ns get $obj"
 done
+# An agent that wrote its status while it stopped would make the ConfigMap
+# again.
+kubectl -n "$kro_ns" get configmap holos-agent-status >/dev/null 2>&1 && fail "the status ConfigMap is back"
 
 step "kubectl apply -n of holos-agent.yaml, as an owner with admin alone"
 kubectl -n "$plain_ns" "${as_owner[@]}" apply -f "$work/holos-agent.yaml"
 kubectl -n "$plain_ns" rollout status statefulset/holos-agent --timeout=180s
 equals "the volume" "$(kubectl -n "$plain_ns" get pvc state-holos-agent-0 -o jsonpath='{.status.phase}')" "Bound"
-write_status "$plain_ns" "$enrolled"
+eventually "the agent writes its status" 60 has_agent_condition "$plain_ns" Enrolled "False ProvisioningTokenMissing"
 kubectl -n "$plain_ns" "${as_owner[@]}" apply -f "$work/holos-agent.yaml"
-equals "the status, kept" "$(status_json "$plain_ns")" "$enrolled"
+equals "the owners after a re-apply" "$(key_owners "$plain_ns")" "$owners"
+equals "Enrolled after a re-apply" "$(agent_condition "$plain_ns" Enrolled)" "False ProvisioningTokenMissing"
 
 step "the agent enrolls from the provisioning Secret"
 eventually "the agent waits for the Secret" 60 logged "$plain_ns" reason=ProvisioningTokenMissing
 provisioning "$plain_ns" e2e-expired wss://enroll.invalid:443 -1h
 eventually "the agent refuses the expired token" 60 logged "$plain_ns" reason=ProvisioningTokenExpired
+eventually "the status says the token expired" 30 has_agent_condition "$plain_ns" Enrolled "False ProvisioningTokenExpired"
 # The API's certificate is signed by the cluster's CA, which the agent does
 # not trust.
 provisioning "$plain_ns" e2e-untrusted wss://kubernetes.default.svc:443 1h
 eventually "the agent does not trust the enroll address" 60 logged "$plain_ns" reason=CAUntrusted
+eventually "the status says the CA is untrusted" 30 has_agent_condition "$plain_ns" Enrolled "False CAUntrusted"
 # A nats address is checked by a TCP connection alone, so the agent writes
 # the token and Machine Room tries to enroll with it, which no hub answers.
-provisioning "$plain_ns" e2e-unenrollable nats://kubernetes.default.svc:443 45s
+# It is valid long enough that a slow runner still sees Enrolling.
+provisioning "$plain_ns" e2e-unenrollable nats://kubernetes.default.svc:443 3m
 eventually "the agent enrolls with the token" 60 logged "$plain_ns" "Enrolling with token e2e-unenrollable"
-eventually "the agent says the enrollment failed" 120 logged "$plain_ns" reason=ProvisioningFailed
+eventually "the status says the agent enrolls" 30 has_agent_condition "$plain_ns" Enrolled "False Enrolling"
+eventually "the agent says the enrollment failed" 300 logged "$plain_ns" reason=ProvisioningFailed
+eventually "the status says the enrollment failed" 30 has_agent_condition "$plain_ns" Enrolled "False ProvisioningFailed"
+equals "UplinkConnected with no identity" "$(agent_condition "$plain_ns" UplinkConnected)" "Unknown NotEnrolled"
 equals "the Secret of the failed token" \
   "$(kubectl -n "$plain_ns" get secret holos-agent-provisioning -o jsonpath='{.data.token-id}' | base64 -d)" "e2e-unenrollable"
 

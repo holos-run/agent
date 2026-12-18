@@ -9,9 +9,11 @@
 // Machine Room's configuration directory holds an identity to keep, then
 // runs Machine Room's run command with the configuration file in that
 // directory, and beside it finishes the enrollment once the site reaches the
-// uplink. The directory is HOLOS_AGENT_CONFIG_DIR, /var/lib/holos-agent by
-// default. The agent reaches the Kubernetes API from inside its pod, or
-// through the kubeconfig KUBECONFIG names.
+// uplink, and probes the uplink once it did. From its start it writes its
+// conditions to the ConfigMap holos-agent-status. The directory is
+// HOLOS_AGENT_CONFIG_DIR, /var/lib/holos-agent by default. The agent reaches
+// the Kubernetes API from inside its pod, or through the kubeconfig
+// KUBECONFIG names.
 //
 // With arguments it hands them to Machine Room's command line unchanged.
 // Machine Room refreshes its facts that way, by running
@@ -26,6 +28,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unicode"
@@ -40,6 +43,8 @@ import (
 	"github.com/holos-run/agent/internal/enroll"
 	"github.com/holos-run/agent/internal/facts"
 	"github.com/holos-run/agent/internal/layout"
+	"github.com/holos-run/agent/internal/status"
+	"github.com/holos-run/agent/internal/uplink"
 )
 
 // version is set at build time with -ldflags "-X main.version=<tag>".
@@ -117,22 +122,33 @@ func run() error {
 	}
 	log.Infof("Starting holos-agent %s for namespace %s with configuration directory %s", version, site.Namespace, configDir)
 
+	client, err := kubeClient()
+	if err != nil {
+		return err
+	}
+	// The conditions are written from the start, so a site that cannot
+	// enroll says why in the ConfigMap as well as in the log.
+	conditions := status.NewWriter(client, site.Namespace, log)
+	conditions.File = filepath.Join(configDir, layout.StatusFile)
+	go conditions.Run(ctx)
+	// The last conditions are written as the agent stops, with a context
+	// of their own, since ctx may have ended.
+	defer flushStatus(conditions)
+
 	opts.Args = []string{"run", "--config", configFile}
+	opts.ReadyFunc = ready(conditions)
 	app, err := machineroom.New(opts)
 	if err != nil {
 		return err
 	}
 
-	client, err := kubeClient()
-	if err != nil {
-		return err
-	}
 	e := &enroll.Enroller{
 		ConfigDir: configDir,
 		DataDir:   layout.DataDir,
 		Namespace: site.Namespace,
 		Client:    client,
 		Log:       log,
+		Status:    conditions,
 	}
 	if v := os.Getenv(pollIntervalEnv); v != "" {
 		if e.PollInterval, err = time.ParseDuration(v); err != nil {
@@ -173,8 +189,21 @@ func run() error {
 			return err
 		}
 		log.Info("Starting again")
+		// The new process replaces this one, and runs no deferred call.
+		flushStatus(conditions)
 		return restart()
 	}
+}
+
+// flushTimeout bounds the last write of the conditions as the agent stops.
+const flushTimeout = 5 * time.Second
+
+// flushStatus writes the conditions once more, if they changed since the
+// last write, with a short context of its own.
+func flushStatus(conditions *status.Writer) {
+	ctx, cancel := context.WithTimeout(context.Background(), flushTimeout)
+	defer cancel()
+	_ = conditions.Flush(ctx)
 }
 
 // kubeClient returns a client of the Kubernetes API: the one of the pod's
@@ -244,24 +273,45 @@ func options() machineroom.Options {
 		NoDiskFacts:     true,
 		AdditionalFacts: additionalFacts,
 
-		// Later work adds the agent's plugins and what it does once the site
-		// is ready.
-		Plugins:   map[string]plugin.Pluggable{},
-		ReadyFunc: ready,
+		// Later work adds the agent's plugins. run sets ReadyFunc.
+		Plugins: map[string]plugin.Pluggable{},
 	}
 }
 
 // additionalFacts returns the site's facts from the file the agent wrote in
-// the configuration directory when it started.
+// the configuration directory when it started, and the count of the
+// uplink's reconnects from the status the agent last wrote there, if it
+// counts them.
 func additionalFacts(_ context.Context, opts machineroom.RuntimeOptions, _ *logrus.Entry) (map[string]any, error) {
-	site, err := facts.Read(opts.ConfigurationDirectory())
+	dir := opts.ConfigurationDirectory()
+	site, err := facts.Read(dir)
 	if err != nil {
 		return nil, err
 	}
-	return site.Map(), nil
+	m := site.Map()
+	if st, err := status.ReadFile(filepath.Join(dir, layout.StatusFile)); err == nil && st.UplinkReconnects != nil {
+		m[facts.UplinkReconnectsKey] = *st.UplinkReconnects
+	}
+	return m, nil
 }
 
-// ready is called once provisioning completes and the site is running.
-func ready(_ context.Context, _ machineroom.RuntimeOptions, log *logrus.Entry) {
-	log.Info("Site is ready")
+// ready returns the function Machine Room calls once the site runs
+// enrolled. It counts the reconnects of Machine Room's connections to the
+// uplink, from the logger Machine Room hands it, which its
+// stream-replicator logs to, into the conditions' UplinkReconnects.
+func ready(conditions *status.Writer) machineroom.ReadyFunc {
+	var once sync.Once
+	return func(_ context.Context, opts machineroom.RuntimeOptions, log *logrus.Entry) {
+		once.Do(func() {
+			cfg, err := uplink.ReadConfig(filepath.Join(opts.ConfigurationDirectory(), layout.ConfigFile))
+			if err != nil {
+				log.Warnf("Not counting the uplink's reconnects: %v", err)
+				return
+			}
+			hook := status.NewReconnectHook(cfg[uplink.SourceHostKey])
+			log.Logger.AddHook(hook)
+			conditions.CountReconnects(hook.Count)
+			log.Info("Site is ready")
+		})
+	}
 }

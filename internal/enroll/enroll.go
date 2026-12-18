@@ -26,6 +26,17 @@
 // returns ErrRestart when the agent must start again: a new token arrived
 // whose enroll address answers, or a previous identity is to be put back.
 //
+// Once the site enrolled, Supervise probes the uplink each ProbeInterval:
+// it connects as the site, with the site's own credentials, and closes the
+// connection. That sets UplinkConnected, and the site's identity's expiry
+// sets IdentityValid.
+//
+// # Conditions
+//
+// The Enroller sets the conditions Enrolled, UplinkConnected and
+// IdentityValid of its status.Writer, which logs them and writes them to
+// the ConfigMap holos-agent-status.
+//
 // # The volume
 //
 // The agent keeps its own record, enrollment.json, beside Machine Room's
@@ -67,8 +78,9 @@ import (
 
 // The intervals an Enroller uses when its own are not set.
 const (
-	DefaultPollInterval = 10 * time.Second
-	DefaultLogInterval  = time.Minute
+	DefaultPollInterval  = 10 * time.Second
+	DefaultLogInterval   = status.DefaultLogInterval
+	DefaultProbeInterval = time.Minute
 )
 
 // MaxEnrollTime bounds an enrollment over an identity moved aside: if the
@@ -94,13 +106,19 @@ type Enroller struct {
 	Client kubernetes.Interface
 	// Log is where the Enroller logs.
 	Log *logrus.Entry
+	// Status holds the conditions the Enroller sets. If nil, the Enroller
+	// makes one that only logs, with its LogInterval and Now.
+	Status *status.Writer
 
 	// PollInterval is how often to read the Secret and look at the
 	// directory. DefaultPollInterval if not positive.
 	PollInterval time.Duration
-	// LogInterval is how often to log again a condition that has not
-	// changed. DefaultLogInterval if not positive.
+	// LogInterval is how often the Status the Enroller makes logs again a
+	// condition that has not changed. DefaultLogInterval if not positive.
 	LogInterval time.Duration
+	// ProbeInterval is how often to probe the uplink once the site
+	// enrolled. DefaultProbeInterval if not positive.
+	ProbeInterval time.Duration
 
 	// Now returns the time. time.Now if nil.
 	Now func() time.Time
@@ -109,9 +127,13 @@ type Enroller struct {
 	// Check connects to the uplink as the site. uplink.Check if nil.
 	Check func(ctx context.Context, configDir string) error
 
-	last   status.Condition
-	logged time.Time
 	noted  string
+	probed time.Time
+	// natsExpiry is when the site's NATS user JWT expires, as last read.
+	natsExpiry time.Time
+	// failures and violations count the failed probes, and the
+	// authorization violations, in a row.
+	failures, violations int
 }
 
 // Prepare returns nil once Machine Room can start: the configuration
@@ -134,6 +156,7 @@ func (e *Enroller) Prepare(ctx context.Context) error {
 }
 
 func (e *Enroller) prepare(ctx context.Context) (bool, error) {
+	e.status().Touch()
 	v := e.vol()
 	st, err := v.readState()
 	if err != nil {
@@ -174,6 +197,11 @@ func (e *Enroller) prepare(ctx context.Context) (bool, error) {
 	apiErr := tokErr != nil && !errors.Is(tokErr, errInvalidToken)
 
 	if identity {
+		e.checkIdentity()
+	} else {
+		e.notEnrolled()
+	}
+	if identity {
 		// An identity the uplink confirmed, or put back, supersedes any
 		// older one left aside.
 		if backup && st.Enrolling == "" {
@@ -185,6 +213,7 @@ func (e *Enroller) prepare(ctx context.Context) (bool, error) {
 		if apiErr {
 			// The Secret can wait: a later token is Supervise's.
 			e.Log.Warnf("Could not read the provisioning Secret; starting with the identity in %s: %v", e.ConfigDir, tokErr)
+			e.reportIdentity(st)
 			return true, nil
 		}
 		if !e.isNew(st, tok, tokErr) {
@@ -196,11 +225,13 @@ func (e *Enroller) prepare(ctx context.Context) (bool, error) {
 			} else {
 				e.Log.Infof("Starting with the identity in %s, enrolled with token %s; the uplink has not confirmed it yet", e.ConfigDir, st.Enrolling)
 			}
+			e.reportIdentity(st)
 			return true, nil
 		}
 		if tok.Expired(e.now()) {
-			e.report(status.False, status.ProvisioningTokenExpired,
+			e.note(tok.SecretVersion, status.ProvisioningTokenExpired,
 				fmt.Sprintf("token %s in the Secret %s expired at %s; keeping the site's identity", tok.ID, SecretName, stamp(tok.Expires)))
+			e.reportIdentity(st)
 			return true, nil
 		}
 		e.Log.Infof("The Secret %s holds token %s, which the site has not used: enrolling again with it", SecretName, tok.ID)
@@ -254,6 +285,7 @@ func (e *Enroller) enroll(ctx context.Context, st State, tok *Token, keep bool) 
 		} else if err := v.discard(); err != nil {
 			return false, fmt.Errorf("discard what an earlier enrollment left: %w", err)
 		}
+		e.notEnrolled()
 		st.Enrolling, st.Started = tok.ID, e.now()
 		if err := v.writeState(st); err != nil {
 			return false, err
@@ -263,6 +295,7 @@ func (e *Enroller) enroll(ctx context.Context, st State, tok *Token, keep bool) 
 		return false, err
 	}
 	e.Log.Infof("Enrolling with token %s through %s; it expires at %s", tok.ID, uplink.Redact(reached), stamp(tok.Expires))
+	e.reportIdentity(st)
 	return true, nil
 }
 
@@ -328,6 +361,7 @@ func (e *Enroller) Supervise(ctx context.Context) error {
 }
 
 func (e *Enroller) supervise(ctx context.Context) error {
+	e.status().Touch()
 	v := e.vol()
 	st, err := v.readState()
 	if err != nil {
@@ -358,13 +392,23 @@ func (e *Enroller) supervise(ctx context.Context) error {
 		return ErrRestart
 	}
 
+	if identity {
+		e.checkIdentity()
+		if e.status().Get(status.UplinkConnected).Reason == status.NotEnrolled {
+			e.status().Set(status.Condition{Type: status.UplinkConnected, Status: status.Unknown, Reason: status.Starting,
+				Message: "the agent has not probed the uplink yet"})
+		}
+	}
 	switch {
 	case st.Enrolling != "" && identity:
 		err := e.check(ctx)
+		e.reportUplink(err, false)
 		if err == nil {
+			// The check is the first probe.
+			e.probed = e.now()
 			return e.finish(ctx, st, tok)
 		}
-		e.report(status.False, uplink.ReasonOf(err), "enrolled, but the site's connection to the uplink failed: "+err.Error())
+		e.report(status.False, e.uplinkReason(err, false), "enrolled, but the site's connection to the uplink failed: "+err.Error())
 		return e.giveUp(st, "the uplink did not accept the new identity in time")
 	case st.Enrolling != "" && e.pendingFailed():
 		e.report(status.False, status.ProvisioningFailed,
@@ -376,7 +420,132 @@ func (e *Enroller) supervise(ctx context.Context) error {
 		e.Log.Infof("The Secret %s holds token %s, which the site used already: deleting the Secret", SecretName, tok.ID)
 		e.deleteSecret(ctx, tok)
 	}
+	if st.Enrolling == "" && identity {
+		e.reportIdentity(st)
+		e.probe(ctx)
+	}
 	return nil
+}
+
+// probe connects to the uplink as the site, if ProbeInterval passed since
+// it last did, and sets UplinkConnected from what happened.
+func (e *Enroller) probe(ctx context.Context) {
+	now := e.now()
+	if !e.probed.IsZero() && now.Sub(e.probed) < positive(e.ProbeInterval, DefaultProbeInterval) {
+		return
+	}
+	e.probed = now
+	e.reportUplink(e.check(ctx), true)
+}
+
+// How many failed probes in a row make UplinkConnected False, so one
+// dropped connection does not. Credentials the uplink accepted before take
+// more authorization violations in a row to be called Revoked.
+const (
+	failuresBeforeFalse     = 2
+	violationsBeforeRevoked = 3
+)
+
+// reportUplink sets UplinkConnected from the error of a connection to the
+// uplink as the site. accepted says whether the uplink accepted the site's
+// credentials before. Until enough probes fail in a row, the condition
+// keeps its status and reason, and its message says so.
+func (e *Enroller) reportUplink(err error, accepted bool) {
+	if err == nil {
+		e.failures, e.violations = 0, 0
+		e.status().Set(status.Condition{Type: status.UplinkConnected, Status: status.True, Reason: status.Connected,
+			Message: "the site connected to the uplink with its own credentials"})
+		return
+	}
+	e.failures++
+	if uplink.IsAuthorizationViolation(err) {
+		e.violations++
+	} else {
+		e.violations = 0
+	}
+	r := e.uplinkReason(err, accepted)
+	n, need := e.failures, failuresBeforeFalse
+	if r == status.Revoked && uplink.ReasonOf(err) != status.Revoked {
+		n, need = e.violations, violationsBeforeRevoked
+	}
+	if n < need {
+		prev := e.status().Get(status.UplinkConnected)
+		e.status().Set(status.Condition{Type: prev.Type, Status: prev.Status, Reason: prev.Reason,
+			Message: fmt.Sprintf("%d probe(s) of the uplink failed in a row, of %d before the agent says %s: %v", n, need, r, err)})
+		return
+	}
+	c := status.Condition{Type: status.UplinkConnected, Status: status.False, Reason: r, Message: err.Error()}
+	if r == status.IdentityUnreadable {
+		c.Status = status.Unknown
+	}
+	e.status().Set(c)
+}
+
+// uplinkReason returns the reason of a failed connection to the uplink as
+// the site. The uplink refuses a new connection with an authorization
+// violation whether it never accepted the credentials, revoked them, or
+// they expired, so the agent tells them apart by what it knows: a NATS user
+// JWT that expired is IdentityExpired, and credentials the uplink accepted
+// before are Revoked.
+func (e *Enroller) uplinkReason(err error, accepted bool) status.Reason {
+	r := uplink.ReasonOf(err)
+	if r != status.UplinkUnauthorized || !uplink.IsAuthorizationViolation(err) {
+		return r
+	}
+	switch {
+	case !e.natsExpiry.IsZero() && !e.now().Before(e.natsExpiry):
+		return status.IdentityExpired
+	case accepted:
+		return status.Revoked
+	}
+	return r
+}
+
+// notEnrolled sets UplinkConnected and IdentityValid for a site with no
+// identity.
+func (e *Enroller) notEnrolled() {
+	for _, t := range []status.ConditionType{status.UplinkConnected, status.IdentityValid} {
+		e.status().Set(status.Condition{Type: t, Status: status.Unknown, Reason: status.NotEnrolled,
+			Message: "the site has not enrolled; Enrolled says why"})
+	}
+}
+
+// checkIdentity sets IdentityValid from the expiry of the site's identity.
+func (e *Enroller) checkIdentity() {
+	c := status.Condition{Type: status.IdentityValid}
+	exp, err := IdentityExpiry(e.ConfigDir)
+	if natsExp, err := NATSUserExpiry(e.ConfigDir); err == nil {
+		e.natsExpiry = natsExp
+	}
+	now := e.now()
+	switch {
+	case err != nil:
+		c.Status, c.Reason, c.Message = status.Unknown, status.IdentityUnreadable, err.Error()
+	case exp.IsZero():
+		c.Status, c.Reason, c.Message = status.True, status.Valid, "the site's identity does not expire"
+	case !now.Before(exp):
+		c.Status, c.Reason, c.Message = status.False, status.IdentityExpired, "the site's identity expired at "+stamp(exp)
+	case exp.Sub(now) < status.ExpiringWithin:
+		c.Status, c.Reason, c.Message = status.True, status.IdentityExpiring, "the site's identity expires at "+stamp(exp)
+	default:
+		c.Status, c.Reason, c.Message = status.True, status.Valid, "the site's identity is valid until "+stamp(exp)
+	}
+	e.status().Set(c)
+}
+
+// reportIdentity sets Enrolled for a site that has an identity: True if
+// the uplink accepted it, and Enrolling while it has not.
+func (e *Enroller) reportIdentity(st State) {
+	if st.Enrolling != "" {
+		e.report(status.False, status.Enrolling,
+			fmt.Sprintf("Machine Room is enrolling with token %s; the uplink has not accepted the site yet", st.Enrolling))
+		return
+	}
+	id := "an earlier token"
+	if n := len(st.Used); n > 0 {
+		id = "token " + st.Used[n-1]
+	}
+	e.report(status.True, status.Provisioned, fmt.Sprintf("enrolled with %s, and the uplink accepted the site", id))
 }
 
 // giveUp returns ErrRestart, so Prepare puts the previous identity back, if
@@ -413,7 +582,7 @@ func (e *Enroller) finish(ctx context.Context, st State, tok *Token) error {
 	if err := v.writeState(st); err != nil {
 		return err
 	}
-	e.report(status.True, status.Provisioned, fmt.Sprintf("enrolled with token %s and connected to the uplink", id))
+	e.reportIdentity(st)
 	return nil
 }
 
@@ -442,25 +611,24 @@ func (e *Enroller) note(version string, r status.Reason, msg string) {
 	e.Log.WithField("reason", r).Warnf("%s: %s. Remedy: %s", r, msg, r.Remedy())
 }
 
-// report logs the Enrolled condition with its remedy, when its status or
-// reason changes and each LogInterval while they do not.
+// report sets the Enrolled condition, which the Status logs with its
+// remedy.
 func (e *Enroller) report(s status.ConditionStatus, r status.Reason, msg string) {
-	c := status.Condition{Type: status.Enrolled, Status: s, Reason: r, Message: msg}
-	now := e.now()
-	if c.Status == e.last.Status && c.Reason == e.last.Reason && now.Sub(e.logged) < positive(e.LogInterval, DefaultLogInterval) {
-		return
-	}
-	e.last, e.logged = c, now
-	log := e.Log.WithFields(logrus.Fields{"condition": c.Type, "status": c.Status, "reason": c.Reason})
-	if s == status.True {
-		log.Infof("%s: %s", r, msg)
-		return
-	}
-	log.Warnf("%s: %s. Remedy: %s", r, msg, r.Remedy())
+	e.status().Set(status.Condition{Type: status.Enrolled, Status: s, Reason: r, Message: msg})
 }
 
 // Condition returns the Enrolled condition the Enroller last reported.
-func (e *Enroller) Condition() status.Condition { return e.last }
+func (e *Enroller) Condition() status.Condition { return e.status().Get(status.Enrolled) }
+
+// status returns the Enroller's Status, which it makes if it has none.
+func (e *Enroller) status() *status.Writer {
+	if e.Status == nil {
+		e.Status = status.NewWriter(nil, e.Namespace, e.Log)
+		e.Status.LogInterval = e.LogInterval
+		e.Status.Now = e.Now
+	}
+	return e.Status
+}
 
 func (e *Enroller) vol() volume {
 	data := e.DataDir

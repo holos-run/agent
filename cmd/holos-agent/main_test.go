@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -24,13 +25,18 @@ import (
 	"time"
 
 	"filippo.io/edwards25519"
+	machineroom "github.com/choria-io/machine-room"
 	"github.com/choria-io/tokens"
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/sirupsen/logrus"
+	"github.com/sirupsen/logrus/hooks/test"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/holos-run/agent/internal/enroll"
 	"github.com/holos-run/agent/internal/facts"
+	"github.com/holos-run/agent/internal/layout"
+	"github.com/holos-run/agent/internal/status"
 )
 
 // TestMachineSigningKey checks the derivation the comment on
@@ -120,10 +126,24 @@ func (o *output) String() string {
 }
 
 // fakeAPI is a Kubernetes API server that serves the provisioning Secret of
-// one namespace, or none.
+// one namespace, or none, and its status ConfigMap, whose status.json it
+// records each apply of.
 type fakeAPI struct {
-	mu     sync.Mutex
-	secret *corev1.Secret
+	mu      sync.Mutex
+	secret  *corev1.Secret
+	applied []string
+}
+
+// lastStatus returns the status the agent last applied.
+func (a *fakeAPI) lastStatus() (status.Status, string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var s status.Status
+	if len(a.applied) == 0 {
+		return s, ""
+	}
+	_ = json.Unmarshal([]byte(a.applied[len(a.applied)-1]), &s)
+	return s, a.applied[len(a.applied)-1]
 }
 
 func (a *fakeAPI) set(s *corev1.Secret) {
@@ -139,6 +159,26 @@ func (a *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/tax-team/secrets/"+enroll.SecretName && a.secret != nil {
 		_ = json.NewEncoder(w).Encode(a.secret)
 		return
+	}
+	cm := corev1.ConfigMap{
+		TypeMeta:   metav1.TypeMeta{Kind: "ConfigMap", APIVersion: "v1"},
+		ObjectMeta: metav1.ObjectMeta{Name: status.ConfigMapName, Namespace: "tax-team", UID: "uid-cm"},
+	}
+	if r.URL.Path == "/api/v1/namespaces/tax-team/configmaps/"+status.ConfigMapName {
+		switch {
+		case r.Method == http.MethodGet:
+			_ = json.NewEncoder(w).Encode(cm)
+			return
+		case r.Method == http.MethodPatch && r.Header.Get("Content-Type") == "application/apply-patch+yaml" &&
+			r.URL.Query().Get("fieldManager") == status.FieldManager:
+			var applied corev1.ConfigMap
+			if err := json.NewDecoder(r.Body).Decode(&applied); err == nil && applied.UID == cm.UID {
+				a.applied = append(a.applied, applied.Data[status.Key])
+				cm.Data = applied.Data
+				_ = json.NewEncoder(w).Encode(cm)
+				return
+			}
+		}
 	}
 	w.WriteHeader(http.StatusNotFound)
 	_ = json.NewEncoder(w).Encode(metav1.Status{
@@ -259,6 +299,25 @@ func TestStartsAndWaitsForToken(t *testing.T) {
 		}
 	}
 	waitFor("reason=ProvisioningTokenMissing")
+	waitForStatus := func(want status.Reason) {
+		t.Helper()
+		deadline := time.After(30 * time.Second)
+		for {
+			s, raw := api.lastStatus()
+			if c, _ := s.Get(status.Enrolled); c.Reason == want {
+				if s.LastProbeTime.IsZero() {
+					t.Fatalf("the status has no lastProbeTime: %s", raw)
+				}
+				return
+			}
+			select {
+			case <-deadline:
+				t.Fatalf("holos-agent did not write Enrolled %s, last %s:\n%s", want, raw, &out)
+			case <-time.After(50 * time.Millisecond):
+			}
+		}
+	}
+	waitForStatus(status.ProvisioningTokenMissing)
 
 	// It keeps waiting.
 	select {
@@ -276,6 +335,7 @@ func TestStartsAndWaitsForToken(t *testing.T) {
 		},
 	})
 	waitFor("reason=ProvisioningTokenExpired")
+	waitForStatus(status.ProvisioningTokenExpired)
 
 	site, err := facts.Read(configDir)
 	if err != nil {
@@ -298,12 +358,65 @@ func TestStartsAndWaitsForToken(t *testing.T) {
 	}
 	t.Log(out.String())
 
-	// Nothing but the facts file was written while it waited.
+	// Nothing but the facts and the status was written while it waited.
 	entries, err := os.ReadDir(configDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != 1 || entries[0].Name() != facts.FileName {
-		t.Fatalf("want only %s in the configuration directory, got %v", facts.FileName, entries)
+	names := []string{}
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	if want := []string{facts.FileName, layout.StatusFile}; !slices.Equal(names, want) {
+		t.Fatalf("want only %v in the configuration directory, got %v", want, names)
+	}
+}
+
+// runtimeOptions are Machine Room's options of a configuration directory.
+type runtimeOptions struct {
+	machineroom.RuntimeOptions
+	dir string
+}
+
+func (o runtimeOptions) ConfigurationDirectory() string { return o.dir }
+
+// TestReadyCountsReconnects: ready hooks the logger Machine Room hands it,
+// and the count reaches the status and, from the status file, the facts.
+func TestReadyCountsReconnects(t *testing.T) {
+	dir := t.TempDir()
+	if err := facts.Write(dir, facts.Site{Namespace: "tax-team", DeliveryMode: facts.OverTheAir}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, layout.ConfigFile), []byte("machine_room.source.host=wss://uplink.example:443?credentials=/x\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	opts := runtimeOptions{dir: dir}
+
+	m, err := additionalFacts(t.Context(), opts, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := m[facts.UplinkReconnectsKey]; ok {
+		t.Fatal("reported reconnects before Machine Room ran")
+	}
+
+	log, _ := test.NewNullLogger()
+	log.SetLevel(logrus.WarnLevel)
+	conditions := status.NewWriter(nil, "tax-team", logrus.NewEntry(log))
+	conditions.File = filepath.Join(dir, layout.StatusFile)
+	f := ready(conditions)
+	f(t.Context(), opts, logrus.NewEntry(log))
+	f(t.Context(), opts, logrus.NewEntry(log)) // a second call adds no second hook
+	log.WithField("stream", "SUBMIT").Warn("NATS client reconnected after a previous disconnection, connected to wss://uplink.example:443")
+	if err := conditions.Flush(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	m, err = additionalFacts(t.Context(), opts, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := m[facts.UplinkReconnectsKey]; got != int64(1) {
+		t.Fatalf("the fact %s is %v, want 1", facts.UplinkReconnectsKey, got)
 	}
 }

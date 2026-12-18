@@ -12,16 +12,18 @@ The agent:
 - renews its own identity before it expires.
 
 It adds five facts about the site to Machine Room's own facts: the
-namespace, organization, project, agent version and delivery mode. They appear
-under `machine_room.additional_facts`. Machine Room's facts about the host it
+namespace, organization, project, agent version and delivery mode, and once
+the site runs enrolled a sixth, `uplink_reconnects`, which the
+[Conditions](#conditions) section describes. They appear under
+`machine_room.additional_facts`. Machine Room's facts about the host it
 runs on are turned off.
 
 ## Current state
 
-This release enrolls the site from a provisioning Secret and replicates to
-the uplink, as Machine Room does. It does not report or renew yet, and it
-logs its conditions but does not write them to `holos-agent-status`. Later
-releases add each of those.
+This release enrolls the site from a provisioning Secret, replicates to
+the uplink, as Machine Room does, and writes its conditions to the ConfigMap
+`holos-agent-status`. It does not report or renew yet. Later releases add
+each of those.
 
 ## What it may reach
 
@@ -30,7 +32,8 @@ The agent connects out to two places, over TLS on port 443:
 - `enroll.holos.build`, to enroll,
 - `uplink.holos.build`, to replicate,
 
-and to the Kubernetes API, to read and delete its provisioning Secret. It is
+and to the Kubernetes API, to read and delete its provisioning Secret and
+to write its status to the ConfigMap `holos-agent-status`. It is
 installed with a NetworkPolicy that allows no connection in, and out only DNS
 on port 53 and TCP to ports 443 and 6443, the usual port of the API's
 servers. A NetworkPolicy cannot name a host, so holding the agent to the two
@@ -40,10 +43,11 @@ The agent is a management agent that acts for the owner of the namespace: its
 ServiceAccount is bound to the Kubernetes `admin` ClusterRole in that
 namespace, and in no other. It can do in the namespace what the namespace
 owner can do, and so can anyone who may run a pod there as its
-ServiceAccount. This release uses the binding for one Secret alone,
-`holos-agent-provisioning` in its namespace, which it reads and deletes;
-the rest is there so an install does not change when a later release uses
-more of it.
+ServiceAccount. This release uses the binding for two objects alone, in its
+namespace: the Secret `holos-agent-provisioning`, which it reads and
+deletes, and the ConfigMap `holos-agent-status`, which it reads and writes
+its status to. The rest is there so an install does not change when a later
+release uses more of it.
 
 [docs/rbac-and-egress.md](docs/rbac-and-egress.md) states the agent's rights
 and network in full, for a reviewer.
@@ -93,16 +97,27 @@ The `HolosAgent`'s `status.conditions` are, in order:
   that writes `Ready` read its own `Ready`, so the definition makes `Ready`
   from the three it is made of. When one is not `True`, `Ready` carries its
   status and reason.
-- The agent's own conditions, which the agent writes to the ConfigMap
-  `holos-agent-status`, under the key `status.json`, as one JSON object:
+- The agent's own conditions, `Enrolled`, `UplinkConnected`, `Reporting`
+  and `IdentityValid`, which the agent writes to the ConfigMap
+  `holos-agent-status`, under the key `status.json`, as one JSON object.
+  [Conditions](#conditions) says what each reason means and what to do.
 
 ```json
 {
   "conditions": [
-    {"type": "Enrolled", "status": "True", "reason": "Provisioned", "message": "enrolled through enroll.holos.build"}
-  ]
+    {"type": "Enrolled", "status": "True", "reason": "Provisioned", "message": "enrolled with token tok-1, and the uplink accepted the site"},
+    {"type": "UplinkConnected", "status": "True", "reason": "Connected", "message": "the site connected to the uplink with its own credentials"},
+    {"type": "Reporting", "status": "Unknown", "reason": "NotStarted", "message": "this release of the agent does not report usage"},
+    {"type": "IdentityValid", "status": "True", "reason": "Valid", "message": "the site's identity is valid until 2027-12-18T06:00:00Z"}
+  ],
+  "lastProbeTime": "2026-12-18T06:00:00Z",
+  "uplinkReconnects": 0
 }
 ```
+
+The definition copies the conditions alone. `lastProbeTime` is when the
+agent last looked, and `uplinkReconnects` is described under
+[Conditions](#conditions); read them in the ConfigMap.
 
 Each condition needs a `type`, a non-empty string, and a `status` of `True`,
 `False` or `Unknown`; `reason` and `message` are optional strings. The
@@ -116,10 +131,8 @@ conditions. While `Running` is not `True`, the agent's conditions are reported
 
 A value that is not JSON at all fails the expression. KRO then sets the
 instance's `status.state` to `ERROR` and keeps the agent's last conditions as
-they were, while `Running` and `Ready` stay current. Write the key whole, with
-one update.
-
-This release does not write the ConfigMap yet.
+they were, while `Running` and `Ready` stay current. The agent writes the
+key whole, with one update.
 
 ### Elsewhere
 
@@ -210,23 +223,115 @@ has for the new token. That is the one remedy for a revoked, expired
 or half enrolled agent: issue a token in the console and apply its Secret.
 An expired token does not move an identity aside.
 
-The agent logs the `Enrolled` condition when it changes, and once a minute
-while it does not, with its reason and a remedy:
+The agent sets the `Enrolled` condition at each step, and
+[Conditions](#conditions) says what each of its reasons means.
 
-| Reason | Meaning | Remedy |
-|---|---|---|
-| `ProvisioningTokenMissing` | No identity and no Secret. | Apply the Secret the project's install URL serves. |
-| `ProvisioningTokenInvalid` | The Secret lacks a key, its token does not parse or names no enroll address, or the site used it already. | Issue a new token and apply its Secret. |
-| `ProvisioningTokenExpired` | The token expired before the agent used it. | Issue a new token and apply its Secret. |
-| `ProvisioningFailed` | The token expired before Machine Room enrolled with it. The hub does not tell the site why it refused it. A site that had an identity runs it again, also when the uplink has not accepted the new identity within 15 minutes. | Read the token's state in the console, which has the reason, then issue a new token. |
-| `UplinkUnreachable` | The enroll address or the uplink did not answer: no name, no route, or no answer. | Allow DNS and TCP 443 out to the Holos endpoints. |
-| `CAUntrusted` | The enroll address or the uplink has a TLS certificate from a CA the agent does not trust, such as a TLS proxy's. | Set the `HolosAgent`'s `caBundle` to the proxy's CA. |
-| `CertificateInvalid` | The TLS certificate is not for the name the agent connected to, or not valid at the agent's time. | Check the pod's clock, and that no proxy presents its own certificate for the Holos names. |
-| `UplinkUnauthorized` | The uplink refused the site's credentials. | Issue a new token and apply its Secret. |
-| `UplinkConnectionLimit` | The uplink refused the connection for a connection limit. | Stop other agents enrolled as the site. |
-| `Provisioned` | The site enrolled and reached the uplink. | |
+## Conditions
+
+The agent holds four conditions. It writes them to the ConfigMap
+`holos-agent-status` when the status or reason of one changes, and once a
+minute while none does, with the latest messages,
+and logs each in the same words when its status or reason changes, and once a
+minute while it is not `True`. Each message ends in one line of remedy,
+`Remedy: ...`, where a remedy is needed.
+
+Read them in this order:
+
+1. Is the agent running? On Holos, read the `HolosAgent`'s `Running`
+   condition. With the plain YAML, read the pod:
+   `kubectl -n <namespace> get statefulset holos-agent`. While it is not
+   running, its conditions say nothing: the `HolosAgent` reports them
+   `Unknown` with the reason `AgentNotRunning`, and the ConfigMap holds the
+   last ones it wrote.
+2. Is the status current? `lastProbeTime` in the ConfigMap is when the agent
+   last looked; it is at most a minute or so old while the agent runs. Treat
+   conditions as stale when it is older than a few minutes, and read the log:
+   `kubectl -n <namespace> logs statefulset/holos-agent`.
+3. The conditions themselves. On Holos they are on the `HolosAgent`:
+   `kubectl -n <namespace> get holosagent holos-agent -o yaml`. With the plain
+   YAML, the ConfigMap is the status:
+
+```bash
+kubectl -n <namespace> get configmap holos-agent-status -o jsonpath='{.data.status\.json}' | jq
+```
+
+The agent tells only what it can see. The hub may refuse a site for reasons
+it does not say to the site; where the console knows more, the remedy names
+what to read there: the token's state, or the agent's (`NOT_SEEN`, `STALE`,
+`REVOKED` and its reason).
+
+### How the agent knows the uplink is up
+
+Not from Machine Room's log. Once the site enrolled, the agent makes its own
+short connection to the uplink each minute, with the site's own
+credentials, and closes it. Success makes `UplinkConnected` `True`; a failure
+is classified from the real error: no route, a certificate from an unknown
+authority, a refusal of the credentials, or a connection limit, or a file
+of the site's own the agent cannot read. One failed probe does not make
+`UplinkConnected` `False`: two in a row do, and until then it keeps its
+status and reason, and its message says how many failed. The first
+success of an enrollment is also what releases the provisioning Secret.
+
+The probe is one connection more than Machine Room's own, for a moment each
+minute. The hub sizes a project's connection limit for two sites' worth of
+connections, the console's, and a margin, so it fits.
+
+A new connection with credentials the hub revoked, or that expired, is
+refused as an authorization violation, as one with credentials it never
+accepted is, and the probe's connection is always new. The agent tells them
+apart by what it knows: a refusal while its NATS user JWT has expired is
+`IdentityExpired`, and three in a row of credentials the uplink accepted
+before are `Revoked`. A project deleted in the console refuses the site the
+same way, so it shows `Revoked` too. Only a connection open when a
+revocation reaches the hub is told it was revoked, which the probe's brief
+connection almost never is.
+
+`uplinkReconnects`, and the fact `uplink_reconnects`, are about how many times
+Machine Room's connections to the uplink reconnected since the agent
+started, counted from what Machine Room's stream-replicator logs. The count is
+approximate: it starts at 0 when Machine Room runs the enrolled site, and
+misses reconnects the log leaves out. They are absent before then.
+
+### Reasons
+
+| Condition | Status | Reason | Meaning | Remedy |
+|---|---|---|---|---|
+| `Enrolled` | `Unknown` | `Starting` | The agent has not looked yet. | |
+| `Enrolled` | `False` | `ProvisioningTokenMissing` | No identity and no Secret. | Apply the Secret the project's install URL serves. |
+| `Enrolled` | `False` | `ProvisioningTokenInvalid` | The Secret lacks a key, its token does not parse or names no enroll address, or the site used it already. | Issue a new token and apply its Secret. |
+| `Enrolled` | `False` | `ProvisioningTokenExpired` | The token expired before the agent used it. | Issue a new token and apply its Secret. |
+| `Enrolled` | `False` | `Enrolling` | Machine Room enrolls with the token, and the uplink has not accepted the site yet. | None: it becomes `Provisioned`, or `ProvisioningFailed` by the token's expiry. |
+| `Enrolled` | `False` | `ProvisioningFailed` | The token expired before Machine Room enrolled with it. The hub does not tell the site why it refused it. A site that had an identity runs it again, also when the uplink has not accepted the new identity within 15 minutes. | Read the token's state in the console, which has the reason, then issue a new token. |
+| `Enrolled` | `True` | `Provisioned` | The site enrolled and the uplink accepted it. | |
+| `Enrolled`, `UplinkConnected` | `False` | `UplinkUnreachable` | The enroll address or the uplink did not answer: no name, no route, or no answer. | Allow DNS and TCP 443 out to the Holos endpoints. The console shows the agent `NOT_SEEN` or `STALE` meanwhile. |
+| `Enrolled`, `UplinkConnected` | `False` | `CAUntrusted` | The enroll address or the uplink has a TLS certificate from a CA the agent does not trust, such as a TLS proxy's. | Set the `HolosAgent`'s `caBundle` to the proxy's CA. |
+| `Enrolled`, `UplinkConnected` | `False` | `CertificateInvalid` | The TLS certificate is not for the name the agent connected to, or not valid at the agent's time. | Check the pod's clock, and that no proxy presents its own certificate for the Holos names. |
+| `Enrolled`, `UplinkConnected` | `False` | `UplinkUnauthorized` | While enrolling, the uplink refused credentials it never accepted. | Read the token's state in the console, then issue a new token and apply its Secret. |
+| `UplinkConnected`, `IdentityValid` | `Unknown` | `Starting` | The agent has not probed the uplink, or read the identity, yet. | |
+| `UplinkConnected` | `Unknown` | `NotEnrolled` | The site has no identity yet: `Enrolled` says why. | |
+| `UplinkConnected` | `True` | `Connected` | The agent's last probe connected to the uplink as the site. | |
+| `UplinkConnected` | `False` | `Revoked` | The uplink refused credentials it accepted before, which have not expired, three probes in a row, or said they were revoked: most likely the console revoked the agent or deleted the project. | Read the agent's state in the console, `REVOKED` and its reason, or whether the project was deleted. Only if the site should still run, issue a new token and apply its Secret. |
+| `UplinkConnected` | `False` | `ConnectionLimit` | The uplink said "maximum account active connections exceeded": the site, or another agent enrolled as it, holds every connection the project allows, or the project's account was disabled. | Read the agent's state in the console; if it is not `REVOKED`, stop any other agent enrolled as this site. |
+| `UplinkConnected` | `False` | `IdentityExpired` | The uplink refused the site's NATS user JWT, which expired. | Issue a new token and apply its Secret. |
+| `UplinkConnected` | `Unknown` | `IdentityUnreadable` | The agent could not read the files it connects to the uplink with: its configuration, NATS key or credentials. | Check the agent's volume and its log; if it persists, issue a new token and apply its Secret. |
+| `Reporting` | `Unknown` | `NotStarted` | This release does not report usage. | |
+| `Reporting` | `False` | `Paused` | The console paused the agent's reporting. A later release reports. | Resume it in the console. |
+| `Reporting` | `False` | `Stopped` | The console stopped the agent's reporting. A later release reports. | Start it in the console. |
+| `Reporting` | `False` | `StacksUnavailable` | The agent cannot list the namespace's Stacks. A later release reports. | Apply `holos-agent-stacks-rbac.yaml`, or have reading Stacks aggregated into `admin`. |
+| `Reporting` | `False` | `PublishRuleInvalid` | The `publishRule` is not a CEL expression the agent can apply. A later release applies it. | Fix `publishRule`. |
+| `IdentityValid` | `Unknown` | `NotEnrolled` | The site has no identity yet. | |
+| `IdentityValid` | `True` | `Valid` | The site's identity is valid for more than 30 days, or does not expire. | |
+| `IdentityValid` | `True` | `IdentityExpiring` | The site's identity expires within 30 days. This release does not renew it. | Before it expires, issue a new token and apply its Secret. |
+| `IdentityValid` | `False` | `IdentityExpired` | The site's identity expired: the earliest of its server JWT's, that JWT's issuer's, and its NATS user JWT's expiry. | Issue a new token and apply its Secret. |
+| `IdentityValid` | `Unknown` | `IdentityUnreadable` | The agent could not read the site's identity. | Check the agent's volume and its log; if it persists, issue a new token and apply its Secret. |
+| `IdentityValid` | `False` | `RenewalFailed` | The agent could not renew the identity. A later release renews. | Read the agent's state in the console, then issue a new token. |
 
 ## Upgrade notes
+
+From v0.3.0: the agent writes its conditions to the ConfigMap
+`holos-agent-status`, which every install already has, with rights the
+`admin` binding already grants. The reason `UplinkConnectionLimit` is now
+`ConnectionLimit`.
 
 From v0.2.0: the agent enrolls from the Secret `holos-agent-provisioning`
 alone. A `provisioning.jwt` written into the configuration directory by
@@ -263,10 +368,15 @@ docker build -t holos-agent .
 
 The tests include a smoke test that builds `holos-agent`, starts it with an
 empty configuration directory against a fake Kubernetes API, checks that it
-waits for the provisioning Secret and refuses an expired token, and stops
-it with SIGTERM. The unit tests of `internal/enroll` follow enrollment
-across Machine Room's restart against a fake API and hub, and those of
-`internal/uplink` connect to a NATS server in operator mode.
+waits for the provisioning Secret and refuses an expired token, and writes
+both to its status ConfigMap, and stops it with SIGTERM. The unit tests of
+`internal/enroll` follow enrollment across Machine Room's restart against a
+fake API and hub, and reach each reason the agent sets from the failure that
+causes it; those of `internal/uplink` probe a NATS server in operator mode
+that refuses, revokes and limits the site; those of `internal/status` write
+the ConfigMap by server-side apply to a fake API, and check the words of
+Machine Room's log the agent counts reconnects from against the
+stream-replicator `go.mod` pins.
 
 Check the manifests the release renders, with a dummy digest. check-manifest
 checks the plain YAML's objects, rights and network; check-rgd checks that a
@@ -285,8 +395,10 @@ go run ./scripts/check-rgd dist/holos-agent.yaml dist/holos-agent-rgd.yaml
 
 The end-to-end test makes a kind cluster, installs KRO v0.10.0, builds the
 image, and checks what a `HolosAgent` and `kubectl apply -n` of
-`holos-agent.yaml` make, as a namespace owner, and that the agent leaves
-its wait for a provisioning Secret and says why tokens no hub enrolls fail. It does not check the
+`holos-agent.yaml` make, as a namespace owner, that the agent leaves its
+wait for a provisioning Secret and says why tokens no hub enrolls fail, and
+that the conditions it writes reach the `HolosAgent` and outlast a KRO
+reconcile and a plain re-apply. It does not check the
 platform's admission policies, that the NetworkPolicy is enforced, or that
 the agent trusts the CA. It needs docker, kind,
 kubectl, helm, jq and go, and deletes the cluster when it ends:

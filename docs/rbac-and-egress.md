@@ -44,18 +44,27 @@ ResourceQuotas or anything cluster-scoped. A cluster may aggregate more into
 `admin`; the agent holds that too. On Holos, `admin` also reads the
 namespace's Stacks and writes its `HolosAgent`.
 
-This release uses the Kubernetes API for one Secret, in the agent's own
-namespace, the one `HOLOS_AGENT_NAMESPACE` names:
+This release uses the Kubernetes API for one Secret and one ConfigMap, in
+the agent's own namespace, the one `HOLOS_AGENT_NAMESPACE` names:
 
 | Verb | Object | Why |
 |---|---|---|
 | `get` | the Secret `holos-agent-provisioning` | to read the provisioning token the Holos console's install URL serves, each 10 seconds |
 | `delete` | the Secret `holos-agent-provisioning` | to remove the token once the site enrolled with it, or when it holds a token the site used already |
+| `get` | the ConfigMap `holos-agent-status` | to learn that it exists, and its uid, before each write: the agent does not make it |
+| `patch` | the ConfigMap `holos-agent-status` | to write its status, the key `status.json`, by server-side apply as the field manager `holos-agent`, when a condition changes and once a minute |
 
-It reads no other object and writes none. Later releases write its status
-to the ConfigMap `holos-agent-status` and count the namespace's Stacks with
-the same token, and use the rest of `admin` to make the changes the
-namespace's owner sends through Holos. The pod mounts the ServiceAccount's
+The write is a server-side apply that sets the key `status.json` alone, and
+carries the ConfigMap's uid, so it fails rather than make a ConfigMap
+deleted since the agent read it. It forces: the agent alone writes the key,
+and takes it back from anyone who edited it. A `HolosAgent`, which KRO
+applies with server-side apply too, and `holos-agent.yaml` both make the
+ConfigMap with no data, so neither owns the key and neither conflicts with
+the agent.
+
+It reads no other object and writes none. Later releases count the
+namespace's Stacks with the same token, and use the rest of `admin` to make
+the changes the namespace's owner sends through Holos. The pod mounts the ServiceAccount's
 token (`automountServiceAccountToken: true`) and the RoleBinding grants
 `admin` now, so an install does not change when they do: review them as
 what the agent holds.
@@ -117,7 +126,7 @@ The same NetworkPolicy allows these connections out, and no other:
 | Protocol | Port | For |
 |---|---|---|
 | UDP and TCP | 53 | DNS |
-| TCP | 443 | `enroll.holos.build`, to enroll, and `uplink.holos.build`, to replicate |
+| TCP | 443 | `enroll.holos.build`, to enroll, and `uplink.holos.build`, to replicate and, each minute, to probe the uplink with one short connection as the site |
 | TCP | 6443 | the Kubernetes API, whose servers usually listen on 6443 |
 
 ```yaml
