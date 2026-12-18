@@ -39,14 +39,19 @@ const (
 	// StatusFile is the agent's status, as it writes it to the ConfigMap
 	// holos-agent-status, which the agent's facts read.
 	StatusFile = "status.json"
+	// SiteIdentityFile is the site's Choria identity, which the agent
+	// makes once and keeps here: see package siteid.
+	SiteIdentityFile = "site-identity"
 )
 
 // Identity are the files of an enrolled site. Machine Room runs from them,
 // without enrolling, when every one is present.
 var Identity = []string{ConfigFile, JWTFile, SeedFile, NKeyFile}
 
-// Reset are what Machine Room's reset command removes from the
-// configuration directory: the identity, the NATS credentials, the broker's
-// certificates, the facts and the autonomous agents. The configuration file
-// is first, so a site whose reset stopped half way has no identity.
-var Reset = []string{ConfigFile, JWTFile, SeedFile, NKeyFile, CredsFile, CAFile, CertFile, KeyFile, FactsFile, MachinesDir}
+// Reset are what the agent removes from the configuration directory to
+// enroll the site again: what Machine Room's reset command removes, which
+// is the identity, the NATS credentials, the broker's certificates, the
+// facts and the autonomous agents, and the site's Choria identity, so the
+// site enrolls under a new name. The configuration file is first, so a
+// site whose reset stopped half way has no identity.
+var Reset = []string{ConfigFile, JWTFile, SeedFile, NKeyFile, CredsFile, CAFile, CertFile, KeyFile, FactsFile, MachinesDir, SiteIdentityFile}

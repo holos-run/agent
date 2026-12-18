@@ -140,7 +140,7 @@ func (v volume) hasBackup() (bool, error) {
 // sweep removes what an agent stopped half way left: temporary files, and a
 // move aside that was not committed, whose files go back.
 func (v volume) sweep() error {
-	for _, pattern := range []string{"." + layout.StateFile + ".*", "." + layout.TokenFile + ".*", "." + layout.StatusFile + ".*"} {
+	for _, pattern := range []string{"." + layout.StateFile + ".*", "." + layout.TokenFile + ".*", "." + layout.StatusFile + ".*", "." + layout.SiteIdentityFile + ".*"} {
 		matches, err := filepath.Glob(v.path(pattern))
 		if err != nil {
 			return err

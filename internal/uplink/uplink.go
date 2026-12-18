@@ -48,6 +48,9 @@ const (
 	// ProjectKey is the console's id of the project the provisioning token
 	// was issued for.
 	ProjectKey = "plugin.holos.project"
+	// IdentityKey is the site's Choria identity, which enrollment writes
+	// as the site enrolled with it.
+	IdentityKey = "identity"
 )
 
 // DefaultTimeout bounds one check when its context has no deadline.
@@ -116,6 +119,10 @@ func (c Config) Organization() string { return c[OrganizationKey] }
 // Project returns the console's id of the project the site enrolled for,
 // or "" if enrollment did not set one.
 func (c Config) Project() string { return c[ProjectKey] }
+
+// Identity returns the site's Choria identity, or "" if the configuration
+// names none.
+func (c Config) Identity() string { return c[IdentityKey] }
 
 // Check connects to the uplink named in the configuration file in
 // configDir, as the site, and closes the connection. It returns nil if the

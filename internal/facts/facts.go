@@ -48,6 +48,17 @@ const FileName = "site.json"
 // absent until Machine Room runs the enrolled site.
 const UplinkReconnectsKey = "uplink_reconnects"
 
+// AgentIDKey is the fact of the console's id of the site's agent, which
+// enrollment writes to the configuration file. It is absent until the site
+// enrolled.
+const AgentIDKey = "agent_id"
+
+// SiteIdentityKey is the fact of the site's Choria identity: the one the
+// enrolled configuration names, or before enrollment, the one the agent
+// keeps in the configuration directory. The console matches it with the
+// agent's id.
+const SiteIdentityKey = "site_identity"
+
 // DeliveryMode says how changes reach the site.
 type DeliveryMode string
 
