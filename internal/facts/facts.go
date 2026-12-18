@@ -38,6 +38,12 @@ const (
 // directory, that holds the facts.
 const FileName = "site.json"
 
+// UplinkReconnectsKey is the fact of about how many times Machine Room's
+// connections to the uplink reconnected since the agent started. The agent
+// counts them from Machine Room's log, so the count is approximate. It is
+// absent until Machine Room runs the enrolled site.
+const UplinkReconnectsKey = "uplink_reconnects"
+
 // DeliveryMode says how changes reach the site.
 type DeliveryMode string
 

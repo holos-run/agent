@@ -8,7 +8,7 @@
 // Each check makes one short connection and closes it. A failed check
 // returns an *Error, whose Reason says what failed in a way a person can act
 // on: no route, a TLS certificate from a CA the agent does not trust,
-// credentials the uplink refuses, or a connection limit.
+// credentials the uplink refuses or revoked, or a connection limit.
 package uplink
 
 import (
@@ -25,6 +25,7 @@ import (
 	"strings"
 	"time"
 
+	natsjwt "github.com/nats-io/jwt/v2"
 	"github.com/nats-io/nats.go"
 
 	"github.com/holos-run/agent/internal/layout"
@@ -106,21 +107,10 @@ func (c Config) AgentID() string { return c[AgentIDKey] }
 // configDir, as the site, and closes the connection. It returns nil if the
 // uplink accepted the site.
 func Check(ctx context.Context, configDir string) error {
-	cfg, err := ReadConfig(filepath.Join(configDir, layout.ConfigFile))
+	cfg, u, creds, err := readSource(configDir)
 	if err != nil {
-		return fmt.Errorf("read the enrolled configuration: %w", err)
+		return err
 	}
-	raw := cfg[SourceHostKey]
-	if raw == "" {
-		return fmt.Errorf("the enrolled configuration has no %s", SourceHostKey)
-	}
-	u, err := url.Parse(raw)
-	if err != nil {
-		return fmt.Errorf("%s does not parse as a URL", SourceHostKey)
-	}
-	creds := u.Query().Get("credentials")
-	u.RawQuery = ""
-
 	opts := []nats.Option{
 		nats.Name("holos-agent uplink check"),
 		nats.Timeout(timeout(ctx)),
@@ -133,14 +123,19 @@ func Check(ctx context.Context, configDir string) error {
 	case jwt != "":
 		seed, err := os.ReadFile(filepath.Join(configDir, layout.NKeyFile))
 		if err != nil {
-			return fmt.Errorf("read the site's NATS key: %w", err)
+			return unreadable(fmt.Errorf("read the site's NATS key: %w", err))
 		}
 		opts = append(opts, nats.UserJWTAndSeed(jwt, strings.TrimSpace(string(seed))))
 	case creds != "":
+		// Read here, so a file that is missing is not taken for an
+		// uplink that does not answer.
+		if _, err := os.ReadFile(creds); err != nil {
+			return unreadable(fmt.Errorf("read the site's NATS credentials: %w", err))
+		}
 		opts = append(opts, nats.UserCredentials(creds))
 	default:
 		// A connection with no credentials says nothing of the site's.
-		return fmt.Errorf("the enrolled configuration has no %s and %s names no credentials", NatsJWTKey, SourceHostKey)
+		return unreadable(fmt.Errorf("the enrolled configuration has no %s and %s names no credentials", NatsJWTKey, SourceHostKey))
 	}
 
 	nc, err := nats.Connect(u.String(), opts...)
@@ -158,6 +153,66 @@ func Check(ctx context.Context, configDir string) error {
 		return &Error{Reason: classify(err), Err: fmt.Errorf("the uplink %s: %w", Redact(u.String()), err)}
 	}
 	return nil
+}
+
+// UserJWT returns the site's NATS user JWT: the one the configuration file
+// in configDir holds, or else the one in the credentials file its uplink
+// URL names.
+func UserJWT(configDir string) (string, error) {
+	cfg, _, creds, err := readSource(configDir)
+	if err != nil {
+		return "", err
+	}
+	if jwt := cfg[NatsJWTKey]; jwt != "" {
+		return jwt, nil
+	}
+	if creds == "" {
+		return "", unreadable(fmt.Errorf("the enrolled configuration has no %s and %s names no credentials", NatsJWTKey, SourceHostKey))
+	}
+	b, err := os.ReadFile(creds)
+	if err != nil {
+		return "", unreadable(fmt.Errorf("read the site's NATS credentials: %w", err))
+	}
+	jwt, err := natsjwt.ParseDecoratedJWT(b)
+	if err != nil {
+		return "", unreadable(fmt.Errorf("read the site's NATS credentials: %w", err))
+	}
+	return jwt, nil
+}
+
+// readSource reads the configuration file in configDir, and returns it,
+// the uplink's URL with no query, and the credentials file the query names.
+func readSource(configDir string) (Config, *url.URL, string, error) {
+	cfg, err := ReadConfig(filepath.Join(configDir, layout.ConfigFile))
+	if err != nil {
+		return nil, nil, "", unreadable(fmt.Errorf("read the enrolled configuration: %w", err))
+	}
+	raw := cfg[SourceHostKey]
+	if raw == "" {
+		return nil, nil, "", unreadable(fmt.Errorf("the enrolled configuration has no %s", SourceHostKey))
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil, nil, "", unreadable(fmt.Errorf("%s does not parse as a URL", SourceHostKey))
+	}
+	creds := u.Query().Get("credentials")
+	u.RawQuery = ""
+	return cfg, u, creds, nil
+}
+
+// unreadable is a check that failed on the site's own files, before it
+// connected.
+func unreadable(err error) error { return &Error{Reason: status.IdentityUnreadable, Err: err} }
+
+// IsAuthorizationViolation reports whether err is the uplink refusing the
+// site's credentials with an authorization violation: what a new
+// connection with credentials it never accepted, revoked, or that expired,
+// is told. An account whose own authentication expired is not.
+func IsAuthorizationViolation(err error) bool {
+	if errors.Is(err, nats.ErrAccountAuthExpired) || strings.Contains(strings.ToLower(err.Error()), "account authentication expired") {
+		return false
+	}
+	return errors.Is(err, nats.ErrAuthorization) || strings.Contains(strings.ToLower(err.Error()), "authorization violation")
 }
 
 // Dial checks that address, a broker URL of a provisioning token such as
@@ -244,22 +299,32 @@ func classify(err error) status.Reason {
 	if _, ok := errors.AsType[x509.CertificateInvalidError](err); ok {
 		return status.CertificateInvalid
 	}
+	// A new connection with credentials the hub revoked, or that expired, is
+	// refused as an authorization violation, as one it never accepted is.
+	// The server says why only to a connection open when the revocation
+	// reaches it.
 	switch {
-	case errors.Is(err, nats.ErrAuthorization), errors.Is(err, nats.ErrAuthExpired),
-		errors.Is(err, nats.ErrAuthRevoked), errors.Is(err, nats.ErrAccountAuthExpired):
+	case errors.Is(err, nats.ErrAuthRevoked):
+		return status.Revoked
+	case errors.Is(err, nats.ErrAuthExpired):
+		return status.IdentityExpired
+	case errors.Is(err, nats.ErrAuthorization), errors.Is(err, nats.ErrAccountAuthExpired):
 		return status.UplinkUnauthorized
 	case errors.Is(err, nats.ErrMaxConnectionsExceeded), errors.Is(err, nats.ErrMaxAccountConnectionsExceeded):
-		return status.UplinkConnectionLimit
+		return status.ConnectionLimit
 	}
 	// nats.go returns some of the server's refusals during the handshake as
 	// plain errors that carry the server's words.
 	msg := strings.ToLower(err.Error())
 	switch {
-	case strings.Contains(msg, "authorization violation"), strings.Contains(msg, "authentication expired"),
-		strings.Contains(msg, "authentication revoked"):
+	case strings.Contains(msg, "authentication revoked"):
+		return status.Revoked
+	case strings.Contains(msg, "user authentication expired"):
+		return status.IdentityExpired
+	case strings.Contains(msg, "authorization violation"), strings.Contains(msg, "authentication expired"):
 		return status.UplinkUnauthorized
 	case strings.Contains(msg, "maximum connections exceeded"), strings.Contains(msg, "maximum account active connections"):
-		return status.UplinkConnectionLimit
+		return status.ConnectionLimit
 	}
 	return status.UplinkUnreachable
 }

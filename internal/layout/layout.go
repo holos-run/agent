@@ -36,6 +36,9 @@ const (
 	MachinesDir = "machines"
 	// StateFile is the agent's own record of enrollment.
 	StateFile = "enrollment.json"
+	// StatusFile is the agent's status, as it writes it to the ConfigMap
+	// holos-agent-status, which the agent's facts read.
+	StatusFile = "status.json"
 )
 
 // Identity are the files of an enrolled site. Machine Room runs from them,

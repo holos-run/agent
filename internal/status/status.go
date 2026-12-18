@@ -3,33 +3,46 @@
 
 // Package status holds the agent's own conditions: what it reports in the
 // ConfigMap holos-agent-status, under the key status.json, and what it logs
-// with a remedy when a condition is not met.
+// in the same words, with a remedy when a condition is not met.
 //
 // The JSON of Status is the value of status.json. The HolosAgent
-// definition copies its conditions to the HolosAgent's status.
+// definition copies its conditions to the HolosAgent's status. A Writer
+// keeps the conditions, logs them and writes them.
 package status
+
+import (
+	"time"
+)
 
 // ConfigMapName and Key name where the agent's status is kept.
 const (
 	ConfigMapName = "holos-agent-status"
 	Key           = "status.json"
+	// FieldManager is the field manager the agent writes Key with.
+	FieldManager = "holos-agent"
 )
 
 // ConditionType is the type of one of the agent's conditions.
 type ConditionType string
 
-// The agent's condition types.
+// The agent's condition types, in the order the agent writes them. The
+// types Running, Ready, InstanceManaged, GraphResolved and ResourcesReady
+// are the HolosAgent definition's and KRO's: the agent never writes them.
 const (
 	// Enrolled is True once the site enrolled with a provisioning token and
 	// its first connection to the uplink succeeded.
 	Enrolled ConditionType = "Enrolled"
-	// UplinkConnected is True while the site connects to the uplink.
+	// UplinkConnected is True while the site's own connection to the
+	// uplink, which the agent makes at each probe, succeeds.
 	UplinkConnected ConditionType = "UplinkConnected"
 	// Reporting is True while the agent reports to the console.
 	Reporting ConditionType = "Reporting"
 	// IdentityValid is True while the site's identity has not expired.
 	IdentityValid ConditionType = "IdentityValid"
 )
+
+// Types are the agent's condition types, in order.
+var Types = []ConditionType{Enrolled, UplinkConnected, Reporting, IdentityValid}
 
 // ConditionStatus is True, False or Unknown.
 type ConditionStatus string
@@ -44,10 +57,21 @@ const (
 // Reason says in one word why a condition has its status.
 type Reason string
 
-// The reasons of the agent's conditions.
+// The reasons of the agent's conditions. A reason may serve more than one
+// condition: UplinkConnected says IdentityExpired when the uplink refuses an
+// identity that expired.
 const (
+	// Starting: the agent has not looked yet: at Enrolled, before its
+	// first pass; at UplinkConnected, before its first probe.
+	Starting Reason = "Starting"
+
+	// Enrolled.
+
 	// Provisioned: the site enrolled and reached the uplink.
 	Provisioned Reason = "Provisioned"
+	// Enrolling: Machine Room is enrolling with a token, and the uplink has
+	// not accepted the new identity yet.
+	Enrolling Reason = "Enrolling"
 	// ProvisioningTokenMissing: there is no identity on the volume and no
 	// provisioning Secret to enroll with.
 	ProvisioningTokenMissing Reason = "ProvisioningTokenMissing"
@@ -59,6 +83,9 @@ const (
 	// ProvisioningFailed: the token expired before enrollment with it
 	// finished. The console has the reason.
 	ProvisioningFailed Reason = "ProvisioningFailed"
+
+	// Enrolled and UplinkConnected: why a connection failed.
+
 	// UplinkUnreachable: the agent could not connect to the enroll address
 	// or the uplink: no route, no name, or no answer.
 	UplinkUnreachable Reason = "UplinkUnreachable"
@@ -68,33 +95,99 @@ const (
 	// CertificateInvalid: the server's TLS certificate is not for the name
 	// the agent connected to, or not valid at the agent's time.
 	CertificateInvalid Reason = "CertificateInvalid"
-	// UplinkUnauthorized: the uplink refused the site's credentials, which
-	// were revoked, expired or never valid.
+	// UplinkUnauthorized: the uplink refused credentials it never accepted.
 	UplinkUnauthorized Reason = "UplinkUnauthorized"
-	// UplinkConnectionLimit: the uplink refused the connection because the
-	// site's account, or the uplink, has as many connections as it allows.
-	UplinkConnectionLimit Reason = "UplinkConnectionLimit"
+	// Revoked: the uplink keeps refusing credentials it accepted before,
+	// which have not expired, or said they were revoked. The console
+	// revoked the site's agent, or deleted its project.
+	Revoked Reason = "Revoked"
+	// ConnectionLimit: the uplink refused the connection for a connection
+	// limit: "maximum account active connections exceeded". The site, or
+	// another agent enrolled as it, holds as many connections as the
+	// project allows, or the project's account was disabled.
+	ConnectionLimit Reason = "ConnectionLimit"
+
+	// UplinkConnected and IdentityValid, before the site enrolled.
+
+	// Connected: the site's own connection to the uplink succeeded.
+	Connected Reason = "Connected"
+	// NotEnrolled: the site has no identity yet, so there is nothing to
+	// check. Enrolled says why.
+	NotEnrolled Reason = "NotEnrolled"
+
+	// Reporting.
+
+	// NotStarted: this release of the agent does not report usage.
+	NotStarted Reason = "NotStarted"
+	// Paused: the console paused the agent's reporting.
+	Paused Reason = "Paused"
+	// Stopped: the console stopped the agent's reporting.
+	Stopped Reason = "Stopped"
+	// StacksUnavailable: the agent cannot list the namespace's Stacks.
+	StacksUnavailable Reason = "StacksUnavailable"
+	// PublishRuleInvalid: the HolosAgent's publishRule is not a CEL
+	// expression the agent can apply.
+	PublishRuleInvalid Reason = "PublishRuleInvalid"
+
+	// IdentityValid.
+
+	// Valid: the site's identity is valid for more than ExpiringWithin.
+	Valid Reason = "Valid"
+	// IdentityExpiring: the site's identity expires within ExpiringWithin.
+	IdentityExpiring Reason = "IdentityExpiring"
+	// RenewalFailed: the agent could not renew the site's identity.
+	RenewalFailed Reason = "RenewalFailed"
+	// IdentityExpired: the site's identity expired.
+	IdentityExpired Reason = "IdentityExpired"
+	// IdentityUnreadable: the agent could not read the site's identity, or
+	// the files it connects to the uplink with.
+	IdentityUnreadable Reason = "IdentityUnreadable"
 )
 
+// ExpiringWithin is how long before the site's identity expires
+// IdentityValid says IdentityExpiring.
+const ExpiringWithin = 30 * 24 * time.Hour
+
+// newToken is the remedy of most failures to enroll.
+const newToken = "issue a new provisioning token in the Holos console and apply the Secret its install URL serves"
+
+// remedies are what a person can do about each reason, in one line. A
+// reason with an empty remedy needs none.
 var remedies = map[Reason]string{
-	Provisioned:              "none needed",
+	Starting:                 "",
+	Provisioned:              "",
+	Enrolling:                "",
+	Connected:                "",
+	NotEnrolled:              "",
+	NotStarted:               "",
+	Valid:                    "",
 	ProvisioningTokenMissing: "open the project's install URL in the Holos console and apply the Secret holos-agent-provisioning it serves to this namespace",
-	ProvisioningTokenInvalid: "issue a new provisioning token in the Holos console and apply the Secret its install URL serves",
-	ProvisioningTokenExpired: "issue a new provisioning token in the Holos console and apply the Secret its install URL serves",
-	ProvisioningFailed:       "read the token's state in the Holos console, which has the reason, then issue a new token and apply its Secret",
-	UplinkUnreachable:        "allow the agent DNS and TCP 443 out to the Holos endpoints, through any proxy or firewall between them",
+	ProvisioningTokenInvalid: newToken,
+	ProvisioningTokenExpired: newToken,
+	ProvisioningFailed:       "read the token's state in the Holos console, which has the reason, then " + newToken,
+	UplinkUnreachable:        "allow the agent DNS and TCP 443 out to the Holos endpoints, through any proxy or firewall between them; the console shows the agent NOT_SEEN or STALE meanwhile",
 	CAUntrusted:              "set caBundle of the HolosAgent to a ConfigMap holding the CA of the TLS proxy between the agent and Holos",
 	CertificateInvalid:       "check the pod's clock, and that no proxy between the agent and Holos presents a certificate of its own for the Holos names",
-	UplinkUnauthorized:       "issue a new provisioning token in the Holos console and apply its Secret to enroll the site again",
-	UplinkConnectionLimit:    "stop other agents enrolled as this site, or ask Holos support to raise the project's connection limit",
+	UplinkUnauthorized:       "read the token's state in the Holos console, then " + newToken,
+	Revoked:                  "read the agent's state in the Holos console: REVOKED with its reason, or a deleted project; only if the site should still run, " + newToken,
+	ConnectionLimit:          "read the agent's state in the Holos console: a REVOKED agent or a deleted project is refused this way; otherwise stop any other agent enrolled as this site",
+	Paused:                   "read the agent's reporting state in the Holos console, and resume it there",
+	Stopped:                  "read the agent's reporting state in the Holos console, and start it there",
+	StacksUnavailable:        "let the agent's ServiceAccount list Stacks in this namespace: apply holos-agent-stacks-rbac.yaml, or ask the platform team to aggregate reading Stacks into admin",
+	PublishRuleInvalid:       "fix publishRule of the HolosAgent: it must be a CEL expression that evaluates to a bool",
+	IdentityExpiring:         "this release does not renew the identity: before it expires, " + newToken,
+	RenewalFailed:            "read the agent's state in the Holos console, then " + newToken,
+	IdentityExpired:          newToken,
+	IdentityUnreadable:       "check the agent's volume and its log (kubectl logs statefulset/holos-agent); if it persists, " + newToken,
 }
 
-// Remedy returns what a person can do about the reason, in one line.
+// Remedy returns what a person can do about the reason, in one line, or
+// "" if the reason needs nothing done.
 func (r Reason) Remedy() string {
 	if s, ok := remedies[r]; ok {
 		return s
 	}
-	return "see the agent's log"
+	return "read the agent's log: kubectl logs statefulset/holos-agent"
 }
 
 // Condition is one of the agent's conditions.
@@ -108,6 +201,14 @@ type Condition struct {
 // Status is the value of status.json.
 type Status struct {
 	Conditions []Condition `json:"conditions"`
+	// LastProbeTime is when the agent last looked at its conditions. While
+	// the agent runs it is at most a minute or so old; an older one means
+	// the conditions are stale.
+	LastProbeTime time.Time `json:"lastProbeTime,omitzero"`
+	// UplinkReconnects is about how many times Machine Room's connections
+	// to the uplink reconnected since the agent started, as Machine Room
+	// logs them. It is absent until Machine Room runs the site.
+	UplinkReconnects *int64 `json:"uplinkReconnects,omitempty"`
 }
 
 // Set sets the condition of c's type to c, in place, or appends it.
@@ -119,4 +220,14 @@ func (s *Status) Set(c Condition) {
 		}
 	}
 	s.Conditions = append(s.Conditions, c)
+}
+
+// Get returns the condition of the type, and whether there is one.
+func (s *Status) Get(t ConditionType) (Condition, bool) {
+	for _, c := range s.Conditions {
+		if c.Type == t {
+			return c, true
+		}
+	}
+	return Condition{}, false
 }

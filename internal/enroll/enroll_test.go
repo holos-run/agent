@@ -525,15 +525,23 @@ func TestEnrollAcrossExec(t *testing.T) {
 		t.Fatalf("state is %+v, want tok-1 used", got)
 	}
 
-	// A later start runs the identity, and checks the uplink no more.
+	// A later start runs the identity, and probes the uplink once each
+	// ProbeInterval.
 	checks := f.hub.checks
 	third, _ := f.enroller()
 	if !f.prepare(third) || f.read(layout.NKeyFile) != "key-1" {
 		t.Fatal("the third process did not run the identity")
 	}
+	wantReason(t, third, status.True, status.Provisioned)
 	f.mustSupervise(third)
-	if f.hub.checks != checks {
-		t.Fatal("checked the uplink after the enrollment finished")
+	f.mustSupervise(third)
+	if f.hub.checks != checks+1 {
+		t.Fatalf("probed the uplink %d times, want once", f.hub.checks-checks)
+	}
+	f.now = f.now.Add(DefaultProbeInterval)
+	f.mustSupervise(third)
+	if f.hub.checks != checks+2 {
+		t.Fatalf("probed the uplink %d times, want twice", f.hub.checks-checks)
 	}
 }
 
@@ -762,14 +770,14 @@ func TestIdentityKeepsExpiredToken(t *testing.T) {
 	if !f.prepare(e) {
 		t.Fatal("did not start")
 	}
-	wantReason(t, e, status.False, status.ProvisioningTokenExpired)
+	wantReason(t, e, status.True, status.Provisioned)
 	if f.read(layout.NKeyFile) != "key-1" || f.read(layout.TokenFile) != "" {
 		t.Fatal("changed the identity")
 	}
 	f.mustSupervise(e)
 	f.mustSupervise(e)
-	if n := noted(hook, status.ProvisioningTokenExpired); n != 2 {
-		t.Fatalf("logged ProvisioningTokenExpired %d times, want once by Prepare and once by Supervise", n)
+	if n := noted(hook, status.ProvisioningTokenExpired); n != 1 {
+		t.Fatalf("logged ProvisioningTokenExpired %d times, want once for the Secret", n)
 	}
 }
 
@@ -957,8 +965,9 @@ func TestRestoreStoppedAfterConfig(t *testing.T) {
 	}
 	f.mustSupervise(restarted)
 	f.wantRestored()
-	if f.hub.checks != checks {
-		t.Fatal("checked the uplink as if the identity were the failed token's")
+	// One probe of the identity put back, which finishes nothing.
+	if f.hub.checks != checks+1 {
+		t.Fatalf("checked the uplink %d times, want one probe", f.hub.checks-checks)
 	}
 }
 

@@ -30,8 +30,10 @@ import (
 // fakeUplink is a NATS server in operator mode, as the hub's uplink is, with
 // one account.
 type fakeUplink struct {
-	srv     *server.Server
-	account nkeys.KeyPair
+	srv      *server.Server
+	operator nkeys.KeyPair
+	account  nkeys.KeyPair
+	resolver *server.MemAccResolver
 }
 
 // newUplink starts a fake uplink. A positive maxConns limits the account's
@@ -76,7 +78,41 @@ func newUplink(t *testing.T, maxConns int64) *fakeUplink {
 		t.Fatal("the fake uplink did not start")
 	}
 	t.Cleanup(srv.Shutdown)
-	return &fakeUplink{srv: srv, account: account}
+	return &fakeUplink{srv: srv, operator: operator, account: account, resolver: resolver}
+}
+
+// update signs the account's claims again, as change makes them, and
+// pushes them to the uplink, as the console pushes a project's account.
+func (u *fakeUplink) update(t *testing.T, change func(*jwt.AccountClaims)) {
+	t.Helper()
+	ac := jwt.NewAccountClaims(must(t, u.account.PublicKey))
+	change(ac)
+	ajwt, err := ac.Encode(u.operator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := u.resolver.Store(ac.Subject, ajwt); err != nil {
+		t.Fatal(err)
+	}
+	acc, err := u.srv.LookupAccount(ac.Subject)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.srv.UpdateAccountClaims(acc, ac)
+}
+
+// userKey returns the public key of the site's NATS user in dir.
+func userKey(t *testing.T, dir string) string {
+	t.Helper()
+	cfg, err := ReadConfig(filepath.Join(dir, layout.ConfigFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	uc, err := jwt.DecodeUserClaims(cfg[NatsJWTKey])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return uc.Subject
 }
 
 // site returns a configuration directory of a site enrolled with the
@@ -138,7 +174,52 @@ func TestCheckConnectionLimit(t *testing.T) {
 	}
 	defer nc.Close()
 
-	wantReason(t, Check(t.Context(), dir), status.UplinkConnectionLimit)
+	wantReason(t, Check(t.Context(), dir), status.ConnectionLimit)
+}
+
+// TestCheckRevoked: the console revokes an agent by revoking its NATS user
+// in the project's account. A new connection of the user is refused as an
+// authorization violation, as one the uplink never accepted is: the
+// Enroller tells them apart.
+func TestCheckRevoked(t *testing.T) {
+	u := newUplink(t, 0)
+	dir := u.site(t, u.url(), u.account)
+	if err := Check(t.Context(), dir); err != nil {
+		t.Fatal(err)
+	}
+	key := userKey(t, dir)
+	u.update(t, func(ac *jwt.AccountClaims) { ac.RevokeAt(key, time.Now().Add(time.Hour)) })
+	wantReason(t, Check(t.Context(), dir), status.UplinkUnauthorized)
+}
+
+// TestCheckDeletedProject: the console disables a deleted project's
+// account with a connection limit of 0.
+func TestCheckDeletedProject(t *testing.T) {
+	u := newUplink(t, 0)
+	dir := u.site(t, u.url(), u.account)
+	u.update(t, func(ac *jwt.AccountClaims) { ac.Limits.Conn = 0 })
+	wantReason(t, Check(t.Context(), dir), status.ConnectionLimit)
+}
+
+// TestClassify: what the server says to a connection that is open when the
+// revocation or the expiry reaches it.
+func TestClassify(t *testing.T) {
+	tests := map[error]status.Reason{
+		nats.ErrAuthRevoked:                                       status.Revoked,
+		nats.ErrAuthExpired:                                       status.IdentityExpired,
+		nats.ErrAuthorization:                                     status.UplinkUnauthorized,
+		nats.ErrMaxAccountConnectionsExceeded:                     status.ConnectionLimit,
+		errors.New("nats: user authentication revoked"):           status.Revoked,
+		errors.New("nats: User Authentication Expired"):           status.IdentityExpired,
+		errors.New("nats: account authentication expired"):        status.UplinkUnauthorized,
+		errors.New("maximum account active connections exceeded"): status.ConnectionLimit,
+		errors.New("dial tcp: no route to host"):                  status.UplinkUnreachable,
+	}
+	for err, want := range tests {
+		if got := classify(err); got != want {
+			t.Errorf("classify(%v) = %s, want %s", err, got, want)
+		}
+	}
 }
 
 func TestCheckUnreachable(t *testing.T) {
@@ -162,6 +243,26 @@ func TestCheckNotEnrolled(t *testing.T) {
 	write(t, filepath.Join(dir, layout.ConfigFile), "identity=x\n")
 	if err := Check(t.Context(), dir); err == nil || !strings.Contains(err.Error(), SourceHostKey) {
 		t.Fatalf("got %v, want an error naming %s", err, SourceHostKey)
+	}
+}
+
+// TestCheckUnreadable: the site's own files that cannot be read are not an
+// uplink that does not answer.
+func TestCheckUnreadable(t *testing.T) {
+	wantReason(t, Check(t.Context(), t.TempDir()), status.IdentityUnreadable)
+
+	u := newUplink(t, 0)
+	dir := u.site(t, u.url(), u.account)
+	if err := os.Remove(filepath.Join(dir, layout.NKeyFile)); err != nil {
+		t.Fatal(err)
+	}
+	wantReason(t, Check(t.Context(), dir), status.IdentityUnreadable)
+
+	creds := t.TempDir()
+	write(t, filepath.Join(creds, layout.ConfigFile), SourceHostKey+"="+u.url()+"?credentials="+filepath.Join(creds, "missing.creds")+"\n")
+	wantReason(t, Check(t.Context(), creds), status.IdentityUnreadable)
+	if _, err := UserJWT(creds); err == nil {
+		t.Fatal("read a user JWT from a credentials file that is not there")
 	}
 }
 
