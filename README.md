@@ -23,9 +23,10 @@ runs on are turned off.
 ## Current state
 
 This release enrolls the site from a provisioning Secret, replicates to
-the uplink, as Machine Room does, and writes its conditions to the ConfigMap
-`holos-agent-status`. It does not report or renew yet. Later releases add
-each of those.
+the uplink, as Machine Room does, reports the namespace's previews to the
+console, as [Usage reports](#usage-reports) says, and writes its conditions
+to the ConfigMap `holos-agent-status`. It does not renew its identity or
+apply the publish rule yet. Later releases add each of those.
 
 ## What it may reach
 
@@ -34,8 +35,9 @@ The agent connects out to two places, over TLS on port 443:
 - `enroll.holos.build`, to enroll,
 - `uplink.holos.build`, to replicate,
 
-and to the Kubernetes API, to read and delete its provisioning Secret and
-to write its status to the ConfigMap `holos-agent-status`. It is
+and to the Kubernetes API, to read and delete its provisioning Secret, to
+list and watch the namespace's Stacks, and to write its status to the
+ConfigMap `holos-agent-status`. It is
 installed with a NetworkPolicy that allows no connection in, and out only DNS
 on port 53 and TCP to ports 443 and 6443, the usual port of the API's
 servers. A NetworkPolicy cannot name a host, so holding the agent to the two
@@ -45,10 +47,10 @@ The agent is a management agent that acts for the owner of the namespace: its
 ServiceAccount is bound to the Kubernetes `admin` ClusterRole in that
 namespace, and in no other. It can do in the namespace what the namespace
 owner can do, and so can anyone who may run a pod there as its
-ServiceAccount. This release uses the binding for two objects alone, in its
-namespace: the Secret `holos-agent-provisioning`, which it reads and
-deletes, and the ConfigMap `holos-agent-status`, which it reads and writes
-its status to. The rest is there so an install does not change when a later
+ServiceAccount. This release uses the binding for three things alone, in
+its namespace: the Secret `holos-agent-provisioning`, which it reads and
+deletes, the ConfigMap `holos-agent-status`, which it reads and writes its
+status to, and the Stacks, which it lists and watches to count them. The rest is there so an install does not change when a later
 release uses more of it.
 
 [docs/rbac-and-egress.md](docs/rbac-and-egress.md) states the agent's rights
@@ -109,7 +111,7 @@ The `HolosAgent`'s `status.conditions` are, in order:
   "conditions": [
     {"type": "Enrolled", "status": "True", "reason": "Provisioned", "message": "enrolled with token tok-1, and the uplink accepted the site"},
     {"type": "UplinkConnected", "status": "True", "reason": "Connected", "message": "the site connected to the uplink with its own credentials"},
-    {"type": "Reporting", "status": "Unknown", "reason": "NotStarted", "message": "this release of the agent does not report usage"},
+    {"type": "Reporting", "status": "True", "reason": "Reported", "message": "the agent reports its previews every 5m0s; it last spooled 2 at 2026-12-18T06:00:00Z"},
     {"type": "IdentityValid", "status": "True", "reason": "Valid", "message": "the site's identity is valid until 2027-12-18T06:00:00Z"}
   ],
   "lastProbeTime": "2026-12-18T06:00:00Z",
@@ -319,6 +321,67 @@ same way, so it shows `Revoked` too. Only a connection open when a
 revocation reaches the hub is told it was revoked, which the probe's brief
 connection almost never is.
 
+### Usage reports
+
+Once the site runs enrolled, the agent counts the namespace's previews and
+reports them to the console. The reporter is compiled into the agent and
+runs beside Machine Room's server, as a Choria agent provider; it starts
+each time the server does, and not while the site enrolls.
+
+It counts the namespace's Stacks, `stacks.api.holos.run/v1alpha1`, through
+an informer, by their `status.state`:
+
+| State | Counted as |
+|---|---|
+| `Ready` | ready |
+| `Creating`, `Updating`, none yet, or one the agent does not know | progressing |
+| `Sleeping` | sleeping |
+| `Failed` | failed |
+| `Deleting`, or any Stack Kubernetes is deleting | not counted |
+
+The four add up to `active_preview_count`, the number the console bills
+by. On a cluster that serves no Stack kind, or where the agent may not list
+Stacks, it reports zeros and says `StacksUnavailable`. When it cannot tell,
+such as when the API's discovery fails before the informer first listed,
+or the first list does not finish, it skips that report rather than send
+zeros, and tries again at the next interval. Once the informer listed, its
+cache counts through a failed discovery.
+
+Each report is a `ReportUsageSnapshotRequest` of
+[holos-run/api](https://github.com/holos-run/api), in protobuf JSON, named
+for the agent the console enrolled the site as:
+`projects/<project>/placements/<cluster>/agents/<agent>`, from the keys
+`plugin.holos.project`, `plugin.holos.cluster` and `plugin.holos.agent_id`
+that enrollment writes to Machine Room's configuration file. Without
+`plugin.holos.cluster` the agent sends nothing and says `NotPlaced`. Each has a new
+`request_id`, a UUID. The agent hands it to Machine Room's submission spool
+as the subject `holos.console.usage`, with the `request_id` as its message
+ID. Machine Room's SUBMIT stream holds it and replicates it to the hub,
+which holds it through an outage of the console. The console counts each
+`request_id` once.
+
+The console answers with a directive, which it writes to the key
+`holos.console.agents.<agent>.directive` of the `CONFIG` bucket; Machine
+Room copies the bucket down to the site. Before each report the agent reads
+the key from the site's copy:
+
+- the interval between reports: 5 minutes until a directive sets one, and
+  never less than 30 seconds;
+- report: the agent sends its counts;
+- pause: the agent sends a report with no counts each interval, so the
+  console still sees it run, and says `Paused`. A paused agent that went
+  quiet would be shown `STALE`;
+- stop: the agent sends nothing more, ignores later directives, and says
+  `Stopped`. Reporting again needs a Pod restart, after the console sets the
+  agent back to report.
+
+The agent waits 10 seconds after the server starts before its first report,
+so a directive that pauses or stops it reaches the site first. `Reporting`
+is `True` once a report with counts is spooled.
+
+Every report passes the publish rule before it is spooled. This release
+does not apply `publishRule` yet, and allows every report.
+
 `uplinkReconnects`, and the fact `uplink_reconnects`, are about how many times
 Machine Room's connections to the uplink reconnected since the agent
 started, counted from what Machine Room's stream-replicator logs. The count is
@@ -347,10 +410,14 @@ misses reconnects the log leaves out. They are absent before then.
 | `UplinkConnected` | `False` | `ConnectionLimit` | The uplink said "maximum account active connections exceeded": the site, or another agent enrolled as it, holds every connection the project allows, or the project's account was disabled. | Read the agent's state in the console; if it is not `REVOKED`, stop any other agent enrolled as this site. |
 | `UplinkConnected` | `False` | `IdentityExpired` | The uplink refused the site's NATS user JWT, which expired. | Issue a new token and apply its Secret. |
 | `UplinkConnected` | `Unknown` | `IdentityUnreadable` | The agent could not read the files it connects to the uplink with: its configuration, NATS key or credentials. | Check the agent's volume and its log; if it persists, issue a new token and apply its Secret. |
-| `Reporting` | `Unknown` | `NotStarted` | This release does not report usage. | |
-| `Reporting` | `False` | `Paused` | The console paused the agent's reporting. A later release reports. | Resume it in the console. |
-| `Reporting` | `False` | `Stopped` | The console stopped the agent's reporting. A later release reports. | Start it in the console. |
-| `Reporting` | `False` | `StacksUnavailable` | The agent cannot list the namespace's Stacks. A later release reports. | Apply `holos-agent-stacks-rbac.yaml`, or have reading Stacks aggregated into `admin`. |
+| `Reporting` | `Unknown` | `Starting` | The site runs, and the agent has not sent its first report yet. | |
+| `Reporting` | `Unknown` | `NotEnrolled` | The site has no identity yet, so there is nothing to report: `Enrolled` says why. | |
+| `Reporting` | `True` | `Reported` | The agent spooled its last report, with its counts. | |
+| `Reporting` | `False` | `Paused` | The console paused the agent's reporting. The agent still sends a report with no counts each interval, so the console sees it run. | Resume it in the console. |
+| `Reporting` | `False` | `Stopped` | The console stopped the agent's reporting. The agent sends nothing, and reads no directive, until its Pod restarts. | Set the agent's reporting mode back to report in the console, then restart the Pod: `kubectl rollout restart statefulset/holos-agent`. |
+| `Reporting` | `False` | `StacksUnavailable` | The agent reports 0 previews: the cluster serves no Stack kind, since the Holos API is not installed, or the agent may not list Stacks. | On a cluster without the Holos API, none: the namespace has no previews. Otherwise apply `holos-agent-stacks-rbac.yaml`, or have reading Stacks aggregated into `admin`. |
+| `Reporting` | `False` | `SubmitFailed` | The agent could not hand its report to Machine Room's spool, or the enrolled configuration does not name the agent. | Check the agent's volume and its log. |
+| `Reporting` | `False` | `NotPlaced` | The site enrolled with a configuration that names no cluster, so the hub would drop its reports; the agent sends none. | Issue a new token for the project's placement on this cluster and apply its Secret, so the site enrolls again. |
 | `Reporting` | `False` | `PublishRuleInvalid` | The `publishRule` is not a CEL expression the agent can apply. A later release applies it. | Fix `publishRule`. |
 | `IdentityValid` | `Unknown` | `NotEnrolled` | The site has no identity yet. | |
 | `IdentityValid` | `True` | `Valid` | The site's identity is valid for more than 30 days, or does not expire. | |
@@ -360,6 +427,15 @@ misses reconnects the log leaves out. They are absent before then.
 | `IdentityValid` | `False` | `RenewalFailed` | The agent could not renew the identity. A later release renews. | Read the agent's state in the console, then issue a new token. |
 
 ## Upgrade notes
+
+From v0.5.0: v0.6.0 is the first release that reports usage. On a
+cluster whose `admin` does not read Stacks, apply `holos-agent-stacks-rbac.yaml`, or the agent reports 0
+previews and says `StacksUnavailable`. The reason `NotStarted` of
+`Reporting` is gone: before the first report it is `Starting`, and before
+the site enrolled `NotEnrolled`. The agent reports only when its enrolled
+configuration names the cluster of its placement, which the console's
+provisioning helper writes since placements; a site enrolled before then
+says `NotPlaced` until it enrolls again with a new token.
 
 From v0.4.0: a site enrolls under a [name of its own](#site-identity), not
 the pod's host name. A site enrolled, or enrolling, already keeps its host
@@ -410,7 +486,10 @@ both to its status ConfigMap, and stops it with SIGTERM. The unit tests of
 `internal/enroll` follow enrollment across Machine Room's restart against a
 fake API and hub, and reach each reason the agent sets from the failure that
 causes it; those of `internal/uplink` probe a NATS server in operator mode
-that refuses, revokes and limits the site; those of `internal/status` write
+that refuses, revokes and limits the site; those of `internal/usage` count
+a table of Stack states, follow the directive's three modes, build the
+report and spool it, and read the directive from a NATS key-value bucket;
+those of `internal/status` write
 the ConfigMap by server-side apply to a fake API, and check the words of
 Machine Room's log the agent counts reconnects from against the
 stream-replicator `go.mod` pins.
@@ -453,7 +532,7 @@ test/e2e/run.sh
 | `HOLOS_AGENT_ORGANIZATION` | The organization the namespace belongs to. The manifests leave it empty, and the agent reports the organization the provisioning token was issued for, which enrollment writes to `plugin.holos.organization` in Machine Room's configuration file. Set, it overrides that. |
 | `HOLOS_AGENT_PROJECT` | The project the namespace belongs to. The manifests leave it empty, and the agent reports the project the provisioning token was issued for, which enrollment writes to `plugin.holos.project` in Machine Room's configuration file. Set, it overrides that. |
 | `HOLOS_AGENT_DELIVERY_MODE` | `OverTheAir`, the default, or `ChangeTicket`. A `HolosAgent` sets it from `deliveryMode`. |
-| `HOLOS_AGENT_PUBLISH_RULE` | A CEL expression over what the agent publishes. A `HolosAgent` sets it from `publishRule`. This release ignores it; a later one applies it. |
+| `HOLOS_AGENT_PUBLISH_RULE` | A CEL expression over what the agent publishes. A `HolosAgent` sets it from `publishRule`. This release ignores it and publishes every usage report; a later one applies it. |
 | `KUBECONFIG` | Read only outside a pod: the kubeconfig to reach the API with. In a pod the agent uses its ServiceAccount. |
 | `SSL_CERT_DIR` | Set only with a CA: `/etc/ssl/certs:/etc/holos-agent/ca`, the system's certificates and the CA ConfigMap's. |
 

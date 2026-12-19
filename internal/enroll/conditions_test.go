@@ -101,7 +101,7 @@ func TestNotEnrolledConditions(t *testing.T) {
 	wantReason(t, e, status.False, status.ProvisioningTokenMissing)
 	wantCondition(t, e, status.UplinkConnected, status.Unknown, status.NotEnrolled)
 	wantCondition(t, e, status.IdentityValid, status.Unknown, status.NotEnrolled)
-	wantCondition(t, e, status.Reporting, status.Unknown, status.NotStarted)
+	wantCondition(t, e, status.Reporting, status.Unknown, status.NotEnrolled)
 	if f.hub.checks != 0 {
 		t.Fatal("probed the uplink with no identity")
 	}
