@@ -398,6 +398,10 @@ func (e *Enroller) supervise(ctx context.Context) error {
 			e.status().Set(status.Condition{Type: status.UplinkConnected, Status: status.Unknown, Reason: status.Starting,
 				Message: "the agent has not probed the uplink yet"})
 		}
+		// The usage reporter may have set Reporting already: only a
+		// Reporting still NotEnrolled becomes Starting.
+		e.status().SetIf(status.NotEnrolled, status.Condition{Type: status.Reporting, Status: status.Unknown,
+			Reason: status.Starting, Message: "the agent has not sent a usage report yet"})
 	}
 	switch {
 	case st.Enrolling != "" && identity:
@@ -501,10 +505,10 @@ func (e *Enroller) uplinkReason(err error, accepted bool) status.Reason {
 	return r
 }
 
-// notEnrolled sets UplinkConnected and IdentityValid for a site with no
-// identity.
+// notEnrolled sets UplinkConnected, Reporting and IdentityValid for a site
+// with no identity.
 func (e *Enroller) notEnrolled() {
-	for _, t := range []status.ConditionType{status.UplinkConnected, status.IdentityValid} {
+	for _, t := range []status.ConditionType{status.UplinkConnected, status.Reporting, status.IdentityValid} {
 		e.status().Set(status.Condition{Type: t, Status: status.Unknown, Reason: status.NotEnrolled,
 			Message: "the site has not enrolled; Enrolled says why"})
 	}

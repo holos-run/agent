@@ -10,7 +10,9 @@
 // keeps the site's Choria identity in that directory, making it if there is
 // none, then runs Machine Room's run command with the configuration file in
 // that directory, and beside it finishes the enrollment once the site reaches the
-// uplink, and probes the uplink once it did. From its start it writes its
+// uplink, and probes the uplink once it did. Once the site runs enrolled,
+// its server reports the namespace's previews to the console: see package
+// usage. From its start it writes its
 // conditions to the ConfigMap holos-agent-status. The directory is
 // HOLOS_AGENT_CONFIG_DIR, /var/lib/holos-agent by default. The agent reaches
 // the Kubernetes API from inside its pod, or through the kubeconfig
@@ -37,6 +39,7 @@ import (
 	"github.com/choria-io/go-choria/plugin"
 	machineroom "github.com/choria-io/machine-room"
 	"github.com/sirupsen/logrus"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
@@ -47,6 +50,7 @@ import (
 	"github.com/holos-run/agent/internal/siteid"
 	"github.com/holos-run/agent/internal/status"
 	"github.com/holos-run/agent/internal/uplink"
+	"github.com/holos-run/agent/internal/usage"
 )
 
 // version is set at build time with -ldflags "-X main.version=<tag>".
@@ -124,7 +128,7 @@ func run() error {
 	}
 	log.Infof("Starting holos-agent %s for namespace %s with configuration directory %s", version, site.Namespace, configDir)
 
-	client, err := kubeClient()
+	client, dyn, err := kubeClients()
 	if err != nil {
 		return err
 	}
@@ -139,6 +143,17 @@ func run() error {
 
 	opts.Args = []string{"run", "--config", configFile}
 	opts.ReadyFunc = ready(conditions)
+	// The usage reporter runs beside the enrolled site's server. Every
+	// report passes the publish rule, which this release does not apply
+	// yet: usage.AllowAll is where it goes.
+	opts.Plugins["holos_usage"] = usage.Plugin(usage.Options{
+		Version:    version,
+		Namespace:  site.Namespace,
+		Dynamic:    dyn,
+		Discovery:  client.Discovery(),
+		Conditions: conditions,
+		Publish:    usage.AllowAll,
+	})
 	app, err := machineroom.New(opts)
 	if err != nil {
 		return err
@@ -237,23 +252,34 @@ func flushStatus(conditions *status.Writer) {
 	_ = conditions.Flush(ctx)
 }
 
-// kubeClient returns a client of the Kubernetes API: the one of the pod's
+// kubeClients returns clients of the Kubernetes API: the one of the pod's
 // ServiceAccount, or outside a cluster, of the kubeconfig KUBECONFIG names.
-func kubeClient() (kubernetes.Interface, error) {
+// The typed client bounds each request by apiTimeout. The dynamic client,
+// which watches the namespace's Stacks, has no such bound, since a watch
+// is meant to last.
+func kubeClients() (kubernetes.Interface, dynamic.Interface, error) {
 	cfg, err := rest.InClusterConfig()
 	if errors.Is(err, rest.ErrNotInCluster) {
 		path := os.Getenv(clientcmd.RecommendedConfigPathEnvVar)
 		if path == "" {
-			return nil, fmt.Errorf("not in a Kubernetes pod, and %s is not set", clientcmd.RecommendedConfigPathEnvVar)
+			return nil, nil, fmt.Errorf("not in a Kubernetes pod, and %s is not set", clientcmd.RecommendedConfigPathEnvVar)
 		}
 		cfg, err = clientcmd.BuildConfigFromFlags("", path)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("configure the Kubernetes client: %w", err)
+		return nil, nil, fmt.Errorf("configure the Kubernetes client: %w", err)
 	}
 	cfg.UserAgent = "holos-agent/" + version
+	dyn, err := dynamic.NewForConfig(cfg)
+	if err != nil {
+		return nil, nil, fmt.Errorf("configure the Kubernetes client: %w", err)
+	}
 	cfg.Timeout = apiTimeout
-	return kubernetes.NewForConfig(cfg)
+	client, err := kubernetes.NewForConfig(cfg)
+	if err != nil {
+		return nil, nil, fmt.Errorf("configure the Kubernetes client: %w", err)
+	}
+	return client, dyn, nil
 }
 
 // restart replaces the process with a new one of the same binary, as
@@ -305,8 +331,8 @@ func options() machineroom.Options {
 		AdditionalFacts: additionalFacts,
 
 		// The provisioning target resolver names the site by its own
-		// identity. Later work adds the agent's other plugins. run sets
-		// ReadyFunc.
+		// identity. run adds the usage reporter, which needs the
+		// agent's clients of the Kubernetes API, and sets ReadyFunc.
 		Plugins: map[string]plugin.Pluggable{
 			"holos_site_identity": siteid.Plugin(),
 		},

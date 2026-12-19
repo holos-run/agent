@@ -87,8 +87,7 @@ type Writer struct {
 
 // NewWriter returns a Writer of the namespace's status whose conditions are
 // those of an agent that has not looked yet: Enrolled, UplinkConnected and
-// IdentityValid are Unknown, Starting, and Reporting is Unknown, since this
-// release does not report.
+// IdentityValid and Reporting are Unknown, Starting.
 func NewWriter(client kubernetes.Interface, namespace string, log *logrus.Entry) *Writer {
 	w := &Writer{
 		Client:    client,
@@ -100,7 +99,7 @@ func NewWriter(client kubernetes.Interface, namespace string, log *logrus.Entry)
 	w.status.Conditions = []Condition{
 		{Type: Enrolled, Status: Unknown, Reason: Starting, Message: "the agent is starting"},
 		{Type: UplinkConnected, Status: Unknown, Reason: Starting, Message: "the agent has not probed the uplink yet"},
-		{Type: Reporting, Status: Unknown, Reason: NotStarted, Message: "this release of the agent does not report usage"},
+		{Type: Reporting, Status: Unknown, Reason: Starting, Message: "the agent has not sent a usage report yet"},
 		{Type: IdentityValid, Status: Unknown, Reason: Starting, Message: "the agent has not read the site's identity yet"},
 	}
 	return w
@@ -111,6 +110,14 @@ func NewWriter(client kubernetes.Interface, namespace string, log *logrus.Entry)
 // words when its status or reason changes, and each LogInterval while it is
 // not True, and has Run write it soon if its status or reason changed.
 func (w *Writer) Set(c Condition) {
+	c = withRemedy(c)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.set(c)
+}
+
+// withRemedy ends c's message with the remedy of its reason.
+func withRemedy(c Condition) Condition {
 	if r := c.Reason.Remedy(); r != "" {
 		if c.Message == "" {
 			c.Message = "Remedy: " + r
@@ -118,9 +125,11 @@ func (w *Writer) Set(c Condition) {
 			c.Message += ". Remedy: " + r
 		}
 	}
+	return c
+}
 
-	w.mu.Lock()
-	defer w.mu.Unlock()
+// set is Set with w.mu held.
+func (w *Writer) set(c Condition) {
 	now := w.now()
 	w.status.LastProbeTime = now.UTC().Truncate(time.Second)
 	prev, _ := w.status.Get(c.Type)
@@ -142,6 +151,21 @@ func (w *Writer) Set(c Condition) {
 		return
 	}
 	log.Warnf("%s: %s", c.Reason, c.Message)
+}
+
+// SetIf sets c, as Set does, only if the condition of c's type has the
+// reason given, and reports whether it did. The check and the set hold the
+// Writer's lock together, so a condition another goroutine set since is
+// kept.
+func (w *Writer) SetIf(reason Reason, c Condition) bool {
+	c = withRemedy(c)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if cur, _ := w.status.Get(c.Type); cur.Reason != reason {
+		return false
+	}
+	w.set(c)
+	return true
 }
 
 // Touch sets the time the agent last looked, with no condition changed.

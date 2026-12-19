@@ -48,6 +48,9 @@ const (
 	// ProjectKey is the console's id of the project the provisioning token
 	// was issued for.
 	ProjectKey = "plugin.holos.project"
+	// ClusterKey is the console's id of the cluster of the site's
+	// placement. Enrollment writes it only for an agent of a placement.
+	ClusterKey = "plugin.holos.cluster"
 	// IdentityKey is the site's Choria identity, which enrollment writes
 	// as the site enrolled with it.
 	IdentityKey = "identity"

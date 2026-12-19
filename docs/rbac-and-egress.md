@@ -44,8 +44,8 @@ ResourceQuotas or anything cluster-scoped. A cluster may aggregate more into
 `admin`; the agent holds that too. On Holos, `admin` also reads the
 namespace's Stacks and writes its `HolosAgent`.
 
-This release uses the Kubernetes API for one Secret and one ConfigMap, in
-the agent's own namespace, the one `HOLOS_AGENT_NAMESPACE` names:
+This release uses the Kubernetes API for one Secret, one ConfigMap and the
+Stacks, in the agent's own namespace, the one `HOLOS_AGENT_NAMESPACE` names:
 
 | Verb | Object | Why |
 |---|---|---|
@@ -53,6 +53,11 @@ the agent's own namespace, the one `HOLOS_AGENT_NAMESPACE` names:
 | `delete` | the Secret `holos-agent-provisioning` | to remove the token once the site enrolled with it, or when it holds a token the site used already |
 | `get` | the ConfigMap `holos-agent-status` | to learn that it exists, and its uid, before each write: the agent does not make it |
 | `patch` | the ConfigMap `holos-agent-status` | to write its status, the key `status.json`, by server-side apply as the field manager `holos-agent`, when a condition changes and once a minute |
+| `list`, `watch` | the Stacks, `stacks.api.holos.run` | to count the namespace's previews by their state, for its usage reports, through an informer, once the site runs enrolled |
+
+It also asks the API's discovery whether the cluster serves
+`api.holos.run/v1alpha1` before each report, so a cluster with no Stack
+kind gets a report of zeros, not an error.
 
 The write is a server-side apply that sets the key `status.json` alone, and
 carries the ConfigMap's uid, so it fails rather than make a ConfigMap
@@ -62,9 +67,8 @@ applies with server-side apply too, and `holos-agent.yaml` both make the
 ConfigMap with no data, so neither owns the key and neither conflicts with
 the agent.
 
-It reads no other object and writes none. Later releases count the
-namespace's Stacks with the same token, and use the rest of `admin` to make
-the changes the namespace's owner sends through Holos. The pod mounts the ServiceAccount's
+It reads no other object and writes none. Later releases use the rest of
+`admin` to make the changes the namespace's owner sends through Holos. The pod mounts the ServiceAccount's
 token (`automountServiceAccountToken: true`) and the RoleBinding grants
 `admin` now, so an install does not change when they do: review them as
 what the agent holds.
@@ -99,7 +103,7 @@ and `holos-agent-stacks`, which binds that Role to the ServiceAccount
 `holos-agent`. RBAC lets you make a Role only with rights you hold, so
 whoever applies the file must read Stacks in the namespace. On a cluster that
 serves no Stacks, or where you cannot read them, do not apply it; the agent
-then counts none.
+then reports 0 previews and says `StacksUnavailable`.
 
 ### What applying the files needs
 
@@ -126,7 +130,7 @@ The same NetworkPolicy allows these connections out, and no other:
 | Protocol | Port | For |
 |---|---|---|
 | UDP and TCP | 53 | DNS |
-| TCP | 443 | `enroll.holos.build`, to enroll, and `uplink.holos.build`, to replicate and, each minute, to probe the uplink with one short connection as the site |
+| TCP | 443 | `enroll.holos.build`, to enroll, and `uplink.holos.build`, to replicate, which carries the usage reports up and the console's directives down, and, each minute, to probe the uplink with one short connection as the site |
 | TCP | 6443 | the Kubernetes API, whose servers usually listen on 6443 |
 
 ```yaml

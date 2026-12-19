@@ -50,10 +50,10 @@ var statusSamples = []statusSample{
 		data: map[string]any{"status.json": `{"conditions":[` +
 			`{"type":"Enrolled","status":"True","reason":"Provisioned","message":"enrolled with token tok-1, and the uplink accepted the site"},` +
 			`{"type":"UplinkConnected","status":"False","reason":"Revoked","message":"nats: Authorization Violation. Remedy: read the agent's state in the Holos console"},` +
-			`{"type":"Reporting","status":"Unknown","reason":"NotStarted","message":"this release of the agent does not report usage"},` +
+			`{"type":"Reporting","status":"True","reason":"Reported","message":"the agent reports its previews every 5m0s; it last spooled 2 at 2026-12-18T06:00:00Z"},` +
 			`{"type":"IdentityValid","status":"True","reason":"IdentityExpiring","message":"the site's identity expires at 2027-01-01T00:00:00Z"}` +
 			`],"lastProbeTime":"2026-12-18T06:00:00Z","uplinkReconnects":3}`},
-		want: append(slices.Clone(running), "Enrolled=True/Provisioned", "UplinkConnected=False/Revoked", "Reporting=Unknown/NotStarted", "IdentityValid=True/IdentityExpiring"),
+		want: append(slices.Clone(running), "Enrolled=True/Provisioned", "UplinkConnected=False/Revoked", "Reporting=True/Reported", "IdentityValid=True/IdentityExpiring"),
 	},
 	{name: "not running", ready: false, data: map[string]any{"status.json": enrolled}, want: append(slices.Clone(stopped), "Enrolled=Unknown/AgentNotRunning")},
 	{

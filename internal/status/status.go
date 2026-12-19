@@ -62,7 +62,8 @@ type Reason string
 // identity that expired.
 const (
 	// Starting: the agent has not looked yet: at Enrolled, before its
-	// first pass; at UplinkConnected, before its first probe.
+	// first pass; at UplinkConnected, before its first probe; at
+	// Reporting, before its first report.
 	Starting Reason = "Starting"
 
 	// Enrolled.
@@ -107,24 +108,32 @@ const (
 	// project allows, or the project's account was disabled.
 	ConnectionLimit Reason = "ConnectionLimit"
 
-	// UplinkConnected and IdentityValid, before the site enrolled.
+	// UplinkConnected, Reporting and IdentityValid, before the site
+	// enrolled.
 
 	// Connected: the site's own connection to the uplink succeeded.
 	Connected Reason = "Connected"
 	// NotEnrolled: the site has no identity yet, so there is nothing to
-	// check. Enrolled says why.
+	// check or report. Enrolled says why.
 	NotEnrolled Reason = "NotEnrolled"
 
 	// Reporting.
 
-	// NotStarted: this release of the agent does not report usage.
-	NotStarted Reason = "NotStarted"
+	// Reported: the agent spooled its last report, with its counts.
+	Reported Reason = "Reported"
 	// Paused: the console paused the agent's reporting.
 	Paused Reason = "Paused"
 	// Stopped: the console stopped the agent's reporting.
 	Stopped Reason = "Stopped"
-	// StacksUnavailable: the agent cannot list the namespace's Stacks.
+	// StacksUnavailable: the agent cannot list the namespace's Stacks, and
+	// reports 0 previews.
 	StacksUnavailable Reason = "StacksUnavailable"
+	// SubmitFailed: the agent could not hand its report to Machine Room's
+	// spool, or has no name to report as.
+	SubmitFailed Reason = "SubmitFailed"
+	// NotPlaced: the site enrolled with a configuration that names no
+	// placement, so its reports would be dropped; the agent sends none.
+	NotPlaced Reason = "NotPlaced"
 	// PublishRuleInvalid: the HolosAgent's publishRule is not a CEL
 	// expression the agent can apply.
 	PublishRuleInvalid Reason = "PublishRuleInvalid"
@@ -159,7 +168,7 @@ var remedies = map[Reason]string{
 	Enrolling:                "",
 	Connected:                "",
 	NotEnrolled:              "",
-	NotStarted:               "",
+	Reported:                 "",
 	Valid:                    "",
 	ProvisioningTokenMissing: "open the project's install URL in the Holos console and apply the Secret holos-agent-provisioning it serves to this namespace",
 	ProvisioningTokenInvalid: newToken,
@@ -172,8 +181,10 @@ var remedies = map[Reason]string{
 	Revoked:                  "read the agent's state in the Holos console: REVOKED with its reason, or a deleted project; only if the site should still run, " + newToken,
 	ConnectionLimit:          "read the agent's state in the Holos console: a REVOKED agent or a deleted project is refused this way; otherwise stop any other agent enrolled as this site",
 	Paused:                   "read the agent's reporting state in the Holos console, and resume it there",
-	Stopped:                  "read the agent's reporting state in the Holos console, and start it there",
-	StacksUnavailable:        "let the agent's ServiceAccount list Stacks in this namespace: apply holos-agent-stacks-rbac.yaml, or ask the platform team to aggregate reading Stacks into admin",
+	Stopped:                  "set the agent's reporting mode back to report in the Holos console, then restart the Pod: kubectl rollout restart statefulset/holos-agent",
+	StacksUnavailable:        "on a cluster without the Holos API, nothing: the namespace has no previews; otherwise let the agent's ServiceAccount list Stacks in this namespace: apply holos-agent-stacks-rbac.yaml, or ask the platform team to aggregate reading Stacks into admin",
+	NotPlaced:                "issue a new provisioning token in the Holos console for the project's placement on this cluster and apply the Secret its install URL serves, so the site enrolls again",
+	SubmitFailed:             "check the agent's volume and its log (kubectl logs statefulset/holos-agent)",
 	PublishRuleInvalid:       "fix publishRule of the HolosAgent: it must be a CEL expression that evaluates to a bool",
 	IdentityExpiring:         "this release does not renew the identity: before it expires, " + newToken,
 	RenewalFailed:            "read the agent's state in the Holos console, then " + newToken,

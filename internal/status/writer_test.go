@@ -95,7 +95,7 @@ func TestWriterWrites(t *testing.T) {
 	for _, c := range s.Conditions {
 		got = append(got, string(c.Type)+"="+string(c.Status)+"/"+string(c.Reason))
 	}
-	want := "Enrolled=False/ProvisioningTokenMissing UplinkConnected=Unknown/Starting Reporting=Unknown/NotStarted IdentityValid=Unknown/Starting"
+	want := "Enrolled=False/ProvisioningTokenMissing UplinkConnected=Unknown/Starting Reporting=Unknown/Starting IdentityValid=Unknown/Starting"
 	if strings.Join(got, " ") != want {
 		t.Errorf("wrote %s, want %s", strings.Join(got, " "), want)
 	}
@@ -288,6 +288,23 @@ func TestCountReconnects(t *testing.T) {
 	n = 2
 	if s := f.w.Status(); s.UplinkReconnects == nil || *s.UplinkReconnects != 2 {
 		t.Fatalf("got %v", s.UplinkReconnects)
+	}
+}
+
+// TestSetIf sets a condition only while it has the reason given, so a
+// later value another goroutine set is kept.
+func TestSetIf(t *testing.T) {
+	f := newWriterFixture(t)
+	f.w.Set(Condition{Type: Reporting, Status: Unknown, Reason: NotEnrolled})
+	if !f.w.SetIf(NotEnrolled, Condition{Type: Reporting, Status: Unknown, Reason: Starting}) {
+		t.Fatal("SetIf did not set a Reporting that was NotEnrolled")
+	}
+	f.w.Set(Condition{Type: Reporting, Status: True, Reason: Reported})
+	if f.w.SetIf(NotEnrolled, Condition{Type: Reporting, Status: Unknown, Reason: Starting}) {
+		t.Error("SetIf set a Reporting that was Reported")
+	}
+	if c := f.w.Get(Reporting); c.Reason != Reported {
+		t.Errorf("Reporting = %s/%s, want True/Reported", c.Status, c.Reason)
 	}
 }
 
