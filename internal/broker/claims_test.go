@@ -585,7 +585,7 @@ func TestHandlersAgainstAPIServer(t *testing.T) {
 // newWorld starts the API server and makes the world.
 func newWorld(t *testing.T) *world {
 	t.Helper()
-	env := &envtest.Environment{CRDInstallOptions: envtest.CRDInstallOptions{CRDs: []*apiextensionsv1.CustomResourceDefinition{rootCRD(), policyCRD()}}}
+	env := &envtest.Environment{CRDInstallOptions: envtest.CRDInstallOptions{CRDs: []*apiextensionsv1.CustomResourceDefinition{rootCRD(), policyCRD(), agentCRD()}}}
 	admin, err := env.Start()
 	if err != nil {
 		t.Fatal(err)
@@ -613,8 +613,11 @@ func newWorld(t *testing.T) *world {
 		Audience: testAudience,
 		Keys:     w.keys,
 		Backends: delegated.Backends{Writes: srv.URL, FirstWrite: srv.URL},
-		Kinds:    []delegated.Kind{{Group: RootGroup, Version: RootVersion, Kind: RootKind, Resource: RootResource}},
-		HTTP:     srv.Client(),
+		Kinds: []delegated.Kind{
+			{Group: RootGroup, Version: RootVersion, Kind: RootKind, Resource: RootResource},
+			{Group: AgentGroup, Version: AgentVersion, Kind: AgentKind, Resource: AgentResource, Namespaced: true},
+		},
+		HTTP: srv.Client(),
 		RootOwners: func(ctx context.Context, name string) ([]string, error) {
 			u, err := w.dyn.Resource(RootResourceVersion).Get(ctx, name, metav1.GetOptions{})
 			if err != nil {

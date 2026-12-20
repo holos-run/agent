@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"maps"
 	"sync"
+	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -46,6 +47,33 @@ type Placement struct {
 	// did not, and Message its words.
 	Refused consolev1.Placement_Reason `json:"refused,omitempty"`
 	Message string                     `json:"message,omitempty"`
+
+	// Agent is the seeding of the project agent of the claim, which a
+	// new claim starts afresh.
+	Agent AgentSeed `json:"agent,omitzero"`
+}
+
+// AgentSeed is what the broker holds of the project agent it seeds for a
+// claim: whether it wrote the HolosAgent, the last seed token it minted,
+// when it may mint again, and what stops it.
+type AgentSeed struct {
+	// Written is set once the HolosAgent of the claim is written.
+	Written bool `json:"written,omitempty"`
+	// Enrolled is set once the agent reports Enrolled: the broker never
+	// seeds the namespace again for the claim.
+	Enrolled bool `json:"enrolled,omitempty"`
+	// TokenID is the seed token the broker last minted, and TokenExpires
+	// its expiry: while it lives, the agent may still enroll with it.
+	TokenID      string    `json:"tokenID,omitempty"`
+	TokenExpires time.Time `json:"tokenExpires,omitzero"`
+	// Tries is how many times the broker asked for a seed token, and Next
+	// the earliest time it asks again.
+	Tries int       `json:"tries,omitempty"`
+	Next  time.Time `json:"next,omitzero"`
+	// Message says what stops the seeding, such as the console's refusal
+	// while an owner's own token lives. The broker reports it with the
+	// placement.
+	Message string `json:"message,omitempty"`
 }
 
 // Live reports whether the placement holds a claim the broker acted on:
@@ -127,6 +155,28 @@ func (s *PlacementStore) Put(ctx context.Context, project string, p Placement) e
 	if err := s.load(ctx); err != nil {
 		return err
 	}
+	return s.put(ctx, project, p)
+}
+
+// Update changes the placement of project with fn, under the store's
+// lock, so a change of the seeding never undoes a claim the loop acted on
+// meanwhile. fn gets the placement held and whether there is one, and
+// returns false to change nothing.
+func (s *PlacementStore) Update(ctx context.Context, project string, fn func(p *Placement, ok bool) bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.load(ctx); err != nil {
+		return err
+	}
+	p, ok := s.byID[project]
+	if !fn(&p, ok) {
+		return nil
+	}
+	return s.put(ctx, project, p)
+}
+
+// put writes the placement of project; the caller holds the lock.
+func (s *PlacementStore) put(ctx context.Context, project string, p Placement) error {
 	next := maps.Clone(s.byID)
 	next[project] = p
 	if s.Client != nil {
