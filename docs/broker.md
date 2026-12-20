@@ -22,10 +22,15 @@ differs from it in three ways:
 ## Current state
 
 This release enrolls the broker, replicates to the uplink and reads every
-record of its bucket. It acts on none yet: every record goes to the handler
-of unknown kinds, which says so in the broker's log and in its condition
-`Records`. Later releases add the handlers of claims, owners, seeding,
-release, adoption and the emergency update, and the rights each needs.
+record of its bucket. It acts on claims and owner changes, reports each
+placement it holds and the cluster's claim policy, as
+[Claims, owners and reports](#claims-owners-and-reports) says, where the
+cluster's values of them are set; the distribution's package sets them.
+`holos-broker.yaml` sets none, so a broker installed from it alone acts on
+no record. Every other record goes to the handler of unknown kinds, which
+says so in the broker's log and in its condition `Records`. Later releases
+add the handlers of releases, seeding, adoption and the emergency update,
+and the rights each needs.
 
 ## Install
 
@@ -59,6 +64,7 @@ same cluster.
 | The cluster | Namespace `kube-system` | get |
 | `holos-broker` | Secret `holos-broker-provisioning` | get, delete |
 | `holos-broker` | ConfigMap `holos-broker-status` | get, patch |
+| `holos-broker` | ConfigMap `holos-broker-placements` | get, patch |
 
 Each rule names the one object it covers. `scripts/check-manifest` holds the
 manifest to exactly these rights, so a release that needs more changes the
@@ -101,6 +107,70 @@ submissions, in protobuf JSON: a `PlacementReport` on
 `holos.console.broker.placement`, and an `Answer` on
 `holos.console.delegation.answer`.
 
+## Claims, owners and reports
+
+The broker verifies every record before it acts on it, and before it calls
+the authenticator: the signature against the console's keys, found by OIDC
+discovery from the issuer, the issuer, the audience, which is the cluster's
+identifier, the expiry, the purpose, and that the record is for the project
+of its key. A record that does not verify is dropped, and answered with an
+`Answer` whose reason names the check that failed. The authenticator's
+Backend and admission verify it again.
+
+**A claim** at `holos.console.placements.{project}` carries the claim
+record and the first-write record of the project's `ProjectRoot`, with the
+root as its instance. The broker checks that the claim is for this
+cluster's placement, and that the first write is the claim's: the same
+issuer, audience, project, placement and person, a `ProjectRoot` named for
+the project, with the person as its first owner. The signature covers only
+the instance's kind and name, so the broker presents a root it makes from
+the signed claims, with the person as its one owner, and not the rest of
+the instance. It
+then compares the claim's `placement_generation` with the one it holds: a
+higher one is a new claim, the same one is the claim read again, and a
+lower one is answered `COUNTER_STALE`.
+
+A new claim is checked against the cluster's `ClaimPolicy`, `default` in
+the broker's namespace: the person's email address or its domain must be
+listed, and the person and the cluster must hold fewer live claims than the
+caps. A claim outside it is reported `REFUSED`, with the reason of the rule,
+`POLICY_DOMAIN`, `POLICY_ADDRESS`, `POLICY_CAP_PER_PERSON` or
+`POLICY_CAP_PER_CLUSTER`, and a message that names it. A cluster with no
+`ClaimPolicy` allows nobody. The broker does not hold a refusal by the
+policy: it checks the claim again each time the console signs it again, so
+the claim passes once the policy allows it.
+
+The broker then creates the root as the person: it presents the
+first-write record to the authenticator's first-write Backend, which
+creates it impersonating the person. The write is a create, never an apply.
+A root of the name that exists for the same first owner counts as created;
+one for another is reported `REFUSED`, `NAME_RESERVED`. Where the cluster
+has no constrained impersonation, the broker creates the root as itself,
+and records the person in its annotation `console.holos.run/created-for`.
+
+The broker keeps the counter, the purpose, the person and any refusal of
+each placement in the ConfigMap `holos-broker-placements`, under
+`placements.json`, and not on the root alone.
+
+**An owner change** at `holos.console.owners.{project}` is applied only to
+the root of a claim the broker acted on, never to a root of the name it
+refused or did not make. It is applied by the broker as itself: it sets `spec.owners` and
+`spec.ownersRevision` to the change's list and counter, with the root's
+first owner kept first while it is listed. A change of a lower counter than
+the root holds is answered `COUNTER_STALE`, so a replayed older list never
+brings a removed owner back. A change of a project with no root waits for
+the console to sign it again.
+
+**Reports.** The broker watches the roots and reports each placement it
+holds whenever its root's state changes, and again at each start:
+`PENDING_BROKER`, `ROOT_NOT_READY`, while KRO makes what the root holds,
+with KRO's own words when it cannot apply the root, such as for a
+namespace of the root's name that another made; and `READY` once KRO
+reports the root `ACTIVE` and `Ready`. It reports the `ClaimPolicy` on
+`holos.console.broker.claimpolicy` at its start and whenever it changes.
+
+A release is not acted on yet: it goes to the handler of unknown kinds.
+
 ## Conditions
 
 The broker writes its conditions to the ConfigMap `holos-broker-status`, as
@@ -126,6 +196,14 @@ words of the platform engineer who installed the broker.
 |---|---|
 | `HOLOS_BROKER_CONFIG_DIR` | Machine Room's configuration directory. Default `/var/lib/holos-broker`. It must not hold white space, quotes, backslashes, `#` or `{{`. |
 | `HOLOS_BROKER_NAMESPACE` | The broker's namespace, which holds its Secret and its status ConfigMap. Required. The manifest sets it from the downward API. |
+| `HOLOS_BROKER_CLUSTER` | The identifier the console issued for the cluster, `organizations/<organization>/clusters/<cluster>`: the audience of the records. |
+| `HOLOS_BROKER_CONSOLE_ISSUER` | The console's issuer URL, such as `https://console.holos.build`, which signs the records. |
+| `HOLOS_BROKER_WRITES_BACKEND` | The base URL of the authenticator's Backend of delegated writes. |
+| `HOLOS_BROKER_FIRST_WRITE_BACKEND` | The base URL of the authenticator's first-write Backend, which creates a project's root as the person. |
+| `HOLOS_BROKER_CONSTRAINED_IMPERSONATION` | `false` where the cluster's API server has no constrained impersonation, so the broker creates a root as itself. Default `true`. |
+
+The broker acts on claims and owner changes only when the first four of
+these are set.
 | `KUBECONFIG` | Read only outside a pod: the kubeconfig to reach the API with. In a pod the broker uses its ServiceAccount. |
 | `SSL_CERT_DIR` | Set only with a CA: `/etc/ssl/certs:/etc/holos-broker/ca`, the system's certificates and the CA ConfigMap's. |
 
@@ -135,6 +213,20 @@ words of the platform engineer who installed the broker.
 docker build --target holos-broker -t holos-broker .
 go test -race ./cmd/holos-broker ./internal/broker
 ```
+
+The tests of the claim and owner handlers run against a real
+kube-apiserver and etcd when `KUBEBUILDER_ASSETS` names them, as CI sets it
+with setup-envtest, and skip otherwise:
+
+```bash
+export KUBEBUILDER_ASSETS="$(go run sigs.k8s.io/controller-runtime/tools/setup-envtest@055e7827047772593bc0700b107ffdaa7b2ee8c7 use 1.37.0 -p path)"
+go test -race ./internal/broker
+```
+
+They give the broker's account the rights the distribution renders, put a
+fake Backend in front of the API server that records each request's verb,
+path and record and then makes it as the person, and hold who creates and
+changes a root with an admission policy, as the distribution does.
 
 The smoke test builds `holos-broker`, starts it against a fake Kubernetes
 API that first forbids reading `kube-system`, and checks that it says so,

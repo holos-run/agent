@@ -40,7 +40,8 @@ metadata:
     app.kubernetes.io/part-of: holos
 ---
 # In its own namespace the broker reads and deletes its provisioning Secret,
-# and writes its status, and nothing else.
+# writes its status, and keeps what it holds of each placement, and nothing
+# else.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -57,6 +58,10 @@ rules:
   - apiGroups: [""]
     resources: ["configmaps"]
     resourceNames: ["holos-broker-status"]
+    verbs: ["get", "patch"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["holos-broker-placements"]
     verbs: ["get", "patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -114,6 +119,19 @@ apiVersion: v1
 kind: ConfigMap
 metadata:
   name: holos-broker-status
+  namespace: holos-broker
+  labels:
+    app.kubernetes.io/name: holos-broker
+    app.kubernetes.io/part-of: holos
+---
+# The broker keeps here, under the key placements.json, the counter of the
+# last claim or release it acted on for each placement, as the contract asks
+# of it. It is made with no data, so applying this file again leaves what
+# the broker wrote.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: holos-broker-placements
   namespace: holos-broker
   labels:
     app.kubernetes.io/name: holos-broker

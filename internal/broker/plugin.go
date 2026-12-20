@@ -28,6 +28,10 @@ type Options struct {
 	// on, which report through the Reporter it is given. Nil is none, and
 	// every record goes to ReportUnknown.
 	Routes func(*Reporter) []Route
+	// Start, if not nil, runs beside the loop until the context ends,
+	// with the Reporter Routes was given, such as the watch of the roots
+	// that reports each placement as its root changes.
+	Start func(context.Context, *Reporter)
 }
 
 // Plugin returns the broker's loop as a Choria agent provider, for
@@ -60,7 +64,7 @@ func (p *provider) RegisterAgents(ctx context.Context, mgr server.AgentManager, 
 		return nil
 	}
 	log = log.WithField("component", "holos_broker")
-	l, err := p.loop(fw, conn, log)
+	l, reporter, err := p.loop(fw, conn, log)
 	if err != nil {
 		log.Errorf("Not reading the bucket: %v", err)
 		if p.opts.Conditions != nil {
@@ -71,22 +75,26 @@ func (p *provider) RegisterAgents(ctx context.Context, mgr server.AgentManager, 
 	}
 	log.Infof("Reading the bucket %s", ConfigBucket)
 	go l.Run(ctx)
+	if p.opts.Start != nil {
+		go p.opts.Start(ctx, reporter)
+	}
 	return nil
 }
 
-// loop returns the Loop of the site's server.
-func (p *provider) loop(fw inter.Framework, conn inter.AgentConnector, log *logrus.Entry) (*Loop, error) {
+// loop returns the Loop of the site's server, and the Reporter its
+// handlers report through.
+func (p *provider) loop(fw inter.Framework, conn inter.AgentConnector, log *logrus.Entry) (*Loop, *Reporter, error) {
 	nc, ok := conn.(interface{ Nats() *nats.Conn })
 	if !ok {
-		return nil, fmt.Errorf("the server's connection %T has no NATS connection", conn)
+		return nil, nil, fmt.Errorf("the server's connection %T has no NATS connection", conn)
 	}
 	js, err := jetstream.New(nc.Nats())
 	if err != nil {
-		return nil, fmt.Errorf("JetStream of the site's broker: %w", err)
+		return nil, nil, fmt.Errorf("JetStream of the site's broker: %w", err)
 	}
 	spool, err := submission.NewFromChoria(fw, submission.Directory)
 	if err != nil {
-		return nil, fmt.Errorf("the submission spool: %w", err)
+		return nil, nil, fmt.Errorf("the submission spool: %w", err)
 	}
 	reporter := &Reporter{Submitter: &submit.Spool{Spool: spool, TTL: SubmissionTTL, Priority: submissionPriority}}
 	var routes []Route
@@ -98,5 +106,5 @@ func (p *provider) loop(fw inter.Framework, conn inter.AgentConnector, log *logr
 		Routes:     routes,
 		Conditions: p.opts.Conditions,
 		Log:        log,
-	}, nil
+	}, reporter, nil
 }

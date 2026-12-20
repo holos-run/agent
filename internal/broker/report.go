@@ -4,6 +4,8 @@
 package broker
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strconv"
@@ -60,8 +62,11 @@ func (r *Reporter) ReportPlacement(rep *consolev1.PlacementReport) error {
 	if rep.ReportTime == nil {
 		rep.ReportTime = timestamppb.New(r.now())
 	}
+	// The message is part of what the report says: KRO's words for a root
+	// it cannot apply change while the state and reason stay.
+	msg := sha256.Sum256([]byte(rep.GetMessage()))
 	id := "placement/" + rep.GetPlacement() + "/" + strconv.FormatInt(rep.GetPlacementGeneration(), 10) +
-		"/" + rep.GetState().String() + "/" + rep.GetReason().String()
+		"/" + rep.GetState().String() + "/" + rep.GetReason().String() + "/" + hex.EncodeToString(msg[:8])
 	return r.submit(delegation.PlacementReportSubject, id, rep)
 }
 
@@ -80,6 +85,23 @@ func (r *Reporter) Answer(a *delegationv1.Answer) error {
 	}
 	id := "answer/" + a.GetRequestId() + "/" + a.GetState().String() + "/" + a.GetReason().String()
 	return r.submit(delegation.AnswerSubject, id, a)
+}
+
+// ReportClaimPolicy sends the cluster's claim policy on
+// delegation.ClaimPolicySubject, as the broker reads it at its start and
+// after each change. It sets report_time to now when the policy has none.
+// The ID is made from the policy alone, so the same policy reported again
+// is a duplicate the streams drop.
+func (r *Reporter) ReportClaimPolicy(p *consolev1.ClaimPolicy) error {
+	b, err := proto.MarshalOptions{Deterministic: true}.Marshal(p)
+	if err != nil {
+		return fmt.Errorf("encode the claim policy: %w", err)
+	}
+	sum := sha256.Sum256(b)
+	if p.ReportTime == nil {
+		p.ReportTime = timestamppb.New(r.now())
+	}
+	return r.submit(delegation.ClaimPolicySubject, "claimpolicy/"+hex.EncodeToString(sum[:]), p)
 }
 
 func (r *Reporter) submit(subject, id string, m proto.Message) error {

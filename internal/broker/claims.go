@@ -1,0 +1,529 @@
+// Copyright 2026 The Holos Authors
+// SPDX-License-Identifier: Apache-2.0
+
+package broker
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/sirupsen/logrus"
+	"google.golang.org/protobuf/encoding/protojson"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/dynamic"
+
+	"github.com/holos-run/api/delegation"
+	delegationv1 "github.com/holos-run/api/gen/holos/console/delegation/v1"
+	consolev1 "github.com/holos-run/api/gen/holos/console/v1"
+)
+
+// Backend presents a delegation record to the cluster's
+// holos-authenticator, which writes the one object the record names as the
+// person it names. *delegated.Client of go.holos.run/authenticator is one:
+// it verifies the record again, and the Backend and admission again after
+// it.
+type Backend interface {
+	Present(ctx context.Context, record string, instance map[string]any) *delegationv1.Answer
+}
+
+// Handlers are the broker's handlers of claims and owner changes, and the
+// reports of each placement it holds.
+//
+// The broker verifies every record itself before it acts on it, and before
+// it calls the Backend: its signature against the console's keys, its
+// issuer, audience, expiry and purpose, and that it is for the project of
+// its key. A record that does not verify is dropped, and answered to the
+// console with the reason. It never acts on a record the console did not
+// sign for this cluster.
+type Handlers struct {
+	// Issuer is the console's issuer URL, Audience this cluster's
+	// identifier, and Keys the console's key set.
+	Issuer   string
+	Audience string
+	Keys     delegation.KeySet
+	// Backend creates a project's root as the person who claimed, where
+	// the cluster has constrained impersonation.
+	Backend Backend
+	// ConstrainedImpersonation is false where the cluster's API server has
+	// no constrained impersonation. The broker then creates a root as
+	// itself, and records the person on it in CreatedForAnnotation.
+	ConstrainedImpersonation bool
+	// Dynamic is the broker's own client: it reads roots and the claim
+	// policy, changes a root's owners, and creates a root where
+	// ConstrainedImpersonation is false.
+	Dynamic dynamic.Interface
+	// Namespace is the broker's namespace, which holds the claim policy.
+	Namespace string
+	// Store holds what the broker holds of each placement.
+	Store *PlacementStore
+	// Reporter sends the reports and answers.
+	Reporter *Reporter
+	Log      *logrus.Entry
+	// Now returns the time. time.Now if nil.
+	Now func() time.Time
+
+	mu sync.Mutex
+	// sent is the last report sent of each project, by its state, reason
+	// and message, so a report is sent once for each change and again
+	// after each start.
+	sent map[string]sentReport
+}
+
+// sentReport is the last report sent of a project.
+type sentReport struct {
+	generation int64
+	key        string
+}
+
+// Routes returns the routes of the records the handlers act on.
+func (h *Handlers) Routes() []Route {
+	return []Route{
+		{Prefix: PlacementPrefix, Handler: HandlerFunc(h.HandlePlacement)},
+		{Prefix: OwnersPrefix, Handler: HandlerFunc(h.HandleOwners)},
+	}
+}
+
+// HandlePlacement acts on a project's claim. A release is not handled by
+// this release of the broker: it returns an error that wraps
+// ErrUnknownKind.
+func (h *Handlers) HandlePlacement(ctx context.Context, r Record) error {
+	project := strings.TrimPrefix(r.Key, PlacementPrefix)
+	var rec consolev1.PlacementRecord
+	if err := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(r.Value, &rec); err != nil {
+		h.Log.WithField("key", r.Key).Warnf("Dropped the placement record of project %s, which is not a PlacementRecord: %v", project, err)
+		return nil
+	}
+	switch v := rec.GetRecord().(type) {
+	case *consolev1.PlacementRecord_Claim:
+		return h.claim(ctx, project, v.Claim)
+	case *consolev1.PlacementRecord_Release:
+		return fmt.Errorf("%w: the record of project %s is a release, which this release of the broker does not act on", ErrUnknownKind, project)
+	}
+	h.Log.WithField("key", r.Key).Warnf("Dropped the placement record of project %s, which holds neither a claim nor a release", project)
+	return nil
+}
+
+// claim acts on a claim: it checks the claim policy, then creates the
+// project's root as the person who claimed, and reports.
+func (h *Handlers) claim(ctx context.Context, project string, cr *consolev1.ClaimRecord) error {
+	c, err := h.verify(cr.GetRecord(), delegation.PurposeClaim)
+	if err != nil {
+		return h.drop(cr.GetRecord(), delegation.PurposeClaim, err, "the claim of project "+project)
+	}
+	if c.Project != project {
+		return h.refuseRecord(c, delegationv1.Answer_REASON_OBJECT_MISMATCH,
+			fmt.Sprintf("the claim is for project %s, and sits at the key of project %s", c.Project, project))
+	}
+	if id := h.clusterID(); id != "" && c.Placement != id {
+		return h.refuseRecord(c, delegationv1.Answer_REASON_OBJECT_MISMATCH,
+			fmt.Sprintf("the claim is for placement %s, and this cluster is %s", c.Placement, id))
+	}
+	fwEnv := cr.GetFirstWrite()
+	fw, err := h.verify(fwEnv.GetRecord(), delegation.PurposeFirstWrite)
+	if err != nil {
+		return h.refuseRecord(c, delegation.Reason(err), "the claim's first write does not verify: "+err.Error())
+	}
+	if err := checkFirstWrite(c, fw, fwEnv.GetInstance().AsMap()); err != nil {
+		return h.refuseRecord(c, delegation.Reason(err), "the claim's first write: "+err.Error())
+	}
+	// The signature covers the instance's group, kind, namespace and name
+	// alone, so the broker presents a root it makes from the signed claims,
+	// never the rest of the instance: the person as its one owner, at
+	// revision 0, with no label or annotation.
+	instance := rootInstance(c)
+
+	held, ok, err := h.Store.Get(ctx, project)
+	if err != nil {
+		return err
+	}
+	var heldGen int64
+	var heldPurpose delegation.Purpose
+	if ok {
+		heldGen, heldPurpose = held.Generation, held.Purpose
+	}
+	apply, err := c.CheckPlacementChange(heldGen, heldPurpose)
+	switch {
+	case errors.Is(err, delegation.ErrCounterStale):
+		return h.refuseRecord(c, delegationv1.Answer_REASON_COUNTER_STALE, err.Error())
+	case err != nil:
+		return err
+	case !apply:
+		// The claim the broker acted on, read again or signed again.
+		return h.reportHeld(ctx, project, held)
+	}
+
+	p := Placement{Placement: c.Placement, Generation: c.PlacementGeneration, Purpose: c.Purpose, Person: c.Email}
+	policy, err := h.claimPolicy(ctx)
+	if err != nil {
+		return err
+	}
+	all, err := h.Store.All(ctx)
+	if err != nil {
+		return err
+	}
+	if ref := policy.Check(c.Email, project, all); ref != nil {
+		// A refusal by the policy is not held: the console signs the claim
+		// again every few minutes, and the broker checks it again each
+		// time, so a claim refused while the policy was missing, or a cap
+		// was reached, passes once the policy allows it.
+		p.Refused, p.Message = ref.Reason, ref.Message
+		h.Log.Infof("Refused the claim of project %s by %s: %s", project, c.Email, ref.Message)
+		return h.reportHeld(ctx, project, p)
+	}
+
+	res := h.createRoot(ctx, c, fwEnv.GetRecord(), instance)
+	switch res.State {
+	case delegationv1.Answer_STATE_APPLIED:
+		h.Log.Infof("Created the root of project %s for %s: %s", project, c.Email, res.GetMessage())
+	case delegationv1.Answer_STATE_REFUSED:
+		p.Refused = consolev1.Placement_REASON_BROKER_REFUSED
+		if res.GetReason() == delegationv1.Answer_REASON_NAME_RESERVED {
+			p.Refused = consolev1.Placement_REASON_NAME_RESERVED
+		}
+		p.Message = fmt.Sprintf("the cluster refused the root of project %s (%s): %s", project, res.GetReason(), res.GetMessage())
+		h.Log.Infof("Refused the claim of project %s by %s: %s", project, c.Email, p.Message)
+	default:
+		// The cluster did not answer: the loop tries the claim again.
+		return fmt.Errorf("create the root of project %s: %s: %s", project, res.GetReason(), res.GetMessage())
+	}
+	if err := h.Store.Put(ctx, project, p); err != nil {
+		return err
+	}
+	return h.reportHeld(ctx, project, p)
+}
+
+// rootInstance is the root of the claim's project: named for it, with the
+// person who claimed as its one owner. It carries the project as its
+// namespace, as the console's instance does and the record names it; the
+// API server takes none for a cluster-scoped kind.
+func rootInstance(c delegation.Claims) map[string]any {
+	return map[string]any{
+		"apiVersion": RootGroup + "/" + RootVersion,
+		"kind":       RootKind,
+		"metadata":   map[string]any{"name": c.Project, "namespace": c.Project},
+		"spec":       map[string]any{"owners": []any{c.Email}},
+	}
+}
+
+// clusterID is the cluster's ID, the last segment of the audience
+// organizations/{organization}/clusters/{cluster}, or empty for an
+// audience of another form.
+func (h *Handlers) clusterID() string {
+	parts := strings.Split(h.Audience, "/")
+	if len(parts) != 4 || parts[0] != "organizations" || parts[2] != "clusters" {
+		return ""
+	}
+	return parts[3]
+}
+
+// checkFirstWrite checks that the first write is the one the claim
+// carries, for the root named for the claim's project, whose first owner
+// is the person who claimed.
+func checkFirstWrite(c, fw delegation.Claims, instance map[string]any) error {
+	if err := c.CheckClaim(fw, RootGroup, RootKind); err != nil {
+		return err
+	}
+	if err := delegation.CheckEnvelope(fw, instance); err != nil {
+		return err
+	}
+	if fw.Name != c.Project {
+		return fmt.Errorf("%w: the root is named %s, and a root is named for its project, %s", delegation.ErrObjectMismatch, fw.Name, c.Project)
+	}
+	owners, _, _ := unstructured.NestedStringSlice(instance, "spec", "owners")
+	if len(owners) == 0 || owners[0] != c.Email {
+		return fmt.Errorf("%w: the root's first owner is not %s, who claimed", delegation.ErrObjectMismatch, c.Email)
+	}
+	return nil
+}
+
+// createRoot creates the project's root as the person who claimed:
+// through the Backend, presenting the first-write record, or, where the
+// cluster has no constrained impersonation, as the broker itself, with
+// the person in CreatedForAnnotation. Either is a create, never an apply,
+// and a root of the name that exists for the same first owner counts as
+// created.
+func (h *Handlers) createRoot(ctx context.Context, c delegation.Claims, record string, instance map[string]any) *delegationv1.Answer {
+	if h.ConstrainedImpersonation {
+		return h.Backend.Present(ctx, record, instance)
+	}
+	answer := func(s delegationv1.Answer_State, r delegationv1.Answer_Reason, msg string) *delegationv1.Answer {
+		return &delegationv1.Answer{State: s, Reason: r, Message: msg}
+	}
+	u := &unstructured.Unstructured{Object: instance}
+	u = u.DeepCopy()
+	// The root is cluster-scoped: the console's instance carries the
+	// project as its namespace, which the record names, and the API server
+	// takes none.
+	u.SetNamespace("")
+	ann := u.GetAnnotations()
+	if ann == nil {
+		ann = map[string]string{}
+	}
+	ann[CreatedForAnnotation] = c.Email
+	u.SetAnnotations(ann)
+	roots := h.Dynamic.Resource(RootResourceVersion)
+	_, err := roots.Create(ctx, u, metav1.CreateOptions{FieldManager: Name})
+	switch {
+	case err == nil:
+		return answer(delegationv1.Answer_STATE_APPLIED, 0, "created by the broker for "+c.Email+", since the cluster has no constrained impersonation")
+	case apierrors.IsAlreadyExists(err):
+		got, err := roots.Get(ctx, u.GetName(), metav1.GetOptions{})
+		if err != nil {
+			return answer(delegationv1.Answer_STATE_FAILED, delegationv1.Answer_REASON_CLUSTER_UNAVAILABLE, "the root exists, and reading its owners failed: "+err.Error())
+		}
+		owners, _, err := rootOwners(got)
+		if err != nil || len(owners) == 0 || owners[0] != c.Email {
+			return answer(delegationv1.Answer_STATE_REFUSED, delegationv1.Answer_REASON_NAME_RESERVED, "a root named "+u.GetName()+" exists for another first owner")
+		}
+		return answer(delegationv1.Answer_STATE_APPLIED, 0, "the root exists already, for the same first owner")
+	case apierrors.IsForbidden(err), apierrors.IsInvalid(err), apierrors.IsBadRequest(err):
+		return answer(delegationv1.Answer_STATE_REFUSED, delegationv1.Answer_REASON_ADMISSION_REFUSED, err.Error())
+	}
+	return answer(delegationv1.Answer_STATE_FAILED, delegationv1.Answer_REASON_CLUSTER_UNAVAILABLE, err.Error())
+}
+
+// HandleOwners applies a project's owner change to its root, as the
+// broker itself, in the order of the change's counter: one of a lower
+// counter than the root holds is refused, so a replayed older list never
+// brings a removed owner back.
+func (h *Handlers) HandleOwners(ctx context.Context, r Record) error {
+	project := strings.TrimPrefix(r.Key, OwnersPrefix)
+	var env delegationv1.Envelope
+	if err := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(r.Value, &env); err != nil {
+		h.Log.WithField("key", r.Key).Warnf("Dropped the owners record of project %s, which is not an Envelope: %v", project, err)
+		return nil
+	}
+	c, err := h.verify(env.GetRecord(), delegation.PurposeOwnerChange)
+	if err != nil {
+		return h.drop(env.GetRecord(), delegation.PurposeOwnerChange, err, "the owner change of project "+project)
+	}
+	if c.Project != project {
+		return h.refuseRecord(c, delegationv1.Answer_REASON_OBJECT_MISMATCH,
+			fmt.Sprintf("the owner change is for project %s, and sits at the key of project %s", c.Project, project))
+	}
+	if err := delegation.CheckEnvelope(c, env.GetInstance().AsMap()); err != nil {
+		return h.refuseRecord(c, delegation.Reason(err), err.Error())
+	}
+
+	// The broker changes the owners only of a root it made for a claim it
+	// acted on, never of a root of the name it refused or did not make.
+	held, ok, err := h.Store.Get(ctx, project)
+	if err != nil {
+		return err
+	}
+	if !ok || !held.Live() {
+		h.Log.Infof("Not applying owner change %d of project %s: the broker holds no claim of it on the cluster", c.OwnersGeneration, project)
+		return nil
+	}
+	roots := h.Dynamic.Resource(RootResourceVersion)
+	root, err := roots.Get(ctx, project, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		// The claim makes the root with its first owner; the console signs
+		// the change again within minutes, and the broker applies it then.
+		h.Log.Infof("Not yet applying owner change %d of project %s: the project has no root on the cluster", c.OwnersGeneration, project)
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read the root of project %s: %w", project, err)
+	}
+	owners, rev, err := rootOwners(root)
+	if err != nil {
+		return err
+	}
+	apply, err := c.CheckOwnerChange(rev, owners)
+	switch {
+	case errors.Is(err, delegation.ErrCounterStale):
+		return h.refuseRecord(c, delegationv1.Answer_REASON_COUNTER_STALE, err.Error())
+	case err != nil:
+		return err
+	case !apply:
+		return h.answer(c, delegationv1.Answer_STATE_APPLIED, 0, fmt.Sprintf("the root of project %s holds owner change %d already", project, rev))
+	}
+
+	first := ""
+	if len(owners) > 0 {
+		first = owners[0]
+	}
+	patch, err := json.Marshal(map[string]any{
+		// The resourceVersion makes the patch fail, and the loop try again,
+		// if the root changed since the broker read its revision.
+		"metadata": map[string]any{"resourceVersion": root.GetResourceVersion()},
+		"spec": map[string]any{
+			"owners":         firstOwnerFirst(c.Owners, first),
+			"ownersRevision": c.OwnersGeneration,
+		},
+	})
+	if err != nil {
+		return err
+	}
+	_, err = roots.Patch(ctx, project, types.MergePatchType, patch, metav1.PatchOptions{FieldManager: Name})
+	switch {
+	case err == nil:
+	case apierrors.IsForbidden(err), apierrors.IsInvalid(err):
+		return h.refuseRecord(c, delegationv1.Answer_REASON_ADMISSION_REFUSED, err.Error())
+	default:
+		return fmt.Errorf("change the owners of the root of project %s: %w", project, err)
+	}
+	h.Log.Infof("Applied owner change %d to the root of project %s: %s", c.OwnersGeneration, project, strings.Join(c.Owners, ", "))
+	return h.answer(c, delegationv1.Answer_STATE_APPLIED, 0, fmt.Sprintf("the root of project %s holds owner change %d", project, c.OwnersGeneration))
+}
+
+// firstOwnerFirst returns owners, sorted, with first moved to the front
+// when it is one of them: a root's first owner is the person it was
+// created for, which the root's guard and a replayed first write read.
+func firstOwnerFirst(owners []string, first string) []string {
+	out := delegation.SortOwners(owners)
+	if i := slices.Index(out, first); i > 0 {
+		out = append([]string{first}, slices.Delete(out, i, i+1)...)
+	}
+	return out
+}
+
+// claimPolicy reads the cluster's claim policy.
+func (h *Handlers) claimPolicy(ctx context.Context) (ClaimPolicy, error) {
+	u, err := h.Dynamic.Resource(ClaimPolicyResource).Namespace(h.Namespace).Get(ctx, ClaimPolicyName, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return ClaimPolicyFrom(nil)
+	}
+	if err != nil {
+		return ClaimPolicy{}, fmt.Errorf("read the claim policy: %w", err)
+	}
+	p, err := ClaimPolicyFrom(u)
+	if err != nil {
+		return ClaimPolicy{}, fmt.Errorf("the ClaimPolicy %s: %w", ClaimPolicyName, err)
+	}
+	return p, nil
+}
+
+// reportHeld reports the placement the broker holds: REFUSED for a claim
+// it refused, and for a claim it acted on, the state of the root.
+func (h *Handlers) reportHeld(ctx context.Context, project string, p Placement) error {
+	if p.Purpose != delegation.PurposeClaim {
+		return nil
+	}
+	if p.Refused != consolev1.Placement_REASON_UNSPECIFIED {
+		return h.report(project, p, consolev1.Placement_STATE_REFUSED, p.Refused, p.Message)
+	}
+	root, err := h.Dynamic.Resource(RootResourceVersion).Get(ctx, project, metav1.GetOptions{})
+	switch {
+	case apierrors.IsNotFound(err):
+		root = nil
+	case err != nil:
+		return fmt.Errorf("read the root of project %s: %w", project, err)
+	}
+	state, reason, msg := rootState(root)
+	return h.report(project, p, state, reason, msg)
+}
+
+// report sends the placement's report unless it is the one sent last.
+func (h *Handlers) report(project string, p Placement, state consolev1.Placement_State, reason consolev1.Placement_Reason, msg string) error {
+	key := fmt.Sprintf("%s/%s/%s", state, reason, msg)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	last, ok := h.sent[project]
+	// A report of an older claim than one reported already, such as from
+	// the watch while the loop acted on a newer claim, is not sent.
+	if ok && (p.Generation < last.generation || (p.Generation == last.generation && key == last.key)) {
+		return nil
+	}
+	err := h.Reporter.ReportPlacement(&consolev1.PlacementReport{
+		Placement:           "projects/" + project + "/placements/" + p.Placement,
+		PlacementGeneration: p.Generation,
+		State:               state,
+		Reason:              reason,
+		Message:             msg,
+	})
+	if err != nil {
+		return err
+	}
+	if h.sent == nil {
+		h.sent = map[string]sentReport{}
+	}
+	h.sent[project] = sentReport{generation: p.Generation, key: key}
+	return nil
+}
+
+// verify verifies a record for this cluster, of one of purposes.
+func (h *Handlers) verify(record string, purposes ...delegation.Purpose) (delegation.Claims, error) {
+	return delegation.Verify(record, h.Keys, delegation.VerifyOptions{
+		Issuer: h.Issuer, Audience: h.Audience, Purposes: purposes, Now: h.now(),
+	})
+}
+
+// drop answers a record that does not verify, which the broker does not
+// act on, with the request id read from its unverified payload, so the
+// console can match the answer. One that names no request is logged
+// alone.
+func (h *Handlers) drop(record string, purpose delegation.Purpose, err error, what string) error {
+	h.Log.Warnf("Dropped %s, which does not verify: %v", what, err)
+	id := unverifiedRequestID(record)
+	if id == "" {
+		return nil
+	}
+	return h.Reporter.Answer(&delegationv1.Answer{
+		RequestId: id,
+		State:     delegationv1.Answer_STATE_REFUSED,
+		Reason:    delegation.Reason(err),
+		Message:   "the broker dropped the record, which does not verify: " + err.Error(),
+		Purpose:   purpose.Proto(),
+	})
+}
+
+// refuseRecord answers a verified record the broker refuses.
+func (h *Handlers) refuseRecord(c delegation.Claims, reason delegationv1.Answer_Reason, msg string) error {
+	h.Log.Warnf("Refused the %s record %s of project %s: %s: %s", c.Purpose, c.RequestID, c.Project, reason, msg)
+	return h.answer(c, delegationv1.Answer_STATE_REFUSED, reason, msg)
+}
+
+// answer answers a verified record.
+func (h *Handlers) answer(c delegation.Claims, state delegationv1.Answer_State, reason delegationv1.Answer_Reason, msg string) error {
+	return h.Reporter.Answer(&delegationv1.Answer{
+		RequestId:           c.RequestID,
+		State:               state,
+		Reason:              reason,
+		Message:             msg,
+		Purpose:             c.Purpose.Proto(),
+		Object:              c.ObjectRef.Proto(),
+		OwnersGeneration:    c.OwnersGeneration,
+		PlacementGeneration: c.PlacementGeneration,
+	})
+}
+
+func (h *Handlers) now() time.Time {
+	if h.Now != nil {
+		return h.Now()
+	}
+	return time.Now()
+}
+
+// unverifiedRequestID reads the request id from a record's payload without
+// verifying it, so a refusal can name the request. Nothing else of an
+// unverified record is believed, and an id that is not a request id is
+// none.
+func unverifiedRequestID(record string) string {
+	parts := strings.Split(record, ".")
+	if len(parts) != 3 {
+		return ""
+	}
+	b, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return ""
+	}
+	var c struct {
+		RequestID string `json:"holos_request_id"`
+	}
+	if json.Unmarshal(b, &c) != nil || delegation.ValidRequestID(c.RequestID) != nil {
+		return ""
+	}
+	return c.RequestID
+}

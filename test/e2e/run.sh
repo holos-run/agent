@@ -494,6 +494,8 @@ can -n "$bns" delete secret/holos-broker-provisioning || fail "the broker may no
 can -n "$bns" get secret/other && fail "the broker may read another Secret"
 can -n "$plain_ns" get secret/holos-broker-provisioning && fail "the broker may read a Secret in another namespace"
 can -n "$bns" patch configmap/holos-broker-status || fail "the broker may not write its status"
+can -n "$bns" patch configmap/holos-broker-placements || fail "the broker may not keep its placements"
+can -n "$bns" patch configmap/other && fail "the broker may write another ConfigMap"
 can -n "$bns" create configmaps && fail "the broker may create a ConfigMap"
 can create namespaces && fail "the broker may create a namespace"
 
