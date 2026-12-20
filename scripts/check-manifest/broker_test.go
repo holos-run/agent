@@ -151,6 +151,11 @@ func TestBrokerRefuses(t *testing.T) {
 			want: "does not select the broker's pod",
 		},
 		{
+			name: "privileged namespace",
+			edit: replace("pod-security.kubernetes.io/enforce: restricted", "pod-security.kubernetes.io/enforce: privileged"),
+			want: "must label pod-security.kubernetes.io/enforce: restricted",
+		},
+		{
 			name: "no Namespace",
 			edit: func(s string) string {
 				start := strings.Index(s, "apiVersion: v1\nkind: Namespace")

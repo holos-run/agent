@@ -16,7 +16,7 @@
 # runs the one kubectl command it shows, which applies the Secret. This file
 # does not hold the Secret, so applying it again never empties one.
 #
-# docs/rbac-and-egress.md states what each object grants and allows.
+# docs/broker.md states what each object grants and allows.
 #
 # This file is the source of the release's holos-broker.yaml.
 # scripts/render-manifest replaces the image with the release's digest.

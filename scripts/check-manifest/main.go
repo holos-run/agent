@@ -321,7 +321,7 @@ func checkStatefulSet(s *statefulSet, what, sa string) []error {
 		errs = append(errs, fmt.Errorf("%s: must run as the ServiceAccount %s", what, sa))
 	}
 	if !isTrue(spec.AutomountServiceAccountToken) {
-		errs = append(errs, fmt.Errorf("%s: must set automountServiceAccountToken: true; the agent uses the Kubernetes API", what))
+		errs = append(errs, fmt.Errorf("%s: must set automountServiceAccountToken: true; it uses the Kubernetes API", what))
 	}
 	if spec.HostNetwork || spec.HostPID || spec.HostIPC {
 		errs = append(errs, fmt.Errorf("%s: uses the host's network, PID or IPC namespace", what))

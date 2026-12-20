@@ -514,7 +514,7 @@ eventually "the broker's status says it enrolls" 30 has_broker_condition Enrolle
 eventually "the broker makes the site's identity" 30 broker_logged "Made a new site identity site-"
 
 step "kubectl delete of holos-broker.yaml removes the broker"
-kubectl delete -f "$work/holos-broker.yaml" --wait=true --timeout=180s
+kubectl delete -f "$work/holos-broker.yaml" --ignore-not-found --wait=true --timeout=180s
 for obj in clusterrole/holos-broker clusterrolebinding/holos-broker namespace/holos-broker; do
   kubectl get "$obj" >/dev/null 2>&1 && fail "$obj is left behind"
 done

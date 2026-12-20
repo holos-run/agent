@@ -108,6 +108,18 @@ func checkBroker(r io.Reader) error {
 			errs = append(errs, fmt.Errorf("%s: must set metadata.namespace to %s", what, brokerNamespace))
 		}
 		switch m.Kind {
+		case "Namespace":
+			var n struct {
+				Metadata struct {
+					Labels map[string]string `yaml:"labels"`
+				} `yaml:"metadata"`
+			}
+			if err := doc.Decode(&n); err != nil {
+				return fmt.Errorf("%s: %w", what, err)
+			}
+			if got := n.Metadata.Labels["pod-security.kubernetes.io/enforce"]; got != "restricted" {
+				errs = append(errs, fmt.Errorf("%s: must label pod-security.kubernetes.io/enforce: restricted, not %q", what, got))
+			}
 		case "StatefulSet":
 			var s statefulSet
 			var replicas struct {
