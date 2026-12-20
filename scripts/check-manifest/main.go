@@ -2,14 +2,20 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Command check-manifest checks the release's plain YAML: the rendered
-// holos-agent.yaml, and holos-agent-stacks-rbac.yaml. A product engineer
+// holos-agent.yaml, holos-agent-stacks-rbac.yaml and holos-broker.yaml.
+//
+// A product engineer
 // applies them with only the rights of their own namespace, and a bank's
 // reviewer reads them before they do, so each must hold exactly its objects,
 // each namespaced, none setting a namespace, the images pinned by digest,
 // the agent's rights no more than admin in the namespace and reading Stacks,
 // and its network no more than docs/rbac-and-egress.md states.
 //
-//	go run ./scripts/check-manifest holos-agent.yaml holos-agent-stacks-rbac.yaml
+// A platform engineer applies holos-broker.yaml with the rights of a
+// cluster admin, so it may hold the cluster-scoped kinds it names, and no
+// others: see checkBroker. The project agent's files never may.
+//
+//	go run ./scripts/check-manifest holos-agent.yaml holos-agent-stacks-rbac.yaml holos-broker.yaml
 //
 // Which objects a file must hold follows from its name.
 package main
@@ -77,17 +83,23 @@ var pinned = regexp.MustCompile(`^[a-z0-9.:/_-]+@sha256:[0-9a-f]{64}$`)
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: check-manifest <holos-agent.yaml|holos-agent-stacks-rbac.yaml>...")
+		fmt.Fprintln(os.Stderr, "usage: check-manifest <holos-agent.yaml|holos-agent-stacks-rbac.yaml|holos-broker.yaml>...")
 		os.Exit(2)
 	}
 	failed := false
 	for _, name := range os.Args[1:] {
-		want, ok := files[filepath.Base(name)]
-		if !ok {
-			fmt.Fprintf(os.Stderr, "check-manifest: %s: want holos-agent.yaml or holos-agent-stacks-rbac.yaml\n", name)
-			os.Exit(2)
+		var err error
+		if filepath.Base(name) == brokerFile {
+			err = checkBrokerFile(name)
+		} else {
+			want, ok := files[filepath.Base(name)]
+			if !ok {
+				fmt.Fprintf(os.Stderr, "check-manifest: %s: want holos-agent.yaml, holos-agent-stacks-rbac.yaml or holos-broker.yaml\n", name)
+				os.Exit(2)
+			}
+			err = checkFile(name, want)
 		}
-		if err := checkFile(name, want); err != nil {
+		if err != nil {
 			fmt.Fprintf(os.Stderr, "check-manifest: %s:\n%v\n", name, err)
 			failed = true
 		}
@@ -252,12 +264,12 @@ func check(r io.Reader, want []string) error {
 			if err := doc.Decode(&s); err != nil {
 				return fmt.Errorf("%s: %w", what, err)
 			}
-			errs = append(errs, checkStatefulSet(&s, what)...)
+			errs = append(errs, checkStatefulSet(&s, what, agentName)...)
 			podLabels = s.Spec.Template.Metadata.Labels
 		case "RoleBinding/" + agentName:
-			errs = append(errs, checkRoleBinding(&doc, what, "ClusterRole", "admin")...)
+			errs = append(errs, checkRoleBinding(&doc, what, "ClusterRole", "admin", agentName, "")...)
 		case "RoleBinding/" + stacksName:
-			errs = append(errs, checkRoleBinding(&doc, what, "Role", stacksName)...)
+			errs = append(errs, checkRoleBinding(&doc, what, "Role", stacksName, agentName, "")...)
 		case "Role/" + stacksName:
 			var r role
 			if err := doc.Decode(&r); err != nil {
@@ -300,11 +312,13 @@ func check(r io.Reader, want []string) error {
 	return errors.Join(errs...)
 }
 
-func checkStatefulSet(s *statefulSet, what string) []error {
+// checkStatefulSet checks the StatefulSet of a program that runs as the
+// ServiceAccount sa.
+func checkStatefulSet(s *statefulSet, what, sa string) []error {
 	var errs []error
 	spec := s.Spec.Template.Spec
-	if spec.ServiceAccountName != agentName {
-		errs = append(errs, fmt.Errorf("%s: must run as the ServiceAccount %s", what, agentName))
+	if spec.ServiceAccountName != sa {
+		errs = append(errs, fmt.Errorf("%s: must run as the ServiceAccount %s", what, sa))
 	}
 	if !isTrue(spec.AutomountServiceAccountToken) {
 		errs = append(errs, fmt.Errorf("%s: must set automountServiceAccountToken: true; the agent uses the Kubernetes API", what))
@@ -350,10 +364,10 @@ func checkStatefulSet(s *statefulSet, what string) []error {
 	return errs
 }
 
-// checkRoleBinding checks that the RoleBinding in doc binds the role of the
-// kind and name given to the agent's ServiceAccount alone, in the
-// RoleBinding's own namespace.
-func checkRoleBinding(doc *yaml.Node, what, kind, name string) []error {
+// checkRoleBinding checks that the RoleBinding or ClusterRoleBinding in doc
+// binds the role of the kind and name given to the ServiceAccount sa alone,
+// of the namespace ns: the RoleBinding's own namespace when ns is empty.
+func checkRoleBinding(doc *yaml.Node, what, kind, name, sa, ns string) []error {
 	var rb roleBinding
 	if err := doc.Decode(&rb); err != nil {
 		return []error{fmt.Errorf("%s: %w", what, err)}
@@ -362,8 +376,12 @@ func checkRoleBinding(doc *yaml.Node, what, kind, name string) []error {
 	if rb.RoleRef.APIGroup != "rbac.authorization.k8s.io" || rb.RoleRef.Kind != kind || rb.RoleRef.Name != name {
 		errs = append(errs, fmt.Errorf("%s: must bind the %s %s, not the %s %s", what, kind, name, rb.RoleRef.Kind, rb.RoleRef.Name))
 	}
-	if len(rb.Subjects) != 1 || rb.Subjects[0].Kind != "ServiceAccount" || rb.Subjects[0].Name != agentName || rb.Subjects[0].Namespace != "" {
-		errs = append(errs, fmt.Errorf("%s: must bind the ServiceAccount %s of its own namespace alone", what, agentName))
+	if len(rb.Subjects) != 1 || rb.Subjects[0].Kind != "ServiceAccount" || rb.Subjects[0].Name != sa || rb.Subjects[0].Namespace != ns {
+		if ns == "" {
+			errs = append(errs, fmt.Errorf("%s: must bind the ServiceAccount %s of its own namespace alone", what, sa))
+		} else {
+			errs = append(errs, fmt.Errorf("%s: must bind the ServiceAccount %s of the namespace %s alone", what, sa, ns))
+		}
 	}
 	return errs
 }

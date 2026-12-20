@@ -1,0 +1,255 @@
+# The Holos broker, the platform team's agent on a cluster.
+#
+# A platform engineer installs it, once per cluster, with the rights of a
+# cluster admin:
+#
+#   kubectl apply -f holos-broker.yaml
+#
+# It makes the namespace holos-broker and everything in it, and the
+# ClusterRole and ClusterRoleBinding that let the broker read the UID of the
+# namespace kube-system, which names the cluster to the console. A platform
+# that installs Holos from its distribution gets the same objects from the
+# broker's package instead.
+#
+# The broker then waits for the Secret holos-broker-provisioning. A Cluster
+# Admin issues a broker token on the cluster's page in the Holos console and
+# runs the one kubectl command it shows, which applies the Secret. This file
+# does not hold the Secret, so applying it again never empties one.
+#
+# docs/rbac-and-egress.md states what each object grants and allows.
+#
+# This file is the source of the release's holos-broker.yaml.
+# scripts/render-manifest replaces the image with the release's digest.
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: holos-broker
+  labels:
+    app.kubernetes.io/name: holos-broker
+    app.kubernetes.io/part-of: holos
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: holos-broker
+  namespace: holos-broker
+  labels:
+    app.kubernetes.io/name: holos-broker
+    app.kubernetes.io/part-of: holos
+---
+# In its own namespace the broker reads and deletes its provisioning Secret,
+# and writes its status, and nothing else.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: holos-broker
+  namespace: holos-broker
+  labels:
+    app.kubernetes.io/name: holos-broker
+    app.kubernetes.io/part-of: holos
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["holos-broker-provisioning"]
+    verbs: ["get", "delete"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["holos-broker-status"]
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: holos-broker
+  namespace: holos-broker
+  labels:
+    app.kubernetes.io/name: holos-broker
+    app.kubernetes.io/part-of: holos
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: holos-broker
+subjects:
+  - kind: ServiceAccount
+    name: holos-broker
+    namespace: holos-broker
+---
+# Across the cluster the broker reads the namespace kube-system, whose UID
+# it reports to the console as the cluster's identity, and nothing else.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: holos-broker
+  labels:
+    app.kubernetes.io/name: holos-broker
+    app.kubernetes.io/part-of: holos
+rules:
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    resourceNames: ["kube-system"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: holos-broker
+  labels:
+    app.kubernetes.io/name: holos-broker
+    app.kubernetes.io/part-of: holos
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: holos-broker
+subjects:
+  - kind: ServiceAccount
+    name: holos-broker
+    namespace: holos-broker
+---
+# The broker writes its status here, as JSON under the key status.json. It
+# is made with no data, so applying this file again leaves what the broker
+# wrote.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: holos-broker-status
+  namespace: holos-broker
+  labels:
+    app.kubernetes.io/name: holos-broker
+    app.kubernetes.io/part-of: holos
+---
+# No connection in. Out, DNS on port 53, and TCP to ports 443 and 6443
+# anywhere: the Holos endpoints, and the Kubernetes API, whose servers
+# usually listen on 6443. Some distributions differ, such as 16443 for the
+# API, or DNS on 5353 on OpenShift: edit the ports there.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: holos-broker
+  namespace: holos-broker
+  labels:
+    app.kubernetes.io/name: holos-broker
+    app.kubernetes.io/part-of: holos
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: holos-broker
+  policyTypes:
+    - Ingress
+    - Egress
+  egress:
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - ports:
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: 6443
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: holos-broker
+  namespace: holos-broker
+  labels:
+    app.kubernetes.io/name: holos-broker
+    app.kubernetes.io/part-of: holos
+spec:
+  # One broker per cluster: the cluster is one Machine Room site, and its
+  # identity is on the one volume.
+  replicas: 1
+  # The broker serves nothing, so no Service of this name exists. Older
+  # versions of Kubernetes require the field.
+  serviceName: holos-broker
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: holos-broker
+  # The volume holds the site's identity. It goes when the broker goes.
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Delete
+    whenScaled: Retain
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: holos-broker
+        app.kubernetes.io/part-of: holos
+    spec:
+      serviceAccountName: holos-broker
+      # The broker reads its Secret and kube-system, and writes its status,
+      # with the ServiceAccount's token.
+      automountServiceAccountToken: true
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        # The volume is owned by this group, so the broker can write it.
+        fsGroup: 65532
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: broker
+          image: HOLOS_BROKER_IMAGE
+          env:
+            # Machine Room's configuration directory: the provisioning token,
+            # the seed, JWT, NATS key and credentials enrollment writes, and
+            # the broker's record of the tokens it enrolled with.
+            - name: HOLOS_BROKER_CONFIG_DIR
+              value: /var/lib/holos-broker
+            - name: HOLOS_BROKER_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            # To trust your own CA, such as a proxy's that signs TLS: make a
+            # ConfigMap of PEM certificates, uncomment this, the volumeMount
+            # ca and the volume ca, and name the ConfigMap in the volume.
+            # - name: SSL_CERT_DIR
+            #   value: /etc/ssl/certs:/etc/holos-broker/ca
+          resources:
+            requests:
+              cpu: 10m
+              memory: 64Mi
+            limits:
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          # One volume, mounted twice: Machine Room's configuration directory,
+          # and its data directory, which Machine Room fixes at
+          # /var/lib/choria/machine-room.
+          volumeMounts:
+            - name: state
+              mountPath: /var/lib/holos-broker
+              subPath: config
+            - name: state
+              mountPath: /var/lib/choria/machine-room
+              subPath: data
+            - name: tmp
+              mountPath: /tmp
+            # - name: ca
+            #   mountPath: /etc/holos-broker/ca
+            #   readOnly: true
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        # - name: ca
+        #   configMap:
+        #     name: <your CA ConfigMap>
+  volumeClaimTemplates:
+    - metadata:
+        name: state
+        labels:
+          app.kubernetes.io/name: holos-broker
+          app.kubernetes.io/part-of: holos
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 1Gi

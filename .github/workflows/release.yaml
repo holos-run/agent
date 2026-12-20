@@ -31,12 +31,14 @@ jobs:
     needs: on-main
     uses: ./.github/workflows/ci.yaml
 
-  # Builds the image for amd64 and arm64, pushes it to GHCR with an SBOM and
-  # provenance attached, signs its digest keyless with cosign, and releases
-  # holos-agent.yaml and holos-agent-rgd.yaml with the image pinned by that
-  # digest, and holos-agent-stacks-rbac.yaml. The tags drop the v: tag v0.1.0 gives :0.1.0 and :0.1. The
-  # manifests name the digest, never a tag, so a tag that moves cannot change
-  # what an installed agent runs.
+  # Builds the two images, the project agent's and the broker's, for amd64
+  # and arm64, pushes each to GHCR with an SBOM and provenance attached,
+  # signs each digest keyless with cosign, and releases holos-agent.yaml and
+  # holos-agent-rgd.yaml with the agent's image pinned by its digest,
+  # holos-broker.yaml with the broker's, and holos-agent-stacks-rbac.yaml.
+  # The tags drop the v: tag v0.1.0 gives :0.1.0 and :0.1. The manifests
+  # name the digest, never a tag, so a tag that moves cannot change what an
+  # installed agent or broker runs.
   release:
     needs: ci
     runs-on: ubuntu-latest
@@ -46,6 +48,7 @@ jobs:
       id-token: write # keyless signing with cosign
     env:
       IMAGE: ghcr.io/holos-run/agent
+      BROKER_IMAGE: ghcr.io/holos-run/holos-broker
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
@@ -89,30 +92,58 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: VERSION=${{ github.ref_name }}
+      - id: broker-meta
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
+        with:
+          images: ${{ env.BROKER_IMAGE }}
+          flavor: latest=false
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+      - id: broker-build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          target: holos-broker
+          platforms: linux/amd64,linux/arm64
+          push: true
+          sbom: true
+          provenance: mode=max
+          tags: ${{ steps.broker-meta.outputs.tags }}
+          labels: ${{ steps.broker-meta.outputs.labels }}
+          build-args: VERSION=${{ github.ref_name }}
       # The keyless certificate in the public Rekor log names this repository,
       # this workflow and the tag.
       - name: Sign
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
-        run: cosign sign --yes "${IMAGE}@${DIGEST}"
+          BROKER_DIGEST: ${{ steps.broker-build.outputs.digest }}
+        run: |
+          cosign sign --yes "${IMAGE}@${DIGEST}"
+          cosign sign --yes "${BROKER_IMAGE}@${BROKER_DIGEST}"
       - name: Render the manifests
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
+          BROKER_DIGEST: ${{ steps.broker-build.outputs.digest }}
         run: |
           mkdir -p dist
           scripts/render-manifest "${IMAGE}@${DIGEST}" > dist/holos-agent.yaml
           scripts/render-manifest "${IMAGE}@${DIGEST}" holos-agent-rgd.yaml > dist/holos-agent-rgd.yaml
+          scripts/render-manifest "${BROKER_IMAGE}@${BROKER_DIGEST}" holos-broker.yaml > dist/holos-broker.yaml
           cp deploy/holos-agent-stacks-rbac.yaml dist/
-          go run ./scripts/check-manifest dist/holos-agent.yaml dist/holos-agent-stacks-rbac.yaml
+          go run ./scripts/check-manifest dist/holos-agent.yaml dist/holos-agent-stacks-rbac.yaml dist/holos-broker.yaml
           go run ./scripts/check-rgd dist/holos-agent.yaml dist/holos-agent-rgd.yaml
       - name: Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DIGEST: ${{ steps.build.outputs.digest }}
+          BROKER_DIGEST: ${{ steps.broker-build.outputs.digest }}
           TAG: ${{ github.ref_name }}
         run: |
           cat > dist/notes.md <<NOTES
           Image: \`${IMAGE}@${DIGEST}\`
+
+          Broker image: \`${BROKER_IMAGE}@${BROKER_DIGEST}\`
 
           On Holos, add a HolosAgent to the namespace of a project you
           claimed. Elsewhere, read holos-agent.yaml, then apply it to the
@@ -129,16 +160,24 @@ jobs:
           holos-agent-rgd.yaml is the ResourceGraphDefinition of the
           HolosAgent kind, for a cluster that runs KRO v0.10.0 or later.
 
-          Verify the image's signature:
+          holos-broker.yaml installs the broker, the platform team's agent
+          on a cluster, in the namespace holos-broker. A cluster admin
+          applies it; a Cluster Admin of the organization then issues a
+          broker token on the cluster's page in the Holos console.
+
+          Verify the images' signatures:
 
           \`\`\`
           cosign verify ${IMAGE}@${DIGEST} \\
+            --certificate-identity https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yaml@refs/tags/${TAG} \\
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com
+          cosign verify ${BROKER_IMAGE}@${BROKER_DIGEST} \\
             --certificate-identity https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yaml@refs/tags/${TAG} \\
             --certificate-oidc-issuer https://token.actions.githubusercontent.com
           \`\`\`
           NOTES
           prerelease=()
           if [[ "$TAG" == *-* ]]; then prerelease=(--prerelease); fi
-          gh release create "$TAG" dist/holos-agent.yaml dist/holos-agent-stacks-rbac.yaml dist/holos-agent-rgd.yaml \
+          gh release create "$TAG" dist/holos-agent.yaml dist/holos-agent-stacks-rbac.yaml dist/holos-agent-rgd.yaml dist/holos-broker.yaml \
             --verify-tag --title "$TAG" --notes-file dist/notes.md "${prerelease[@]}"
-          echo "Released ${IMAGE}@${DIGEST}" >> "$GITHUB_STEP_SUMMARY"
+          echo "Released ${IMAGE}@${DIGEST} and ${BROKER_IMAGE}@${BROKER_DIGEST}" >> "$GITHUB_STEP_SUMMARY"
