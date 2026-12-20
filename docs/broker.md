@@ -171,6 +171,53 @@ reports the root `ACTIVE` and `Ready`. It reports the `ClaimPolicy` on
 
 A release is not acted on yet: it goes to the handler of unknown kinds.
 
+## Seeding the project agent
+
+Every claim on a managed cluster gets a project agent. With each claim, the
+console asks the broker, as the person who claimed, for the project's
+`HolosAgent`: a `contract-write` delegation record of the `HolosAgent`
+`holos-agent` in the project's namespace, at
+`holos.console.delegations.{project}.console_holos_run.HolosAgent.holos-agent`.
+The broker writes no other object from a delegation record: a record for
+any other is answered `OBJECT_MISMATCH`.
+
+The broker writes the `HolosAgent` once it holds a live claim of the
+project and the root is ready, so the namespace and the person's rights in
+it exist. It presents the record to the authenticator's writes Backend,
+which applies the object impersonating the person. Until the root is
+ready, the record waits and is tried again.
+
+Then the broker seeds the agent's provisioning Secret. Every 30 seconds,
+and at once when a root becomes ready or an agent is written, it looks at
+each live claim whose `HolosAgent` it wrote:
+
+1. It reads the agent's status ConfigMap `holos-agent-status`. Once the
+   agent reports `Enrolled`, the broker never seeds the namespace again for
+   that claim: an agent that finds an unused token enrolls again as a new
+   site.
+2. While the last token it minted lives, it waits: the agent may still
+   enroll with it.
+3. Otherwise it calls `PlacementService.MintSeedToken` over HTTPS at the
+   console, signing the request with its site key, the NATS user key in
+   `nats.nkey` of its configuration directory. It writes the token to the
+   Secret `holos-agent-provisioning` of the namespace itself, by
+   server-side apply, with the keys `token` and `token-id`.
+
+If the agent has not enrolled when the token expires, the broker mints
+another, after a wait of 1 minute that doubles with each try, up to 1 hour.
+A refusal of the console, such as while an owner's own token lives, is
+reported with the placement, `READY` with the console's words, and asked
+again after the same wait. The broker never revokes a person's token.
+
+A new claim of the project, with a higher counter, starts the seeding
+afresh. The broker keeps the seeding of each claim in
+`holos-broker-placements` beside the claim.
+
+In each project namespace the broker needs create and patch on the Secret
+`holos-agent-provisioning`, and get on the ConfigMap `holos-agent-status`,
+by their names. The distro's package grants them per root. The broker also
+reaches the console on port 443.
+
 ## Conditions
 
 The broker writes its conditions to the ConfigMap `holos-broker-status`, as
@@ -200,6 +247,7 @@ words of the platform engineer who installed the broker.
 | `HOLOS_BROKER_CONSOLE_ISSUER` | The console's issuer URL, such as `https://console.holos.build`, which signs the records. |
 | `HOLOS_BROKER_WRITES_BACKEND` | The base URL of the authenticator's Backend of delegated writes. |
 | `HOLOS_BROKER_FIRST_WRITE_BACKEND` | The base URL of the authenticator's first-write Backend, which creates a project's root as the person. |
+| `HOLOS_BROKER_CONSOLE_URL` | The console's base URL, where the broker mints seed tokens. Default the issuer URL. |
 | `HOLOS_BROKER_CONSTRAINED_IMPERSONATION` | `false` where the cluster's API server has no constrained impersonation, so the broker creates a root as itself. Default `true`. |
 
 The broker acts on claims and owner changes only when the first four of

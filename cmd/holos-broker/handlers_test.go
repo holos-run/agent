@@ -33,7 +33,7 @@ func TestHandlers(t *testing.T) {
 	dyn := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
 	log := logrus.NewEntry(logrus.New())
 
-	h, err := handlers(with(nil), fake.NewClientset(), dyn, "holos-broker", log)
+	h, err := handlers(with(nil), fake.NewClientset(), dyn, "holos-broker", t.TempDir(), log)
 	if err != nil || h == nil {
 		t.Fatalf("all values set: %v, %v", h, err)
 	}
@@ -41,22 +41,22 @@ func TestHandlers(t *testing.T) {
 		t.Fatalf("handlers %+v", h)
 	}
 
-	h, err = handlers(with(map[string]string{constrainedImpersonationEnv: "false"}), fake.NewClientset(), dyn, "holos-broker", log)
+	h, err = handlers(with(map[string]string{constrainedImpersonationEnv: "false"}), fake.NewClientset(), dyn, "holos-broker", t.TempDir(), log)
 	if err != nil || h.ConstrainedImpersonation {
 		t.Fatalf("constrained impersonation off: %v, %v", h, err)
 	}
 
 	for _, k := range []string{clusterEnv, issuerEnv, writesBackendEnv, firstWriteBackendEnv} {
-		h, err := handlers(with(map[string]string{k: ""}), fake.NewClientset(), dyn, "holos-broker", log)
+		h, err := handlers(with(map[string]string{k: ""}), fake.NewClientset(), dyn, "holos-broker", t.TempDir(), log)
 		if err != nil || h != nil {
 			t.Fatalf("without %s: %v, %v; want no handlers", k, h, err)
 		}
 	}
 
-	if _, err := handlers(with(map[string]string{constrainedImpersonationEnv: "sometimes"}), fake.NewClientset(), dyn, "holos-broker", log); err == nil {
+	if _, err := handlers(with(map[string]string{constrainedImpersonationEnv: "sometimes"}), fake.NewClientset(), dyn, "holos-broker", t.TempDir(), log); err == nil {
 		t.Fatal("read a constrained impersonation value that is not a bool")
 	}
-	if _, err := handlers(with(map[string]string{firstWriteBackendEnv: "http://plain.example.svc"}), fake.NewClientset(), dyn, "holos-broker", log); err == nil {
+	if _, err := handlers(with(map[string]string{firstWriteBackendEnv: "http://plain.example.svc"}), fake.NewClientset(), dyn, "holos-broker", t.TempDir(), log); err == nil {
 		t.Fatal("took a Backend that is not https")
 	}
 }

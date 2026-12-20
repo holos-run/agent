@@ -71,6 +71,12 @@ type Handlers struct {
 	Log      *logrus.Entry
 	// Now returns the time. time.Now if nil.
 	Now func() time.Time
+	// Seed seeds the project agents. With none, the broker writes the
+	// HolosAgent of a claim and seeds no token.
+	Seed *Seeding
+
+	seedOnce sync.Once
+	seedNow  chan struct{}
 
 	mu sync.Mutex
 	// sent is the last report sent of each project, by its state, reason
@@ -85,11 +91,14 @@ type sentReport struct {
 	key        string
 }
 
-// Routes returns the routes of the records the handlers act on.
+// Routes returns the routes of the records the handlers act on: claims
+// and releases, owner changes, and the delegation record of each claim's
+// project agent.
 func (h *Handlers) Routes() []Route {
 	return []Route{
 		{Prefix: PlacementPrefix, Handler: HandlerFunc(h.HandlePlacement)},
 		{Prefix: OwnersPrefix, Handler: HandlerFunc(h.HandleOwners)},
+		{Prefix: DelegationPrefix, Handler: HandlerFunc(h.HandleDelegation)},
 	}
 }
 
@@ -422,7 +431,7 @@ func (h *Handlers) reportHeld(ctx context.Context, project string, p Placement) 
 		return fmt.Errorf("read the root of project %s: %w", project, err)
 	}
 	state, reason, msg := rootState(root)
-	return h.report(project, p, state, reason, msg)
+	return h.report(project, p, state, reason, placementMessage(p, state, msg))
 }
 
 // report sends the placement's report unless it is the one sent last.
