@@ -461,3 +461,60 @@ func TestKindOf(t *testing.T) {
 		t.Errorf("ReportUnknown = %v", err)
 	}
 }
+
+// TestLoopRewatchDoesNotRetryAGoneRecord: a record whose handler failed,
+// and which left the bucket while no watch ran, is not tried again when
+// the loop watches again: a missing record reaches no handler.
+func TestLoopRewatchDoesNotRetryAGoneRecord(t *testing.T) {
+	f := newFixture(t)
+	f.bucket(t)
+	const k = "holos.console.placements.gone"
+	f.put(t, k, "claim-1")
+	now := time.Now()
+	var afterPurge bool
+	var goneHandled int
+	h := HandlerFunc(func(_ context.Context, r Record) error {
+		if r.Key == k {
+			if afterPurge {
+				goneHandled++
+			}
+			return errors.New("fails")
+		}
+		time.Sleep(5 * time.Millisecond)
+		return nil
+	})
+	logger, _ := test.NewNullLogger()
+	l := &Loop{JetStream: f.site, Routes: []Route{{Prefix: PlacementPrefix, Handler: h}}, Conditions: f.conds,
+		Log: logrus.NewEntry(logger), RetryInterval: time.Hour, MaxRetryInterval: time.Hour, Now: func() time.Time { return now }}
+	kv, err := f.site.KeyValue(t.Context(), ConfigBucket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error)
+	go func() { done <- l.watch(ctx, kv) }()
+	f.waitReason(t, HandlerFailed)
+	cancel()
+	<-done
+	// the key leaves the bucket entirely while no watch runs
+	s, err := f.admin.Stream(t.Context(), "KV_"+ConfigBucket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Purge(t.Context(), jetstream.WithPurgeSubject("$KV."+ConfigBucket+"."+k)); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 12; i++ {
+		f.put(t, fmt.Sprintf("holos.console.placements.a%d", i), "x")
+	}
+	afterPurge = true
+	now = now.Add(2 * time.Hour)
+	ctx2, cancel2 := context.WithCancel(t.Context())
+	go func() { done <- l.watch(ctx2, kv) }()
+	f.waitReason(t, Handled)
+	cancel2()
+	<-done
+	if goneHandled > 0 {
+		t.Errorf("a record missing from the bucket was handed to its handler %d time(s) on the re-watch", goneHandled)
+	}
+}

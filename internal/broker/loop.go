@@ -140,6 +140,10 @@ type keyState struct {
 	rec     Record
 	outcome outcome
 	err     error
+	// current is false from the start of a watch until the watch reads
+	// the key again, so the loop never tries again a record that may be
+	// gone or replaced since the last watch.
+	current bool
 	// retryAt and backoff are set while the outcome is failed.
 	retryAt time.Time
 	backoff time.Duration
@@ -208,6 +212,9 @@ func (l *Loop) watch(ctx context.Context, kv jetstream.KeyValue) error {
 	// A watch again reads every key again; a key that is gone meanwhile
 	// is forgotten once the watch caught up.
 	l.caughtUp = false
+	for _, ks := range l.keys {
+		ks.current = false
+	}
 	seen := map[string]bool{}
 	retry := time.NewTimer(time.Hour)
 	retry.Stop()
@@ -255,6 +262,7 @@ func (l *Loop) receive(ctx context.Context, e jetstream.KeyValueEntry) {
 	rec := Record{Key: key, Value: e.Value(), Revision: e.Revision()}
 	if ks, ok := l.keys[key]; ok && ks.rec.Revision == rec.Revision && ks.outcome != failed {
 		// A watch again reads a value the loop handled already.
+		ks.current = true
 		return
 	}
 	l.handle(ctx, rec)
@@ -278,7 +286,11 @@ func (l *Loop) handle(ctx context.Context, rec Record) {
 		l.keys[rec.Key] = ks
 	}
 	prev := ks.outcome
-	ks.rec = rec
+	if ks.rec.Revision != rec.Revision {
+		// A new value starts its own backoff.
+		ks.backoff = 0
+	}
+	ks.rec, ks.current = rec, true
 	err := l.handler(rec.Key).Handle(ctx, rec)
 	ks.err = err
 	switch {
@@ -323,7 +335,7 @@ func (l *Loop) retryDue(ctx context.Context) {
 	now := l.now()
 	var due []string
 	for key, ks := range l.keys {
-		if ks.outcome == failed && !now.Before(ks.retryAt) {
+		if ks.outcome == failed && ks.current && !now.Before(ks.retryAt) {
 			due = append(due, key)
 		}
 	}
@@ -337,7 +349,7 @@ func (l *Loop) retryDue(ctx context.Context) {
 func (l *Loop) resetRetry(t *time.Timer) {
 	var next time.Time
 	for _, ks := range l.keys {
-		if ks.outcome == failed && (next.IsZero() || ks.retryAt.Before(next)) {
+		if ks.outcome == failed && ks.current && (next.IsZero() || ks.retryAt.Before(next)) {
 			next = ks.retryAt
 		}
 	}

@@ -137,7 +137,11 @@ func FromEnv(env Env, getenv func(string) string, version string) (Site, error) 
 				names = append(names, n)
 			}
 		}
-		return Site{}, fmt.Errorf("facts from %s: %w", strings.Join(names, ", "), err)
+		list := names[0]
+		if n := len(names); n > 1 {
+			list = strings.Join(names[:n-1], ", ") + " and " + names[n-1]
+		}
+		return Site{}, fmt.Errorf("facts from %s: %w", list, err)
 	}
 	return s, nil
 }
