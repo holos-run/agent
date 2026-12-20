@@ -4,6 +4,11 @@ The Holos agent is a [Machine Room](https://github.com/choria-io/machine-room)
 site that runs in one Kubernetes namespace. A product engineer installs it into
 a namespace they claimed. The namespace is the site.
 
+This repository also builds the Holos broker, `holos-broker`, the platform
+team's agent on a cluster, from the same packages and in the same release.
+[docs/broker.md](docs/broker.md) describes it. The rest of this file is the
+project agent's.
+
 The agent:
 
 - enrolls the site through `enroll.holos.build`,
@@ -459,9 +464,10 @@ release also mounts the ServiceAccount's token and binds it to `admin`.
 
 ## Verify a release
 
-Each release image is signed keyless with cosign by the release workflow, and
-carries an SBOM and a provenance attestation. The release notes give the image
-digest. Verify it:
+Each release image, the agent's and the broker's, is signed keyless with
+cosign by the release workflow, and carries an SBOM and a provenance
+attestation. The release notes give each image's digest. Verify the agent's,
+and the broker's the same way with `ghcr.io/holos-run/holos-broker`:
 
 ```bash
 cosign verify ghcr.io/holos-run/agent@sha256:<digest> \
@@ -477,6 +483,7 @@ go vet ./...
 go test -race ./...
 golangci-lint run ./...
 docker build -t holos-agent .
+docker build --target holos-broker -t holos-broker .
 ```
 
 The tests include a smoke test that builds `holos-agent`, starts it with an
@@ -505,7 +512,9 @@ image="ghcr.io/holos-run/agent@sha256:$(printf '0%.0s' {1..64})"
 scripts/render-manifest "$image" > dist/holos-agent.yaml
 scripts/render-manifest "$image" holos-agent-rgd.yaml > dist/holos-agent-rgd.yaml
 cp deploy/holos-agent-stacks-rbac.yaml dist/
-go run ./scripts/check-manifest dist/holos-agent.yaml dist/holos-agent-stacks-rbac.yaml
+broker="ghcr.io/holos-run/holos-broker@sha256:$(printf '0%.0s' {1..64})"
+scripts/render-manifest "$broker" holos-broker.yaml > dist/holos-broker.yaml
+go run ./scripts/check-manifest dist/holos-agent.yaml dist/holos-agent-stacks-rbac.yaml dist/holos-broker.yaml
 go run ./scripts/check-rgd dist/holos-agent.yaml dist/holos-agent-rgd.yaml
 ```
 
@@ -514,7 +523,9 @@ image, and checks what a `HolosAgent` and `kubectl apply -n` of
 `holos-agent.yaml` make, as a namespace owner, that the agent leaves its
 wait for a provisioning Secret and says why tokens no hub enrolls fail, and
 that the conditions it writes reach the `HolosAgent` and outlast a KRO
-reconcile and a plain re-apply. It does not check the
+reconcile and a plain re-apply. It installs the broker with
+`holos-broker.yaml` too, and checks its rights, its status and its
+enrollment, as [docs/broker.md](docs/broker.md) says. It does not check the
 platform's admission policies, that the NetworkPolicy is enforced, or that
 the agent trusts the CA. It needs docker, kind,
 kubectl, helm, jq and go, and deletes the cluster when it ends:

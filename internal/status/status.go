@@ -192,14 +192,32 @@ var remedies = map[Reason]string{
 	IdentityUnreadable:       "check the agent's volume and its log (kubectl logs statefulset/holos-agent); if it persists, " + newToken,
 }
 
-// Remedy returns what a person can do about the reason, in one line, or
-// "" if the reason needs nothing done.
-func (r Reason) Remedy() string {
-	if s, ok := remedies[r]; ok {
+// Remedies are what a person can do about each reason of one program's
+// conditions, in one line. A reason with an empty remedy needs none.
+type Remedies struct {
+	// ByReason holds the remedy of each reason the program knows.
+	ByReason map[Reason]string
+	// Default is the remedy of a reason ByReason does not hold.
+	Default string
+}
+
+// Of returns the remedy of the reason, or "" if it needs nothing done.
+func (m Remedies) Of(r Reason) string {
+	if s, ok := m.ByReason[r]; ok {
 		return s
 	}
-	return "read the agent's log: kubectl logs statefulset/holos-agent"
+	return m.Default
 }
+
+// AgentRemedies are the project agent's remedies.
+var AgentRemedies = Remedies{
+	ByReason: remedies,
+	Default:  "read the agent's log: kubectl logs statefulset/holos-agent",
+}
+
+// Remedy returns what a person can do about the reason, in one line, or
+// "" if the reason needs nothing done, as the project agent says it.
+func (r Reason) Remedy() string { return AgentRemedies.Of(r) }
 
 // Condition is one of the agent's conditions.
 type Condition struct {

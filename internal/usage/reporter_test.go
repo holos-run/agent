@@ -5,15 +5,12 @@ package usage
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"os"
-	"path/filepath"
 	"regexp"
 	"testing"
 	"time"
 
-	"github.com/choria-io/go-choria/submission"
 	natsserver "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
@@ -373,35 +370,6 @@ func TestIdentityFromConfig(t *testing.T) {
 	}
 	if DirectiveKey("0f8b") != "holos.console.agents.0f8b.directive" {
 		t.Errorf("DirectiveKey = %s", DirectiveKey("0f8b"))
-	}
-}
-
-// TestSpool spools a report as a reliable Choria submission whose ID is
-// the request_id.
-func TestSpool(t *testing.T) {
-	dir := t.TempDir()
-	sp, err := submission.New("choria", "site-test", submission.Directory, logrus.NewEntry(logrus.New()),
-		submission.WithSpoolDirectory(dir), submission.WithMaxSpoolEntries(10))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := (&Spool{Spool: sp}).Submit(Subject, "req-1", []byte(`{"name":"x"}`)); err != nil {
-		t.Fatal(err)
-	}
-	files, _ := filepath.Glob(filepath.Join(dir, "P4", "*.msg"))
-	if len(files) != 1 {
-		t.Fatalf("spooled %d messages at priority 4, want 1", len(files))
-	}
-	b, err := os.ReadFile(files[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	var m submission.Message
-	if err := json.Unmarshal(b, &m); err != nil {
-		t.Fatal(err)
-	}
-	if m.ID != "req-1" || m.Subject != Subject || !m.Reliable || m.Sender != "site-test" || string(m.Payload) != `{"name":"x"}` {
-		t.Errorf("spooled %+v", m)
 	}
 }
 

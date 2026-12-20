@@ -33,7 +33,13 @@
 #   - the site enrolls as an identity of its own, which Machine Room runs
 #     as, a restart keeps and a new install replaces;
 #   - holos-agent-stacks-rbac.yaml applies only for an owner who reads
-#     Stacks, and lets the agent read them.
+#     Stacks, and lets the agent read them;
+#   - kubectl apply of holos-broker.yaml, as a cluster admin, installs the
+#     broker in its own namespace, with no right but reading kube-system
+#     across the cluster; the broker reports the cluster's kube-system UID,
+#     waits for the Secret holos-broker-provisioning and says so in
+#     holos-broker-status with conditions of its own, refuses an expired
+#     token and enrolls with one whose address answers.
 #
 # It does not check what the platform's admission policies admit, that the
 # NetworkPolicy is enforced, or that the agent trusts the CA.
@@ -81,6 +87,8 @@ cleanup() {
       kubectl -n "$ns" describe pods || true
       kubectl -n "$ns" logs statefulset/holos-agent --tail=50 || true
     done
+    kubectl -n holos-broker get all,configmaps,networkpolicies,roles,rolebindings -o yaml || true
+    kubectl -n holos-broker logs statefulset/holos-broker --tail=50 || true
     kubectl -n kro-system logs deployment/kro --tail=100 || true
     echo "::endgroup::"
   fi
@@ -205,11 +213,19 @@ docker push -q "$agent:e2e" >/dev/null
 agent_ref="$(docker inspect --format '{{index .RepoDigests 0}}' "$agent:e2e")"
 echo "agent: $agent_ref"
 
+step "build and push the broker"
+broker="localhost:$port/holos-broker"
+docker build -q --target holos-broker -t "$broker:e2e" --build-arg VERSION=e2e . >/dev/null
+docker push -q "$broker:e2e" >/dev/null
+broker_ref="$(docker inspect --format '{{index .RepoDigests 0}}' "$broker:e2e")"
+echo "broker: $broker_ref"
+
 step "render the release's manifests as the release does"
 scripts/render-manifest "$agent_ref" >"$work/holos-agent.yaml"
 scripts/render-manifest "$agent_ref" holos-agent-rgd.yaml >"$work/holos-agent-rgd.yaml"
+scripts/render-manifest "$broker_ref" holos-broker.yaml >"$work/holos-broker.yaml"
 cp deploy/holos-agent-stacks-rbac.yaml "$work/holos-agent-stacks-rbac.yaml"
-go run ./scripts/check-manifest "$work/holos-agent.yaml" "$work/holos-agent-stacks-rbac.yaml"
+go run ./scripts/check-manifest "$work/holos-agent.yaml" "$work/holos-agent-stacks-rbac.yaml" "$work/holos-broker.yaml"
 go run ./scripts/check-rgd "$work/holos-agent.yaml" "$work/holos-agent-rgd.yaml"
 
 step "KRO $kro_version and the HolosAgent kind"
@@ -434,5 +450,73 @@ spec:
 EOF
 )"
 equals "the agent reads Stacks" "$allowed" "true"
+
+step "kubectl apply of holos-broker.yaml, as a cluster admin"
+bns=holos-broker
+kubectl apply -f "$work/holos-broker.yaml"
+kubectl -n "$bns" rollout status statefulset/holos-broker --timeout=180s
+equals "the broker's volume" "$(kubectl -n "$bns" get pvc state-holos-broker-0 -o jsonpath='{.status.phase}')" "Bound"
+broker_logged() {
+  local out
+  out="$(kubectl -n "$bns" logs holos-broker-0 2>/dev/null || true)"
+  grep -qF -- "$1" <<<"$out" && return 0
+  out="$(kubectl -n "$bns" logs holos-broker-0 --previous 2>/dev/null || true)"
+  grep -qF -- "$1" <<<"$out"
+}
+broker_condition() {
+  kubectl -n "$bns" get configmap holos-broker-status -o jsonpath='{.data.status\.json}' |
+    jq -r --arg t "$1" '.conditions[] | select(.type == $t) | "\(.status) \(.reason)"'
+}
+has_broker_condition() { [[ "$(broker_condition "$1")" == "$2" ]]; }
+kube_system_uid="$(kubectl get namespace kube-system -o jsonpath='{.metadata.uid}')"
+eventually "the broker reads the cluster's identity" 60 broker_logged "Cluster identity, the UID of the namespace kube-system, is $kube_system_uid"
+eventually "the broker waits for its Secret" 60 broker_logged reason=ProvisioningTokenMissing
+eventually "the broker's status says it waits" 60 has_broker_condition Enrolled "False ProvisioningTokenMissing"
+equals "UplinkConnected before the broker enrolls" "$(broker_condition UplinkConnected)" "Unknown NotEnrolled"
+equals "IdentityValid before the broker enrolls" "$(broker_condition IdentityValid)" "Unknown NotEnrolled"
+equals "Records before the broker enrolls" "$(broker_condition Records)" "Unknown Starting"
+equals "Reporting, which the broker does not have" "$(broker_condition Reporting)" ""
+grep -q 'broker token' <<<"$(kubectl -n "$bns" get configmap holos-broker-status -o jsonpath='{.data.status\.json}')" ||
+  fail "the broker's remedy does not name a broker token"
+equals "the owners of the broker's status" \
+  "$(kubectl -n "$bns" get configmap holos-broker-status --show-managed-fields -o json |
+    jq -c '[.metadata.managedFields[] | select(.fieldsV1["f:data"]) | {manager, operation, keys: (.fieldsV1["f:data"] | keys)}]')" \
+  '[{"manager":"holos-broker","operation":"Apply","keys":["f:status.json"]}]'
+
+step "the broker holds no right but its own"
+as_broker=(--as "system:serviceaccount:$bns:holos-broker")
+can() { [[ "$(kubectl auth can-i "$@" "${as_broker[@]}" 2>/dev/null)" == yes ]]; }
+can get namespace/kube-system || fail "the broker may not get kube-system"
+can get namespace/default && fail "the broker may get another namespace"
+can list namespaces && fail "the broker may list namespaces"
+can -n "$bns" get secret/holos-broker-provisioning || fail "the broker may not read its Secret"
+can -n "$bns" delete secret/holos-broker-provisioning || fail "the broker may not delete its Secret"
+can -n "$bns" get secret/other && fail "the broker may read another Secret"
+can -n "$plain_ns" get secret/holos-broker-provisioning && fail "the broker may read a Secret in another namespace"
+can -n "$bns" patch configmap/holos-broker-status || fail "the broker may not write its status"
+can -n "$bns" create configmaps && fail "the broker may create a ConfigMap"
+can create namespaces && fail "the broker may create a namespace"
+
+step "the broker enrolls from holos-broker-provisioning"
+broker_provisioning() {
+  local id="$1" url="$2" validity="$3" token
+  token="$(go run ./test/e2e/mint-token -id "$id" -url "$url" -validity "$validity")"
+  kubectl -n "$bns" create secret generic holos-broker-provisioning \
+    --from-literal=token="$token" --from-literal=token-id="$id" --from-literal=cluster=e2e \
+    --dry-run=client -o yaml | kubectl apply -f -
+}
+broker_provisioning e2e-broker-expired wss://enroll.invalid:443 -1h
+eventually "the broker refuses the expired token" 60 broker_logged reason=ProvisioningTokenExpired
+eventually "the broker's status says the token expired" 30 has_broker_condition Enrolled "False ProvisioningTokenExpired"
+broker_provisioning e2e-broker nats://kubernetes.default.svc:443 3m
+eventually "the broker enrolls with the token" 60 broker_logged "Enrolling with token e2e-broker"
+eventually "the broker's status says it enrolls" 30 has_broker_condition Enrolled "False Enrolling"
+eventually "the broker makes the site's identity" 30 broker_logged "Made a new site identity site-"
+
+step "kubectl delete of holos-broker.yaml removes the broker"
+kubectl delete -f "$work/holos-broker.yaml" --ignore-not-found --wait=true --timeout=180s
+for obj in clusterrole/holos-broker clusterrolebinding/holos-broker namespace/holos-broker; do
+  kubectl get "$obj" >/dev/null 2>&1 && fail "$obj is left behind"
+done
 
 echo "PASS"

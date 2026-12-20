@@ -21,6 +21,7 @@ import (
 	"k8s.io/client-go/dynamic"
 
 	"github.com/holos-run/agent/internal/status"
+	"github.com/holos-run/agent/internal/submit"
 )
 
 // Options are what the usage plugin needs beyond what Choria gives it.
@@ -108,7 +109,7 @@ func (p *provider) reporter(fw inter.Framework, conn inter.AgentConnector, log *
 		Version:    p.opts.Version,
 		Stacks:     &Stacks{Dynamic: p.opts.Dynamic, Discovery: p.opts.Discovery, Namespace: p.opts.Namespace},
 		Directives: &KVDirective{JetStream: js, Key: DirectiveKey(id.AgentID)},
-		Submitter:  &Spool{Spool: spool},
+		Submitter:  &submit.Spool{Spool: spool, TTL: SubmissionTTL, Priority: submissionPriority},
 		Publish:    p.opts.Publish,
 		Conditions: p.opts.Conditions,
 		Log:        log,
@@ -125,26 +126,3 @@ const SubmissionTTL = 24 * time.Hour
 // submissionPriority is the Choria priority of a report, as the console's
 // stand-in for the agent sets it.
 const submissionPriority = 4
-
-// Spool submits reports to Machine Room's submission spool, from which
-// the site's server publishes them to its SUBMIT stream, which Machine
-// Room replicates to the hub.
-type Spool struct {
-	Spool interface {
-		NewMessage() *submission.Message
-		Submit(*submission.Message) error
-	}
-}
-
-// Submit spools payload with the subject, as a reliable message whose ID,
-// the Nats-Msg-Id the streams remove duplicates by, is id.
-func (s *Spool) Submit(subject, id string, payload []byte) error {
-	m := s.Spool.NewMessage()
-	m.ID = id
-	m.Subject = subject
-	m.Payload = payload
-	m.Reliable = true
-	m.Priority = submissionPriority
-	m.TTL = SubmissionTTL.Seconds()
-	return s.Spool.Submit(m)
-}

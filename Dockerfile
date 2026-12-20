@@ -14,11 +14,22 @@ RUN go mod download
 COPY . .
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
     go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" \
-    -o /out/holos-agent ./cmd/holos-agent
+    -o /out/ ./cmd/holos-agent ./cmd/holos-broker
 
-# With no arguments, holos-agent runs the site. Machine Room's configuration
-# and data directories are volumes: see deploy/holos-agent.yaml.
-FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
+# The broker's image: docker build --target holos-broker. With no
+# arguments, holos-broker runs the site. Machine Room's configuration and
+# data directories are volumes: see deploy/holos-broker.yaml.
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab AS holos-broker
+COPY LICENSE NOTICE /licenses/
+COPY --from=build /out/holos-broker /holos-broker
+# nonroot, by number, so the runtime can check runAsNonRoot.
+USER 65532:65532
+ENTRYPOINT ["/holos-broker"]
+
+# The project agent's image, the default target. With no arguments,
+# holos-agent runs the site. Machine Room's configuration and data
+# directories are volumes: see deploy/holos-agent.yaml.
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab AS holos-agent
 COPY LICENSE NOTICE /licenses/
 COPY --from=build /out/holos-agent /holos-agent
 # nonroot, by number, so the runtime can check runAsNonRoot.

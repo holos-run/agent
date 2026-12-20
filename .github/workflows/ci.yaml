@@ -39,8 +39,11 @@ jobs:
   # digest, a binding beyond admin and reading Stacks in the namespace, or
   # egress beyond DNS and TCP 443 and 6443. check-rgd fails unless a
   # HolosAgent expands into the objects of holos-agent.yaml and writes the
-  # conditions it should. kubeconform checks each object of the plain YAML
-  # against the Kubernetes schemas.
+  # conditions it should. A platform engineer applies holos-broker.yaml as a
+  # cluster admin, so check-manifest lets it hold the broker's Namespace,
+  # ClusterRole and ClusterRoleBinding, and fails on any other object, or
+  # any right beyond the ones it names. kubeconform checks each object of
+  # the plain YAML against the Kubernetes schemas.
   manifest:
     runs-on: ubuntu-latest
     steps:
@@ -55,10 +58,12 @@ jobs:
           scripts/render-manifest "$image" > dist/holos-agent.yaml
           scripts/render-manifest "$image" holos-agent-rgd.yaml > dist/holos-agent-rgd.yaml
           cp deploy/holos-agent-stacks-rbac.yaml dist/
-      - run: go run ./scripts/check-manifest dist/holos-agent.yaml dist/holos-agent-stacks-rbac.yaml
+          broker="ghcr.io/holos-run/holos-broker@sha256:$(printf '0%.0s' {1..64})"
+          scripts/render-manifest "$broker" holos-broker.yaml > dist/holos-broker.yaml
+      - run: go run ./scripts/check-manifest dist/holos-agent.yaml dist/holos-agent-stacks-rbac.yaml dist/holos-broker.yaml
       - run: go run ./scripts/check-rgd dist/holos-agent.yaml dist/holos-agent-rgd.yaml
       - name: kubeconform
-        run: go run github.com/yannh/kubeconform/cmd/kubeconform@v0.7.0 -strict -summary dist/holos-agent.yaml dist/holos-agent-stacks-rbac.yaml
+        run: go run github.com/yannh/kubeconform/cmd/kubeconform@v0.7.0 -strict -summary dist/holos-agent.yaml dist/holos-agent-stacks-rbac.yaml dist/holos-broker.yaml
 
   # The manifests on a kind cluster with KRO at the version Holos pins:
   # test/e2e/run.sh builds the image from this commit and checks what a
@@ -77,10 +82,13 @@ jobs:
       - run: go install sigs.k8s.io/kind@v0.33.0
       - run: test/e2e/run.sh
 
-  # The image builds for both platforms the release builds. Nothing is
+  # Each image builds for both platforms the release builds. Nothing is
   # pushed.
   image:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        target: [holos-agent, holos-broker]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
@@ -90,4 +98,5 @@ jobs:
         with:
           context: .
           platforms: linux/amd64,linux/arm64
+          target: ${{ matrix.target }}
           push: false

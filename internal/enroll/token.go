@@ -17,7 +17,9 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 )
 
-// The provisioning Secret the console's install URL serves, and its keys.
+// The provisioning Secret the console's install URL serves to a project
+// agent, and its keys. A broker's Secret has the same keys under another
+// name: see Enroller.SecretName.
 const (
 	SecretName = "holos-agent-provisioning"
 	// TokenKey holds the provisioning JWT.
@@ -59,30 +61,33 @@ var errInvalidToken = errors.New("invalid provisioning token")
 // holds no usable token; its *Token still carries the Secret's uid and
 // resourceVersion.
 func (e *Enroller) getToken(ctx context.Context) (*Token, error) {
-	s, err := e.Client.CoreV1().Secrets(e.Namespace).Get(ctx, SecretName, metav1.GetOptions{})
+	s, err := e.Client.CoreV1().Secrets(e.Namespace).Get(ctx, e.secretName(), metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		return nil, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("get the Secret %s/%s: %w", e.Namespace, SecretName, err)
+		return nil, fmt.Errorf("get the Secret %s/%s: %w", e.Namespace, e.secretName(), err)
 	}
 	return tokenFromSecret(s)
 }
 
+// tokenFromSecret reads the token of a provisioning Secret, named in its
+// errors by its own name.
 func tokenFromSecret(s *corev1.Secret) (*Token, error) {
+	name := s.Name
 	t := &Token{
 		JWT:           strings.TrimSpace(string(s.Data[TokenKey])),
 		SecretUID:     s.UID,
 		SecretVersion: s.ResourceVersion,
 	}
 	if t.JWT == "" {
-		return t, fmt.Errorf("%w: the Secret %s has no %s", errInvalidToken, SecretName, TokenKey)
+		return t, fmt.Errorf("%w: the Secret %s has no %s", errInvalidToken, name, TokenKey)
 	}
 	if err := t.parse(); err != nil {
-		return t, fmt.Errorf("%w: the Secret %s: %w", errInvalidToken, SecretName, err)
+		return t, fmt.Errorf("%w: the Secret %s: %w", errInvalidToken, name, err)
 	}
 	if id := strings.TrimSpace(string(s.Data[TokenIDKey])); id != "" && id != t.ID {
-		return t, fmt.Errorf("%w: the Secret %s has %s %q, but its token's id is %q", errInvalidToken, SecretName, TokenIDKey, id, t.ID)
+		return t, fmt.Errorf("%w: the Secret %s has %s %q, but its token's id is %q", errInvalidToken, name, TokenIDKey, id, t.ID)
 	}
 	return t, nil
 }

@@ -4,14 +4,16 @@
 #
 #   scripts/render-manifest ghcr.io/holos-run/agent@sha256:<64 hex> > holos-agent.yaml
 #   scripts/render-manifest ghcr.io/holos-run/agent@sha256:<64 hex> holos-agent-rgd.yaml > holos-agent-rgd.yaml
+#   scripts/render-manifest ghcr.io/holos-run/holos-broker@sha256:<64 hex> holos-broker.yaml > holos-broker.yaml
 #
 # The template is deploy/holos-agent.yaml, the plain YAML, unless a second
-# argument names another file in deploy/. It refuses an image that is not
+# argument names another file in deploy/. The agent's templates name
+# HOLOS_AGENT_IMAGE, and the broker's HOLOS_BROKER_IMAGE. It refuses an image that is not
 # pinned by digest, so a release cannot ship a manifest that follows a tag.
 set -euo pipefail
 
 if [[ $# -lt 1 || $# -gt 2 ]]; then
-  echo "usage: $0 <image>@sha256:<digest> [holos-agent.yaml|holos-agent-rgd.yaml]" >&2
+  echo "usage: $0 <image>@sha256:<digest> [holos-agent.yaml|holos-agent-rgd.yaml|holos-broker.yaml]" >&2
   exit 2
 fi
 image="$1"
@@ -21,17 +23,18 @@ if [[ ! "$image" =~ ^[a-z0-9.:/_-]+@sha256:[0-9a-f]{64}$ ]]; then
   exit 2
 fi
 case "$name" in
-  holos-agent.yaml | holos-agent-rgd.yaml) ;;
+  holos-agent.yaml | holos-agent-rgd.yaml) placeholder=HOLOS_AGENT_IMAGE ;;
+  holos-broker.yaml) placeholder=HOLOS_BROKER_IMAGE ;;
   *)
-    echo "render-manifest: $name is not a template: want holos-agent.yaml or holos-agent-rgd.yaml" >&2
+    echo "render-manifest: $name is not a template: want holos-agent.yaml, holos-agent-rgd.yaml or holos-broker.yaml" >&2
     exit 2
     ;;
 esac
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 template="$root/deploy/$name"
-if [[ "$(grep -c 'HOLOS_AGENT_IMAGE' "$template")" -ne 1 ]]; then
-  echo "render-manifest: $template must name HOLOS_AGENT_IMAGE once" >&2
+if [[ "$(grep -c "$placeholder" "$template")" -ne 1 ]]; then
+  echo "render-manifest: $template must name $placeholder once" >&2
   exit 1
 fi
-sed "s|HOLOS_AGENT_IMAGE|${image}|" "$template"
+sed "s|${placeholder}|${image}|" "$template"

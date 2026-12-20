@@ -42,7 +42,8 @@ const flushTick = 5 * time.Second
 
 // Writer holds the agent's conditions in memory, logs each when it changes,
 // and writes them as status.json to the ConfigMap holos-agent-status by
-// server-side apply, as the field manager holos-agent. It writes when a
+// server-side apply, as the field manager holos-agent, or to the ConfigMap
+// and as the field manager its fields name. It writes when a
 // condition changes and each Interval, and backs off when the API fails. It
 // never stops the agent: a write that fails is logged and tried again.
 //
@@ -54,6 +55,14 @@ type Writer struct {
 	Client kubernetes.Interface
 	// Namespace is the site's namespace, which holds the ConfigMap.
 	Namespace string
+	// ConfigMap is the name of the ConfigMap. ConfigMapName if empty.
+	ConfigMap string
+	// FieldManager is the field manager the Writer applies Key with.
+	// The package's FieldManager if empty.
+	FieldManager string
+	// Remedies are the remedies the Writer ends each message with.
+	// AgentRemedies if ByReason is nil.
+	Remedies Remedies
 	// Log is where the Writer logs the conditions.
 	Log *logrus.Entry
 	// File, if set, is a file the Writer writes the same JSON to, which the
@@ -89,6 +98,19 @@ type Writer struct {
 // those of an agent that has not looked yet: Enrolled, UplinkConnected and
 // IdentityValid and Reporting are Unknown, Starting.
 func NewWriter(client kubernetes.Interface, namespace string, log *logrus.Entry) *Writer {
+	return NewWriterWith(client, namespace, log, []Condition{
+		{Type: Enrolled, Status: Unknown, Reason: Starting, Message: "the agent is starting"},
+		{Type: UplinkConnected, Status: Unknown, Reason: Starting, Message: "the agent has not probed the uplink yet"},
+		{Type: Reporting, Status: Unknown, Reason: Starting, Message: "the agent has not sent a usage report yet"},
+		{Type: IdentityValid, Status: Unknown, Reason: Starting, Message: "the agent has not read the site's identity yet"},
+	})
+}
+
+// NewWriterWith returns a Writer of the namespace's status whose
+// conditions are initial, in that order. A program whose conditions are
+// not the agent's makes its Writer with it, and sets the Writer's
+// ConfigMap, FieldManager and Remedies.
+func NewWriterWith(client kubernetes.Interface, namespace string, log *logrus.Entry, initial []Condition) *Writer {
 	w := &Writer{
 		Client:    client,
 		Namespace: namespace,
@@ -96,12 +118,7 @@ func NewWriter(client kubernetes.Interface, namespace string, log *logrus.Entry)
 		logged:    map[ConditionType]time.Time{},
 		changed:   make(chan struct{}, 1),
 	}
-	w.status.Conditions = []Condition{
-		{Type: Enrolled, Status: Unknown, Reason: Starting, Message: "the agent is starting"},
-		{Type: UplinkConnected, Status: Unknown, Reason: Starting, Message: "the agent has not probed the uplink yet"},
-		{Type: Reporting, Status: Unknown, Reason: Starting, Message: "the agent has not sent a usage report yet"},
-		{Type: IdentityValid, Status: Unknown, Reason: Starting, Message: "the agent has not read the site's identity yet"},
-	}
+	w.status.Conditions = append([]Condition(nil), initial...)
 	return w
 }
 
@@ -110,15 +127,24 @@ func NewWriter(client kubernetes.Interface, namespace string, log *logrus.Entry)
 // words when its status or reason changes, and each LogInterval while it is
 // not True, and has Run write it soon if its status or reason changed.
 func (w *Writer) Set(c Condition) {
-	c = withRemedy(c)
+	c = w.withRemedy(c)
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.set(c)
 }
 
+// Remedy returns the remedy of the reason, as the Writer's Remedies say
+// it, or "" if it needs nothing done.
+func (w *Writer) Remedy(r Reason) string {
+	if w.Remedies.ByReason == nil {
+		return AgentRemedies.Of(r)
+	}
+	return w.Remedies.Of(r)
+}
+
 // withRemedy ends c's message with the remedy of its reason.
-func withRemedy(c Condition) Condition {
-	if r := c.Reason.Remedy(); r != "" {
+func (w *Writer) withRemedy(c Condition) Condition {
+	if r := w.Remedy(c.Reason); r != "" {
 		if c.Message == "" {
 			c.Message = "Remedy: " + r
 		} else {
@@ -146,7 +172,7 @@ func (w *Writer) set(c Condition) {
 	}
 	w.logged[c.Type] = now
 	log := w.Log.WithFields(logrus.Fields{"condition": c.Type, "status": c.Status, "reason": c.Reason})
-	if c.Reason.Remedy() == "" {
+	if w.Remedy(c.Reason) == "" {
 		log.Infof("%s: %s", c.Reason, c.Message)
 		return
 	}
@@ -158,7 +184,7 @@ func (w *Writer) set(c Condition) {
 // Writer's lock together, so a condition another goroutine set since is
 // kept.
 func (w *Writer) SetIf(reason Reason, c Condition) bool {
-	c = withRemedy(c)
+	c = w.withRemedy(c)
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if cur, _ := w.status.Get(c.Type); cur.Reason != reason {
@@ -173,6 +199,14 @@ func (w *Writer) Touch() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.status.LastProbeTime = w.now().UTC().Truncate(time.Second)
+}
+
+// Has reports whether the Writer holds a condition of the type.
+func (w *Writer) Has(t ConditionType) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	_, ok := w.status.Get(t)
+	return ok
 }
 
 // Get returns the condition of the type.
@@ -274,7 +308,7 @@ func (w *Writer) Flush(ctx context.Context) error {
 			// not come back together.
 			wait := w.backoff + rand.N(w.backoff/5+1)
 			w.retryAt = now.Add(wait)
-			w.Log.Warnf("Could not write the status to the ConfigMap %s, will try again in %s: %v", ConfigMapName, wait.Round(time.Second), err)
+			w.Log.Warnf("Could not write the status to the ConfigMap %s, will try again in %s: %v", w.configMap(), wait.Round(time.Second), err)
 			return err
 		}
 	}
@@ -298,19 +332,35 @@ func changeKey(s Status) ([]byte, error) {
 // make a ConfigMap deleted since the get. It forces: the agent alone writes
 // the key, and takes it back from anyone who edited it.
 func (w *Writer) apply(ctx context.Context, b []byte) error {
+	name := w.configMap()
 	cms := w.Client.CoreV1().ConfigMaps(w.Namespace)
-	cm, err := cms.Get(ctx, ConfigMapName, metav1.GetOptions{})
+	cm, err := cms.Get(ctx, name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
-		return fmt.Errorf("the ConfigMap %s does not exist in namespace %s; apply the HolosAgent or holos-agent.yaml again to make it", ConfigMapName, w.Namespace)
+		if name == ConfigMapName {
+			return fmt.Errorf("the ConfigMap %s does not exist in namespace %s; apply the HolosAgent or holos-agent.yaml again to make it", name, w.Namespace)
+		}
+		return fmt.Errorf("the ConfigMap %s does not exist in namespace %s; apply the manifest that made it again", name, w.Namespace)
 	}
 	if err != nil {
 		return err
 	}
-	ac := corev1ac.ConfigMap(ConfigMapName, w.Namespace).
+	ac := corev1ac.ConfigMap(name, w.Namespace).
 		WithUID(cm.UID).
 		WithData(map[string]string{Key: string(b)})
-	_, err = cms.Apply(ctx, ac, metav1.ApplyOptions{FieldManager: FieldManager, Force: true})
+	fm := w.FieldManager
+	if fm == "" {
+		fm = FieldManager
+	}
+	_, err = cms.Apply(ctx, ac, metav1.ApplyOptions{FieldManager: fm, Force: true})
 	return err
+}
+
+// configMap returns the name of the ConfigMap the Writer writes.
+func (w *Writer) configMap() string {
+	if w.ConfigMap != "" {
+		return w.ConfigMap
+	}
+	return ConfigMapName
 }
 
 // ReadFile reads a status a Writer wrote to its File.
