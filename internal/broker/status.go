@@ -1,0 +1,101 @@
+// Copyright 2026 The Holos Authors
+// SPDX-License-Identifier: Apache-2.0
+
+package broker
+
+import (
+	"maps"
+
+	"github.com/holos-run/agent/internal/status"
+)
+
+// The broker's fixed names on its cluster.
+const (
+	// Name names the broker's workload, ServiceAccount and field manager.
+	Name = "holos-broker"
+	// StatusConfigMap is the ConfigMap the broker writes its conditions
+	// to, under the key status.json, as the agent does to its own.
+	StatusConfigMap = "holos-broker-status"
+	// SecretName is the Secret the console's one-time broker install URL
+	// serves, which the broker enrolls from.
+	SecretName = "holos-broker-provisioning"
+)
+
+// Records is the broker's condition of the records of its bucket: True
+// while it acted on every one, False while it could not act on one or a
+// record is of a kind it does not act on.
+const Records status.ConditionType = "Records"
+
+// The reasons of Records.
+const (
+	// Handled: the broker acted on every record of its bucket.
+	Handled status.Reason = "Handled"
+	// UnknownRecordKind: a record is of a kind this release of the broker
+	// does not act on.
+	UnknownRecordKind status.Reason = "UnknownRecordKind"
+	// HandlerFailed: the broker could not act on a record, and tries
+	// again.
+	HandlerFailed status.Reason = "HandlerFailed"
+	// BucketUnavailable: the broker cannot read its bucket yet.
+	BucketUnavailable status.Reason = "BucketUnavailable"
+	// ClusterIdentityUnknown: the broker cannot read the UID of the
+	// kube-system namespace, which it must report to enroll.
+	ClusterIdentityUnknown status.Reason = "ClusterIdentityUnknown"
+)
+
+// InitialConditions returns the broker's conditions before it looked, in the
+// order it writes them.
+func InitialConditions() []status.Condition {
+	return []status.Condition{
+		{Type: status.Enrolled, Status: status.Unknown, Reason: status.Starting, Message: "the broker is starting"},
+		{Type: status.UplinkConnected, Status: status.Unknown, Reason: status.Starting, Message: "the broker has not probed the uplink yet"},
+		{Type: status.IdentityValid, Status: status.Unknown, Reason: status.Starting, Message: "the broker has not read the site's identity yet"},
+		{Type: Records, Status: status.Unknown, Reason: status.Starting, Message: "the broker has not read its bucket yet"},
+	}
+}
+
+// logs is how a person reads the broker's log.
+const logs = "kubectl logs -n <the broker's namespace> statefulset/holos-broker"
+
+// newToken is the remedy of most failures to enroll a broker.
+const newToken = "issue a new broker token on the cluster's page in the Holos console and apply the Secret holos-broker-provisioning its install URL serves"
+
+// Remedies are the broker's remedies, in the words of a platform engineer
+// who installed it. A reason the project agent also has, and whose remedy
+// names nothing of the agent's, keeps the agent's.
+var Remedies = status.Remedies{
+	ByReason: brokerRemedies(),
+	Default:  "read the broker's log: " + logs,
+}
+
+func brokerRemedies() map[status.Reason]string {
+	m := map[status.Reason]string{}
+	for _, r := range []status.Reason{
+		status.Starting, status.Provisioned, status.Enrolling, status.Connected,
+		status.NotEnrolled, status.Valid,
+	} {
+		m[r] = status.AgentRemedies.Of(r)
+	}
+	maps.Copy(m, map[status.Reason]string{
+		status.ProvisioningTokenMissing: "a Cluster Admin issues a broker token on the cluster's page in the Holos console and runs the kubectl command it shows once, which applies the Secret holos-broker-provisioning to the broker's namespace; the broker waits for it without limit",
+		status.ProvisioningTokenInvalid: newToken,
+		status.ProvisioningTokenExpired: newToken,
+		status.ProvisioningFailed:       "read the broker token's state on the cluster's page in the Holos console, which has the reason, then " + newToken,
+		status.UplinkUnreachable:        "allow the broker DNS and TCP 443 out to the Holos endpoints, through any proxy or firewall between them",
+		status.CAUntrusted:              "mount the CA of the TLS proxy between the broker and Holos into the broker's pod and name its directory in SSL_CERT_DIR",
+		status.CertificateInvalid:       "check the pod's clock, and that no proxy between the broker and Holos presents a certificate of its own for the Holos names",
+		status.UplinkUnauthorized:       "read the broker token's state on the cluster's page in the Holos console, then " + newToken,
+		status.Revoked:                  "read the broker's state on the cluster's page in the Holos console: a Cluster Admin may have cancelled its token; only if the broker should still run, " + newToken,
+		status.ConnectionLimit:          "stop any other broker enrolled as this one: only one broker runs on a cluster",
+		status.IdentityExpiring:         "this release does not renew the identity: before it expires, " + newToken,
+		status.RenewalFailed:            "read the broker's state in the Holos console, then " + newToken,
+		status.IdentityExpired:          newToken,
+		status.IdentityUnreadable:       "check the broker's volume and its log (" + logs + "); if it persists, " + newToken,
+		Handled:                         "",
+		UnknownRecordKind:               "nothing, unless the console expects this broker to act on them: install the release of the broker the console names",
+		HandlerFailed:                   "read the broker's log for the record it could not act on: " + logs,
+		BucketUnavailable:               "wait for the broker to enroll and reach the uplink; if it persists, read its log: " + logs,
+		ClusterIdentityUnknown:          "let the broker's ServiceAccount get the Namespace kube-system, as the ClusterRole holos-broker of its manifest does",
+	})
+	return m
+}

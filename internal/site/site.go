@@ -27,6 +27,7 @@ import (
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 
+	"github.com/holos-run/agent/internal/enroll"
 	"github.com/holos-run/agent/internal/facts"
 	"github.com/holos-run/agent/internal/layout"
 	"github.com/holos-run/agent/internal/siteid"
@@ -200,4 +201,62 @@ func AdditionalFacts(_ context.Context, opts machineroom.RuntimeOptions, _ *logr
 		m[facts.UplinkReconnectsKey] = *st.UplinkReconnects
 	}
 	return m, nil
+}
+
+// StopGrace is how long Run waits for Machine Room to stop before it
+// starts again anyway.
+const StopGrace = 15 * time.Second
+
+// Run runs the site once the program made its Enroller and Machine Room's
+// app. It waits for the Enroller's Prepare, which waits without limit for
+// the provisioning Secret while the site has no identity, makes the site's
+// Choria identity, then runs Machine Room with run, and beside it the
+// Enroller's Supervise. When Supervise says the site must start again, it
+// stops Machine Room with stop, which ends ctx, writes the conditions once
+// more, and replaces the process with a new one. It returns nil if ctx
+// ends before the site enrolled.
+func Run(ctx context.Context, stop context.CancelFunc, e *enroll.Enroller, run func(context.Context) error, conditions *status.Writer, log *logrus.Entry) error {
+	if err := e.Prepare(ctx); err != nil {
+		if errors.Is(err, context.Canceled) {
+			log.Info("Stopped before enrolling")
+			return nil
+		}
+		return err
+	}
+	// Prepare may have reset the site, its identity with it, so the
+	// identity is made after it.
+	if err := EnsureIdentity(e.ConfigDir, log); err != nil {
+		return err
+	}
+
+	// Machine Room tells nothing of the uplink: its ReadyFunc runs once the
+	// site's server connects to the site's own broker. So the enrollment is
+	// finished beside it, by connecting to the uplink as the site.
+	supervised := make(chan error, 1)
+	go func() {
+		if err := e.Supervise(ctx); err != nil {
+			supervised <- err
+		}
+	}()
+	ran := make(chan error, 1)
+	go func() { ran <- run(ctx) }()
+
+	select {
+	case err := <-ran:
+		return err
+	case err := <-supervised:
+		stop()
+		select {
+		case <-ran:
+		case <-time.After(StopGrace):
+			log.Warnf("Machine Room did not stop within %s", StopGrace)
+		}
+		if !errors.Is(err, enroll.ErrRestart) {
+			return err
+		}
+		log.Info("Starting again")
+		// The new process replaces this one, and runs no deferred call.
+		FlushStatus(conditions)
+		return Restart()
+	}
 }

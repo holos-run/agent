@@ -25,7 +25,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -62,10 +61,6 @@ const (
 	// pollIntervalEnv sets how often the agent reads its provisioning
 	// Secret, for the tests. It is not documented.
 	pollIntervalEnv = "HOLOS_AGENT_TEST_POLL_INTERVAL"
-
-	// stopGrace is how long the agent waits for Machine Room to stop before
-	// it starts again anyway.
-	stopGrace = 15 * time.Second
 )
 
 // machineSigningKey is the hex encoded ed25519 public key Machine Room
@@ -158,49 +153,7 @@ func run() error {
 			return fmt.Errorf("%s: %w", pollIntervalEnv, err)
 		}
 	}
-	if err := e.Prepare(ctx); err != nil {
-		if errors.Is(err, context.Canceled) {
-			log.Info("Stopped before enrolling")
-			return nil
-		}
-		return err
-	}
-	// Prepare may have reset the site, its identity with it, so the
-	// identity is made after it.
-	if err := site.EnsureIdentity(configDir, log); err != nil {
-		return err
-	}
-
-	// Machine Room tells nothing of the uplink: its ReadyFunc runs once the
-	// site's server connects to the site's own broker. So the enrollment is
-	// finished beside it, by connecting to the uplink as the site.
-	supervised := make(chan error, 1)
-	go func() {
-		if err := e.Supervise(ctx); err != nil {
-			supervised <- err
-		}
-	}()
-	ran := make(chan error, 1)
-	go func() { ran <- app.Run(ctx) }()
-
-	select {
-	case err := <-ran:
-		return err
-	case err := <-supervised:
-		stop()
-		select {
-		case <-ran:
-		case <-time.After(stopGrace):
-			log.Warnf("Machine Room did not stop within %s", stopGrace)
-		}
-		if !errors.Is(err, enroll.ErrRestart) {
-			return err
-		}
-		log.Info("Starting again")
-		// The new process replaces this one, and runs no deferred call.
-		site.FlushStatus(conditions)
-		return site.Restart()
-	}
+	return site.Run(ctx, stop, e, app.Run, conditions, log)
 }
 
 // options returns the Machine Room options of the agent.
