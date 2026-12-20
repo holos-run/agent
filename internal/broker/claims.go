@@ -76,7 +76,13 @@ type Handlers struct {
 	// sent is the last report sent of each project, by its state, reason
 	// and message, so a report is sent once for each change and again
 	// after each start.
-	sent map[string]string
+	sent map[string]sentReport
+}
+
+// sentReport is the last report sent of a project.
+type sentReport struct {
+	generation int64
+	key        string
 }
 
 // Routes returns the routes of the records the handlers act on.
@@ -118,15 +124,23 @@ func (h *Handlers) claim(ctx context.Context, project string, cr *consolev1.Clai
 		return h.refuseRecord(c, delegationv1.Answer_REASON_OBJECT_MISMATCH,
 			fmt.Sprintf("the claim is for project %s, and sits at the key of project %s", c.Project, project))
 	}
+	if id := h.clusterID(); id != "" && c.Placement != id {
+		return h.refuseRecord(c, delegationv1.Answer_REASON_OBJECT_MISMATCH,
+			fmt.Sprintf("the claim is for placement %s, and this cluster is %s", c.Placement, id))
+	}
 	fwEnv := cr.GetFirstWrite()
 	fw, err := h.verify(fwEnv.GetRecord(), delegation.PurposeFirstWrite)
 	if err != nil {
 		return h.refuseRecord(c, delegation.Reason(err), "the claim's first write does not verify: "+err.Error())
 	}
-	instance := fwEnv.GetInstance().AsMap()
-	if err := checkFirstWrite(c, fw, instance); err != nil {
+	if err := checkFirstWrite(c, fw, fwEnv.GetInstance().AsMap()); err != nil {
 		return h.refuseRecord(c, delegation.Reason(err), "the claim's first write: "+err.Error())
 	}
+	// The signature covers the instance's group, kind, namespace and name
+	// alone, so the broker presents a root it makes from the signed claims,
+	// never the rest of the instance: the person as its one owner, at
+	// revision 0, with no label or annotation.
+	instance := rootInstance(c)
 
 	held, ok, err := h.Store.Get(ctx, project)
 	if err != nil {
@@ -158,10 +172,11 @@ func (h *Handlers) claim(ctx context.Context, project string, cr *consolev1.Clai
 		return err
 	}
 	if ref := policy.Check(c.Email, project, all); ref != nil {
+		// A refusal by the policy is not held: the console signs the claim
+		// again every few minutes, and the broker checks it again each
+		// time, so a claim refused while the policy was missing, or a cap
+		// was reached, passes once the policy allows it.
 		p.Refused, p.Message = ref.Reason, ref.Message
-		if err := h.Store.Put(ctx, project, p); err != nil {
-			return err
-		}
 		h.Log.Infof("Refused the claim of project %s by %s: %s", project, c.Email, ref.Message)
 		return h.reportHeld(ctx, project, p)
 	}
@@ -185,6 +200,30 @@ func (h *Handlers) claim(ctx context.Context, project string, cr *consolev1.Clai
 		return err
 	}
 	return h.reportHeld(ctx, project, p)
+}
+
+// rootInstance is the root of the claim's project: named for it, with the
+// person who claimed as its one owner. It carries the project as its
+// namespace, as the console's instance does and the record names it; the
+// API server takes none for a cluster-scoped kind.
+func rootInstance(c delegation.Claims) map[string]any {
+	return map[string]any{
+		"apiVersion": RootGroup + "/" + RootVersion,
+		"kind":       RootKind,
+		"metadata":   map[string]any{"name": c.Project, "namespace": c.Project},
+		"spec":       map[string]any{"owners": []any{c.Email}},
+	}
+}
+
+// clusterID is the cluster's ID, the last segment of the audience
+// organizations/{organization}/clusters/{cluster}, or empty for an
+// audience of another form.
+func (h *Handlers) clusterID() string {
+	parts := strings.Split(h.Audience, "/")
+	if len(parts) != 4 || parts[0] != "organizations" || parts[2] != "clusters" {
+		return ""
+	}
+	return parts[3]
 }
 
 // checkFirstWrite checks that the first write is the one the claim
@@ -276,6 +315,16 @@ func (h *Handlers) HandleOwners(ctx context.Context, r Record) error {
 		return h.refuseRecord(c, delegation.Reason(err), err.Error())
 	}
 
+	// The broker changes the owners only of a root it made for a claim it
+	// acted on, never of a root of the name it refused or did not make.
+	held, ok, err := h.Store.Get(ctx, project)
+	if err != nil {
+		return err
+	}
+	if !ok || !held.Live() {
+		h.Log.Infof("Not applying owner change %d of project %s: the broker holds no claim of it on the cluster", c.OwnersGeneration, project)
+		return nil
+	}
 	roots := h.Dynamic.Resource(RootResourceVersion)
 	root, err := roots.Get(ctx, project, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
@@ -378,10 +427,13 @@ func (h *Handlers) reportHeld(ctx context.Context, project string, p Placement) 
 
 // report sends the placement's report unless it is the one sent last.
 func (h *Handlers) report(project string, p Placement, state consolev1.Placement_State, reason consolev1.Placement_Reason, msg string) error {
-	key := fmt.Sprintf("%d/%s/%s/%s", p.Generation, state, reason, msg)
+	key := fmt.Sprintf("%s/%s/%s", state, reason, msg)
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.sent[project] == key {
+	last, ok := h.sent[project]
+	// A report of an older claim than one reported already, such as from
+	// the watch while the loop acted on a newer claim, is not sent.
+	if ok && (p.Generation < last.generation || (p.Generation == last.generation && key == last.key)) {
 		return nil
 	}
 	err := h.Reporter.ReportPlacement(&consolev1.PlacementReport{
@@ -395,9 +447,9 @@ func (h *Handlers) report(project string, p Placement, state consolev1.Placement
 		return err
 	}
 	if h.sent == nil {
-		h.sent = map[string]string{}
+		h.sent = map[string]sentReport{}
 	}
-	h.sent[project] = key
+	h.sent[project] = sentReport{generation: p.Generation, key: key}
 	return nil
 }
 

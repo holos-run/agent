@@ -119,9 +119,13 @@ Backend and admission verify it again.
 
 **A claim** at `holos.console.placements.{project}` carries the claim
 record and the first-write record of the project's `ProjectRoot`, with the
-root as its instance. The broker checks that the first write is the
-claim's: the same issuer, audience, project, placement and person, a
-`ProjectRoot` named for the project, with the person as its first owner. It
+root as its instance. The broker checks that the claim is for this
+cluster's placement, and that the first write is the claim's: the same
+issuer, audience, project, placement and person, a `ProjectRoot` named for
+the project, with the person as its first owner. The signature covers only
+the instance's kind and name, so the broker presents a root it makes from
+the signed claims, with the person as its one owner, and not the rest of
+the instance. It
 then compares the claim's `placement_generation` with the one it holds: a
 higher one is a new claim, the same one is the claim read again, and a
 lower one is answered `COUNTER_STALE`.
@@ -132,7 +136,9 @@ listed, and the person and the cluster must hold fewer live claims than the
 caps. A claim outside it is reported `REFUSED`, with the reason of the rule,
 `POLICY_DOMAIN`, `POLICY_ADDRESS`, `POLICY_CAP_PER_PERSON` or
 `POLICY_CAP_PER_CLUSTER`, and a message that names it. A cluster with no
-`ClaimPolicy` allows nobody.
+`ClaimPolicy` allows nobody. The broker does not hold a refusal by the
+policy: it checks the claim again each time the console signs it again, so
+the claim passes once the policy allows it.
 
 The broker then creates the root as the person: it presents the
 first-write record to the authenticator's first-write Backend, which
@@ -146,8 +152,9 @@ The broker keeps the counter, the purpose, the person and any refusal of
 each placement in the ConfigMap `holos-broker-placements`, under
 `placements.json`, and not on the root alone.
 
-**An owner change** at `holos.console.owners.{project}` is applied to the
-project's root by the broker as itself: it sets `spec.owners` and
+**An owner change** at `holos.console.owners.{project}` is applied only to
+the root of a claim the broker acted on, never to a root of the name it
+refused or did not make. It is applied by the broker as itself: it sets `spec.owners` and
 `spec.ownersRevision` to the change's list and counter, with the root's
 first owner kept first while it is listed. A change of a lower counter than
 the root holds is answered `COUNTER_STALE`, so a replayed older list never

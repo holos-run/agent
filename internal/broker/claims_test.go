@@ -337,6 +337,51 @@ func TestHandlersAgainstAPIServer(t *testing.T) {
 		if w.rootExists("elsewhere") || w.rootExists("second") {
 			t.Fatal("a refused claim made a root")
 		}
+
+		// The policy's refusal is not held: once the policy allows the
+		// claim, the same claim signed again makes the root.
+		w.setPolicy(map[string]any{"allowedDomains": []any{"example.com", "example.org"}, "hold": "720h"})
+		if err := h.HandlePlacement(ctx, w.claimRecord("elsewhere", "bob@example.org", 1, nil)); err != nil {
+			t.Fatal(err)
+		}
+		wantReports(t, sub, "elsewhere", 1, consolev1.Placement_STATE_PENDING_BROKER, consolev1.Placement_REASON_ROOT_NOT_READY)
+		if !w.rootExists("elsewhere") {
+			t.Fatal("the claim the policy allows now made no root")
+		}
+	})
+
+	t.Run("the root is made from the signed claims, not the instance", func(t *testing.T) {
+		h, _ := w.handlers(true)
+		rec := w.claimRecordWith("tampered", "ann@example.com", 1, nil, nil, func(u *unstructured.Unstructured) {
+			u.Object["spec"] = map[string]any{"owners": []any{"ann@example.com", "eve@example.com"}, "ownersRevision": int64(1000)}
+			u.SetLabels(map[string]string{"app.kubernetes.io/managed-by": "eve"})
+		})
+		if err := h.HandlePlacement(ctx, rec); err != nil {
+			t.Fatal(err)
+		}
+		root := w.root("tampered")
+		owners, rev, _ := rootOwners(root)
+		if !slices.Equal(owners, []string{"ann@example.com"}) || rev != 0 || len(root.GetLabels()) != 0 {
+			t.Fatalf("the root holds owners %q at %d with labels %v", owners, rev, root.GetLabels())
+		}
+	})
+
+	t.Run("a claim for another placement is refused", func(t *testing.T) {
+		h, sub := w.handlers(true)
+		before := len(w.backend.requests())
+		rec := w.claimRecord("misplaced", "ann@example.com", 1, func(c *delegation.Claims) jose.JSONWebKey {
+			c.Placement = "prod-west"
+			return w.key
+		})
+		if err := h.HandlePlacement(ctx, rec); err != nil {
+			t.Fatal(err)
+		}
+		if a := sub.answers(t); len(a) != 1 || a[0].GetReason() != delegationv1.Answer_REASON_OBJECT_MISMATCH {
+			t.Fatalf("answers %v, want one refused with OBJECT_MISMATCH", a)
+		}
+		if n := len(w.backend.requests()); n != before {
+			t.Fatal("the broker called the Backend for a claim of another placement")
+		}
 	})
 
 	t.Run("a record that does not verify is dropped and answered", func(t *testing.T) {
@@ -381,7 +426,7 @@ func TestHandlersAgainstAPIServer(t *testing.T) {
 		before := len(w.backend.requests())
 		rec := w.claimRecordWith("mixed", "ann@example.com", 1, nil, func(c *delegation.Claims) {
 			c.Email, c.Subject = "bob@example.com", "user_bob"
-		})
+		}, nil)
 		if err := h.HandlePlacement(ctx, rec); err != nil {
 			t.Fatal(err)
 		}
@@ -506,6 +551,15 @@ func TestHandlersAgainstAPIServer(t *testing.T) {
 		}
 		if _, rev, _ := rootOwners(w.root("checkout")); rev != 2 {
 			t.Fatal("a forged owner change changed the root")
+		}
+
+		// An owner change of a root the broker refused a claim of, or did
+		// not make, changes nothing.
+		if err := h.HandleOwners(ctx, w.ownersRecord("taken", 1, []string{"ann@example.com"})); err != nil {
+			t.Fatal(err)
+		}
+		if owners, rev, _ := rootOwners(w.root("taken")); rev != 0 || !slices.Equal(owners, []string{"zed@example.com"}) {
+			t.Fatalf("an owner change took the root of another: %q at %d", owners, rev)
 		}
 
 		// An owner change of a project with no root waits for the next
@@ -725,10 +779,10 @@ func (w *world) setRootStatus(name, state string, cond map[string]any) {
 // the console writes it, with mutate, if not nil, changing the claim
 // record and choosing its key.
 func (w *world) claimRecord(project, email string, gen int64, mutate func(*delegation.Claims) jose.JSONWebKey) Record {
-	return w.claimRecordWith(project, email, gen, mutate, nil)
+	return w.claimRecordWith(project, email, gen, mutate, nil, nil)
 }
 
-func (w *world) claimRecordWith(project, email string, gen int64, mutate func(*delegation.Claims) jose.JSONWebKey, mutateFW func(*delegation.Claims)) Record {
+func (w *world) claimRecordWith(project, email string, gen int64, mutate func(*delegation.Claims) jose.JSONWebKey, mutateFW func(*delegation.Claims), mutateInstance func(*unstructured.Unstructured)) Record {
 	t := w.t
 	t.Helper()
 	subject := "user_" + strings.Split(email, "@")[0]
@@ -757,6 +811,9 @@ func (w *world) claimRecordWith(project, email string, gen int64, mutate func(*d
 	}
 	instance := rootObject(project, email)
 	instance.SetNamespace(project)
+	if mutateInstance != nil {
+		mutateInstance(instance)
+	}
 	st, err := structpb.NewStruct(instance.Object)
 	if err != nil {
 		t.Fatal(err)
@@ -914,6 +971,5 @@ func unverifiedClaims(t *testing.T, record string) delegation.Claims {
 	}
 	return c
 }
-
 
 func ptr[T any](v T) *T { return &v }
