@@ -10,7 +10,6 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -569,15 +568,20 @@ func TestHandlersAgainstAPIServer(t *testing.T) {
 		}
 	})
 
-	t.Run("a release is not acted on yet", func(t *testing.T) {
-		h, _ := w.handlers(true)
+	t.Run("a release that does not verify is dropped", func(t *testing.T) {
+		h, sub := w.handlers(true)
 		b, err := protojson.Marshal(&consolev1.PlacementRecord{Record: &consolev1.PlacementRecord_Release{Release: &consolev1.ReleaseRecord{Record: "x"}}})
 		if err != nil {
 			t.Fatal(err)
 		}
-		err = h.HandlePlacement(ctx, Record{Key: PlacementPrefix + "checkout", Value: b})
-		if !errors.Is(err, ErrUnknownKind) {
-			t.Fatalf("got %v, want ErrUnknownKind", err)
+		if err := h.HandlePlacement(ctx, Record{Key: PlacementPrefix + "checkout", Value: b}); err != nil {
+			t.Fatal(err)
+		}
+		if spec, _, _ := unstructured.NestedMap(w.root("checkout").Object, "spec"); spec[ReleasedAtField] != nil {
+			t.Fatal("a release that does not verify stamped the root")
+		}
+		if n := len(sub.reports(t)); n != 0 {
+			t.Fatalf("%d reports of a release that does not verify", n)
 		}
 	})
 }

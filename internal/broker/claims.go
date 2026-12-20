@@ -16,6 +16,7 @@ import (
 
 	"github.com/sirupsen/logrus"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/types/known/timestamppb"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -74,6 +75,9 @@ type Handlers struct {
 	// Seed seeds the project agents. With none, the broker writes the
 	// HolosAgent of a claim and seeds no token.
 	Seed *Seeding
+	// HoldInterval is how often the broker looks at the projects it
+	// released; DefaultHoldInterval if not positive.
+	HoldInterval time.Duration
 
 	seedOnce sync.Once
 	seedNow  chan struct{}
@@ -102,9 +106,7 @@ func (h *Handlers) Routes() []Route {
 	}
 }
 
-// HandlePlacement acts on a project's claim. A release is not handled by
-// this release of the broker: it returns an error that wraps
-// ErrUnknownKind.
+// HandlePlacement acts on a project's claim or release.
 func (h *Handlers) HandlePlacement(ctx context.Context, r Record) error {
 	project := strings.TrimPrefix(r.Key, PlacementPrefix)
 	var rec consolev1.PlacementRecord
@@ -116,7 +118,7 @@ func (h *Handlers) HandlePlacement(ctx context.Context, r Record) error {
 	case *consolev1.PlacementRecord_Claim:
 		return h.claim(ctx, project, v.Claim)
 	case *consolev1.PlacementRecord_Release:
-		return fmt.Errorf("%w: the record of project %s is a release, which this release of the broker does not act on", ErrUnknownKind, project)
+		return h.release(ctx, project, v.Release)
 	}
 	h.Log.WithField("key", r.Key).Warnf("Dropped the placement record of project %s, which holds neither a claim nor a release", project)
 	return nil
@@ -167,7 +169,11 @@ func (h *Handlers) claim(ctx context.Context, project string, cr *consolev1.Clai
 	case err != nil:
 		return err
 	case !apply:
-		// The claim the broker acted on, read again or signed again.
+		// The claim or release the broker acted on, read again or signed
+		// again.
+		if held.Purpose == delegation.PurposeRelease {
+			return h.holdRelease(ctx, project, held)
+		}
 		return h.reportHeld(ctx, project, held)
 	}
 
@@ -188,6 +194,21 @@ func (h *Handlers) claim(ctx context.Context, project string, cr *consolev1.Clai
 		p.Refused, p.Message = ref.Reason, ref.Message
 		h.Log.Infof("Refused the claim of project %s by %s: %s", project, c.Email, ref.Message)
 		return h.reportHeld(ctx, project, p)
+	}
+
+	if held.HoldsRoot() {
+		// A claim before the hold ended brings the project back: the
+		// broker clears the release from the root, and keeps it.
+		revived, err := h.revive(ctx, project)
+		if err != nil {
+			return err
+		}
+		if revived {
+			if err := h.Store.Put(ctx, project, p); err != nil {
+				return err
+			}
+			return h.reportHeld(ctx, project, p)
+		}
 	}
 
 	res := h.createRoot(ctx, c, fwEnv.GetRecord(), instance)
@@ -421,7 +442,7 @@ func (h *Handlers) reportHeld(ctx context.Context, project string, p Placement) 
 		return nil
 	}
 	if p.Refused != consolev1.Placement_REASON_UNSPECIFIED {
-		return h.report(project, p, consolev1.Placement_STATE_REFUSED, p.Refused, p.Message)
+		return h.report(project, p, consolev1.Placement_STATE_REFUSED, p.Refused, p.Message, time.Time{})
 	}
 	root, err := h.Dynamic.Resource(RootResourceVersion).Get(ctx, project, metav1.GetOptions{})
 	switch {
@@ -431,12 +452,14 @@ func (h *Handlers) reportHeld(ctx context.Context, project string, p Placement) 
 		return fmt.Errorf("read the root of project %s: %w", project, err)
 	}
 	state, reason, msg := rootState(root)
-	return h.report(project, p, state, reason, placementMessage(p, state, msg))
+	return h.report(project, p, state, reason, placementMessage(p, state, msg), time.Time{})
 }
 
 // report sends the placement's report unless it is the one sent last.
-func (h *Handlers) report(project string, p Placement, state consolev1.Placement_State, reason consolev1.Placement_Reason, msg string) error {
-	key := fmt.Sprintf("%s/%s/%s", state, reason, msg)
+// purge is the end of the hold of a RELEASED placement, and when a
+// DELETED one was deleted, and zero for every other state.
+func (h *Handlers) report(project string, p Placement, state consolev1.Placement_State, reason consolev1.Placement_Reason, msg string, purge time.Time) error {
+	key := fmt.Sprintf("%s/%s/%s/%d", state, reason, msg, purge.Unix())
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	last, ok := h.sent[project]
@@ -445,13 +468,17 @@ func (h *Handlers) report(project string, p Placement, state consolev1.Placement
 	if ok && (p.Generation < last.generation || (p.Generation == last.generation && key == last.key)) {
 		return nil
 	}
-	err := h.Reporter.ReportPlacement(&consolev1.PlacementReport{
+	r := &consolev1.PlacementReport{
 		Placement:           "projects/" + project + "/placements/" + p.Placement,
 		PlacementGeneration: p.Generation,
 		State:               state,
 		Reason:              reason,
 		Message:             msg,
-	})
+	}
+	if !purge.IsZero() {
+		r.PurgeTime = timestamppb.New(purge)
+	}
+	err := h.Reporter.ReportPlacement(r)
 	if err != nil {
 		return err
 	}

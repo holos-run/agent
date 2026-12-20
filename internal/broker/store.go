@@ -51,6 +51,20 @@ type Placement struct {
 	// Agent is the seeding of the project agent of the claim, which a
 	// new claim starts afresh.
 	Agent AgentSeed `json:"agent,omitzero"`
+
+	// Root is set on a release of a claim the broker acted on: the broker
+	// holds the project's root, and deletes it when the hold ends. A
+	// release of anything else touches no root.
+	Root bool `json:"root,omitempty"`
+	// ReleasedAt, ReleasedBy and DeleteAt are the release the broker
+	// stamps on the root: when, by whom, and the end of the hold.
+	ReleasedAt time.Time `json:"releasedAt,omitzero"`
+	ReleasedBy string    `json:"releasedBy,omitempty"`
+	DeleteAt   time.Time `json:"deleteAt,omitzero"`
+	// DeletedAt is when the broker saw the released project's namespace
+	// gone, or held none of it. The broker keeps the placement as a
+	// tombstone for DeletedKept after it.
+	DeletedAt time.Time `json:"deletedAt,omitzero"`
 }
 
 // AgentSeed is what the broker holds of the project agent it seeds for a
@@ -175,10 +189,31 @@ func (s *PlacementStore) Update(ctx context.Context, project string, fn func(p *
 	return s.put(ctx, project, p)
 }
 
+// Delete forgets the placement of project, if the broker still holds the
+// one of generation.
+func (s *PlacementStore) Delete(ctx context.Context, project string, generation int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.load(ctx); err != nil {
+		return err
+	}
+	if p, ok := s.byID[project]; !ok || p.Generation != generation {
+		return nil
+	}
+	next := maps.Clone(s.byID)
+	delete(next, project)
+	return s.write(ctx, next)
+}
+
 // put writes the placement of project; the caller holds the lock.
 func (s *PlacementStore) put(ctx context.Context, project string, p Placement) error {
 	next := maps.Clone(s.byID)
 	next[project] = p
+	return s.write(ctx, next)
+}
+
+// write writes every placement; the caller holds the lock.
+func (s *PlacementStore) write(ctx context.Context, next map[string]Placement) error {
 	if s.Client != nil {
 		b, err := json.Marshal(next)
 		if err != nil {

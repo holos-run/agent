@@ -27,7 +27,7 @@ const resync = 10 * time.Minute
 // reports a placement whenever the state of its root changes, and the
 // claim policy whenever it changes; both at its start, too, since the
 // watch begins by reading every object. Beside them it seeds the project
-// agents, when Seed is set.
+// agents, when Seed is set, and holds the projects it released.
 func (h *Handlers) Run(ctx context.Context) {
 	roots := dynamicinformer.NewDynamicSharedInformerFactory(h.Dynamic, resync)
 	rootInformer := roots.ForResource(RootResourceVersion).Informer()
@@ -92,6 +92,9 @@ func (h *Handlers) Run(ctx context.Context) {
 	seeding := make(chan struct{})
 	go func() { defer close(seeding); h.runSeeding(ctx) }()
 	defer func() { <-seeding }()
+	holds := make(chan struct{})
+	go func() { defer close(holds); h.runHolds(ctx) }()
+	defer func() { <-holds }()
 	synced := policies.WaitForCacheSync(ctx.Done())
 	if ok := synced[ClaimPolicyResource]; ok {
 		// A cluster with no policy reports one that allows nobody, so the
@@ -117,7 +120,7 @@ func (h *Handlers) rootChanged(ctx context.Context, u *unstructured.Unstructured
 		return
 	}
 	state, reason, msg := rootState(u)
-	if err := h.report(u.GetName(), p, state, reason, placementMessage(p, state, msg)); err != nil {
+	if err := h.report(u.GetName(), p, state, reason, placementMessage(p, state, msg), time.Time{}); err != nil {
 		h.Log.Warnf("Could not report the placement of project %s: %v", u.GetName(), err)
 	}
 	if state == consolev1.Placement_STATE_READY && p.Agent.Written && !p.Agent.Enrolled {
