@@ -118,6 +118,24 @@ func EnsureIdentity(configDir string, log *logrus.Entry) error {
 	return nil
 }
 
+// BrokerTLS are the files of the single use CA, certificate and key of
+// the site's own broker, which Machine Room makes at each start.
+var BrokerTLS = []string{layout.CAFile, layout.CertFile, layout.KeyFile}
+
+// RemoveBrokerTLS removes the broker's CA, certificate and key that an
+// earlier start of Machine Room left in configDir. Machine Room writes the
+// key with mode 0400 and writes it again at each start, so a second start
+// on the same volume fails with permission denied unless they are gone.
+// The files are made again at once, so nothing is lost.
+func RemoveBrokerTLS(configDir string) error {
+	for _, name := range BrokerTLS {
+		if err := os.Remove(filepath.Join(configDir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("could not remove the broker's %s an earlier start left: %w", name, err)
+		}
+	}
+	return nil
+}
+
 // flushTimeout bounds the last write of the conditions as a site stops.
 const flushTimeout = 5 * time.Second
 
@@ -226,6 +244,9 @@ func Run(ctx context.Context, stop context.CancelFunc, e *enroll.Enroller, run f
 	// Prepare may have reset the site, its identity with it, so the
 	// identity is made after it.
 	if err := EnsureIdentity(e.ConfigDir, log); err != nil {
+		return err
+	}
+	if err := RemoveBrokerTLS(e.ConfigDir); err != nil {
 		return err
 	}
 

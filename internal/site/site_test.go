@@ -205,3 +205,32 @@ func TestReadyCountsReconnects(t *testing.T) {
 		t.Fatalf("the fact %s is %v, want 1", facts.UplinkReconnectsKey, got)
 	}
 }
+
+func TestRemoveBrokerTLS(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range BrokerTLS {
+		// Machine Room writes the key read-only, as a start leaves it.
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o400); err != nil {
+			t.Fatal(err)
+		}
+	}
+	keep := filepath.Join(dir, layout.NKeyFile)
+	if err := os.WriteFile(keep, []byte("seed"), 0o400); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemoveBrokerTLS(dir); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range BrokerTLS {
+		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+			t.Errorf("%s: want removed, got %v", name, err)
+		}
+	}
+	if _, err := os.Stat(keep); err != nil {
+		t.Errorf("%s: want kept, got %v", layout.NKeyFile, err)
+	}
+	// A first start finds none of them.
+	if err := RemoveBrokerTLS(dir); err != nil {
+		t.Errorf("second remove: %v", err)
+	}
+}
