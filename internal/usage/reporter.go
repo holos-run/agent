@@ -104,8 +104,8 @@ type StackCounter interface {
 	Count(ctx context.Context) (Counts, error)
 }
 
-// Submitter hands a report to Machine Room's submission spool. Spool is
-// one.
+// Submitter hands a report to Machine Room's submission spool.
+// submit.Spool is one.
 type Submitter interface {
 	Submit(subject, id string, payload []byte) error
 }

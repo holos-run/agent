@@ -63,7 +63,7 @@ func TestFromEnv(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := FromEnv(env(tt.env), "v0.1.0")
+			got, err := FromEnv(AgentEnv, env(tt.env), "v0.1.0")
 			if tt.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 					t.Fatalf("want an error with %q, got %v", tt.wantErr, err)
@@ -188,5 +188,46 @@ func TestReadErrors(t *testing.T) {
 				t.Fatalf("want an error with %q, got %v", tt.wantErr, err)
 			}
 		})
+	}
+}
+
+// TestFromEnvWithoutDeliveryMode checks the facts of a program whose
+// environment names no delivery mode, as a broker's: the site has none,
+// and its map reports none, but reports the kube-system UID once set.
+func TestFromEnvWithoutDeliveryMode(t *testing.T) {
+	brokerEnv := Env{Namespace: "HOLOS_BROKER_NAMESPACE"}
+	s, err := FromEnv(brokerEnv, env(map[string]string{
+		"HOLOS_BROKER_NAMESPACE": "holos-broker",
+		DeliveryModeEnv:          "ChangeTicket",
+	}), "v0.6.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Site{Namespace: "holos-broker", AgentVersion: "v0.6.0"}
+	if s != want {
+		t.Fatalf("got %+v, want %+v", s, want)
+	}
+	m := s.Map()
+	if _, ok := m["delivery_mode"]; ok {
+		t.Errorf("the map reports a delivery mode: %v", m)
+	}
+	if _, ok := m[KubeSystemUIDKey]; ok {
+		t.Errorf("the map reports a kube-system UID before one is set: %v", m)
+	}
+	s.KubeSystemUID = "0b6f1c62-4a0e-4c43-9d1f-2b8f8f0d6a11"
+	if got := s.Map()[KubeSystemUIDKey]; got != s.KubeSystemUID {
+		t.Errorf("%s = %v, want %s", KubeSystemUIDKey, got, s.KubeSystemUID)
+	}
+	dir := t.TempDir()
+	if err := Write(dir, s); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Read(dir)
+	if err != nil || got != s {
+		t.Fatalf("Read = %+v, %v; want %+v", got, err, s)
+	}
+
+	if _, err := FromEnv(Env{}, env(nil), "v0.6.0"); err == nil {
+		t.Error("an environment that names no namespace variable passed")
 	}
 }

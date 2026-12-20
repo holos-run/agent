@@ -102,12 +102,16 @@ type Enroller struct {
 	DataDir string
 	// Namespace is the site's namespace, which holds the Secret.
 	Namespace string
+	// SecretName is the name of the provisioning Secret. The package's
+	// SecretName, the project agent's, if empty.
+	SecretName string
 	// Client reads and deletes the Secret.
 	Client kubernetes.Interface
 	// Log is where the Enroller logs.
 	Log *logrus.Entry
 	// Status holds the conditions the Enroller sets. If nil, the Enroller
-	// makes one that only logs, with its LogInterval and Now.
+	// makes one that only logs, with its LogInterval and Now. The Enroller
+	// sets Reporting only if Status holds it.
 	Status *status.Writer
 
 	// PollInterval is how often to read the Secret and look at the
@@ -230,11 +234,11 @@ func (e *Enroller) prepare(ctx context.Context) (bool, error) {
 		}
 		if tok.Expired(e.now()) {
 			e.note(tok.SecretVersion, status.ProvisioningTokenExpired,
-				fmt.Sprintf("token %s in the Secret %s expired at %s; keeping the site's identity", tok.ID, SecretName, stamp(tok.Expires)))
+				fmt.Sprintf("token %s in the Secret %s expired at %s; keeping the site's identity", tok.ID, e.secretName(), stamp(tok.Expires)))
 			e.reportIdentity(st)
 			return true, nil
 		}
-		e.Log.Infof("The Secret %s holds token %s, which the site has not used: enrolling again with it", SecretName, tok.ID)
+		e.Log.Infof("The Secret %s holds token %s, which the site has not used: enrolling again with it", e.secretName(), tok.ID)
 		// Only an identity the uplink confirmed is worth keeping.
 		return e.enroll(ctx, st, tok, !backup && st.Enrolling == "")
 	}
@@ -245,7 +249,7 @@ func (e *Enroller) prepare(ctx context.Context) (bool, error) {
 		return false, nil
 	case tok == nil:
 		e.report(status.False, status.ProvisioningTokenMissing,
-			fmt.Sprintf("waiting for the Secret %s in namespace %s", SecretName, e.Namespace))
+			fmt.Sprintf("waiting for the Secret %s in namespace %s", e.secretName(), e.Namespace))
 		return false, nil
 	case tokErr != nil:
 		e.report(status.False, status.ProvisioningTokenInvalid, tokErr.Error())
@@ -260,7 +264,7 @@ func (e *Enroller) prepare(ctx context.Context) (bool, error) {
 		return false, nil
 	case tok.Expired(e.now()):
 		e.report(status.False, status.ProvisioningTokenExpired,
-			fmt.Sprintf("token %s in the Secret %s expired at %s", tok.ID, SecretName, stamp(tok.Expires)))
+			fmt.Sprintf("token %s in the Secret %s expired at %s", tok.ID, e.secretName(), stamp(tok.Expires)))
 		return false, nil
 	}
 	return e.enroll(ctx, st, tok, false)
@@ -380,7 +384,7 @@ func (e *Enroller) supervise(ctx context.Context) error {
 		e.note(tok.SecretVersion, status.ProvisioningTokenInvalid, tokErr.Error())
 	case e.isNew(st, tok, tokErr) && tok.Expired(e.now()):
 		e.note(tok.SecretVersion, status.ProvisioningTokenExpired,
-			fmt.Sprintf("token %s in the Secret %s expired at %s; not enrolling with it", tok.ID, SecretName, stamp(tok.Expires)))
+			fmt.Sprintf("token %s in the Secret %s expired at %s; not enrolling with it", tok.ID, e.secretName(), stamp(tok.Expires)))
 	case e.isNew(st, tok, tokErr):
 		// A new token whose enroll address does not answer leaves the site
 		// as it is.
@@ -388,7 +392,7 @@ func (e *Enroller) supervise(ctx context.Context) error {
 			e.note(tok.SecretVersion, uplink.ReasonOf(err), fmt.Sprintf("not enrolling with token %s: %v", tok.ID, err))
 			return nil
 		}
-		e.Log.Infof("The Secret %s holds a new token %s: starting again to enroll with it", SecretName, tok.ID)
+		e.Log.Infof("The Secret %s holds a new token %s: starting again to enroll with it", e.secretName(), tok.ID)
 		return ErrRestart
 	}
 
@@ -421,7 +425,7 @@ func (e *Enroller) supervise(ctx context.Context) error {
 	case st.Enrolling != "":
 		return e.giveUp(st, "enrollment did not finish in time")
 	case tok != nil && tokErr == nil && st.IsUsed(tok.ID) && identity:
-		e.Log.Infof("The Secret %s holds token %s, which the site used already: deleting the Secret", SecretName, tok.ID)
+		e.Log.Infof("The Secret %s holds token %s, which the site used already: deleting the Secret", e.secretName(), tok.ID)
 		e.deleteSecret(ctx, tok)
 	}
 	if st.Enrolling == "" && identity {
@@ -509,6 +513,9 @@ func (e *Enroller) uplinkReason(err error, accepted bool) status.Reason {
 // with no identity.
 func (e *Enroller) notEnrolled() {
 	for _, t := range []status.ConditionType{status.UplinkConnected, status.Reporting, status.IdentityValid} {
+		if t == status.Reporting && !e.status().Has(t) {
+			continue
+		}
 		e.status().Set(status.Condition{Type: t, Status: status.Unknown, Reason: status.NotEnrolled,
 			Message: "the site has not enrolled; Enrolled says why"})
 	}
@@ -594,13 +601,13 @@ func (e *Enroller) finish(ctx context.Context, st State, tok *Token) error {
 // one applied or changed since.
 func (e *Enroller) deleteSecret(ctx context.Context, tok *Token) {
 	opts := metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &tok.SecretUID, ResourceVersion: &tok.SecretVersion}}
-	err := e.Client.CoreV1().Secrets(e.Namespace).Delete(ctx, SecretName, opts)
+	err := e.Client.CoreV1().Secrets(e.Namespace).Delete(ctx, e.secretName(), opts)
 	switch {
 	case err == nil, apierrors.IsNotFound(err):
 	case apierrors.IsConflict(err):
-		e.Log.Infof("Not deleting the Secret %s: it changed since the agent read it", SecretName)
+		e.Log.Infof("Not deleting the Secret %s: it changed since the agent read it", e.secretName())
 	default:
-		e.Log.Warnf("Could not delete the Secret %s, will try again: %v", SecretName, err)
+		e.Log.Warnf("Could not delete the Secret %s, will try again: %v", e.secretName(), err)
 	}
 }
 
@@ -612,7 +619,7 @@ func (e *Enroller) note(version string, r status.Reason, msg string) {
 		return
 	}
 	e.noted = key
-	e.Log.WithField("reason", r).Warnf("%s: %s. Remedy: %s", r, msg, r.Remedy())
+	e.Log.WithField("reason", r).Warnf("%s: %s. Remedy: %s", r, msg, e.status().Remedy(r))
 }
 
 // report sets the Enrolled condition, which the Status logs with its
@@ -640,6 +647,14 @@ func (e *Enroller) vol() volume {
 		data = layout.DataDir
 	}
 	return volume{config: e.ConfigDir, data: data}
+}
+
+// secretName returns the name of the provisioning Secret.
+func (e *Enroller) secretName() string {
+	if e.SecretName != "" {
+		return e.SecretName
+	}
+	return SecretName
 }
 
 func stamp(t time.Time) string { return t.UTC().Format(time.RFC3339) }

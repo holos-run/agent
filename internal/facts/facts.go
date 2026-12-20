@@ -25,18 +25,41 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
-// The environment variables the facts come from. The namespace comes from the
-// downward API, and a HolosAgent's deliveryMode sets the delivery mode. The
-// manifests leave the organization and project empty, so they come from
-// enrollment; set, they override it.
+// The environment variables the project agent's facts come from. The
+// namespace comes from the downward API, and a HolosAgent's deliveryMode
+// sets the delivery mode. The manifests leave the organization and project
+// empty, so they come from enrollment; set, they override it.
 const (
 	NamespaceEnv    = "HOLOS_AGENT_NAMESPACE"
 	OrganizationEnv = "HOLOS_AGENT_ORGANIZATION"
 	ProjectEnv      = "HOLOS_AGENT_PROJECT"
 	DeliveryModeEnv = "HOLOS_AGENT_DELIVERY_MODE"
 )
+
+// Env names the environment variables one program's facts come from. An
+// empty name is a fact the program does not read from its environment.
+type Env struct {
+	Namespace    string
+	Organization string
+	Project      string
+	DeliveryMode string
+}
+
+// AgentEnv is the project agent's environment.
+var AgentEnv = Env{
+	Namespace:    NamespaceEnv,
+	Organization: OrganizationEnv,
+	Project:      ProjectEnv,
+	DeliveryMode: DeliveryModeEnv,
+}
+
+// KubeSystemUIDKey is the fact of the UID of the cluster's kube-system
+// namespace, which a broker reports so the console can tell one cluster
+// from another. The project agent does not report it.
+const KubeSystemUIDKey = "kube_system_uid"
 
 // FileName is the name of the file, in Machine Room's configuration
 // directory, that holds the facts.
@@ -71,30 +94,50 @@ const (
 )
 
 // Site holds the facts of one site, which is one namespace.
+//
+// A site whose program reads no delivery mode, such as a broker, has none,
+// and reports none. A broker reports the UID of its cluster's kube-system
+// namespace, which the project agent does not.
 type Site struct {
-	Namespace    string       `json:"namespace"`
-	Organization string       `json:"organization"`
-	Project      string       `json:"project"`
-	AgentVersion string       `json:"agent_version"`
-	DeliveryMode DeliveryMode `json:"delivery_mode"`
+	Namespace     string       `json:"namespace"`
+	Organization  string       `json:"organization"`
+	Project       string       `json:"project"`
+	AgentVersion  string       `json:"agent_version"`
+	DeliveryMode  DeliveryMode `json:"delivery_mode,omitempty"`
+	KubeSystemUID string       `json:"kube_system_uid,omitempty"`
 }
 
-// FromEnv returns the facts of the site from the environment, read with
-// getenv, and the agent's version. The namespace is required. An empty
-// delivery mode is OverTheAir.
-func FromEnv(getenv func(string) string, version string) (Site, error) {
-	s := Site{
-		Namespace:    getenv(NamespaceEnv),
-		Organization: getenv(OrganizationEnv),
-		Project:      getenv(ProjectEnv),
-		AgentVersion: version,
-		DeliveryMode: DeliveryMode(getenv(DeliveryModeEnv)),
+// FromEnv returns the facts of the site from the environment env names,
+// read with getenv, and the program's version. The namespace is required.
+// An empty delivery mode is OverTheAir when env names its variable.
+func FromEnv(env Env, getenv func(string) string, version string) (Site, error) {
+	get := func(name string) string {
+		if name == "" {
+			return ""
+		}
+		return getenv(name)
 	}
-	if s.DeliveryMode == "" {
+	s := Site{
+		Namespace:    get(env.Namespace),
+		Organization: get(env.Organization),
+		Project:      get(env.Project),
+		AgentVersion: version,
+		DeliveryMode: DeliveryMode(get(env.DeliveryMode)),
+	}
+	if s.DeliveryMode == "" && env.DeliveryMode != "" {
 		s.DeliveryMode = OverTheAir
 	}
+	if env.Namespace == "" {
+		return Site{}, errors.New("facts: the environment names no namespace variable")
+	}
 	if err := s.Validate(); err != nil {
-		return Site{}, fmt.Errorf("facts from %s, %s, %s and %s: %w", NamespaceEnv, OrganizationEnv, ProjectEnv, DeliveryModeEnv, err)
+		var names []string
+		for _, n := range []string{env.Namespace, env.Organization, env.Project, env.DeliveryMode} {
+			if n != "" {
+				names = append(names, n)
+			}
+		}
+		return Site{}, fmt.Errorf("facts from %s: %w", strings.Join(names, ", "), err)
 	}
 	return s, nil
 }
@@ -112,29 +155,36 @@ func (s Site) Enrolled(organization, project string) Site {
 }
 
 // Validate returns an error if the namespace is empty or the delivery mode is
-// not one of the known modes.
+// set and not one of the known modes.
 func (s Site) Validate() error {
 	var errs []error
 	if s.Namespace == "" {
 		errs = append(errs, errors.New("namespace is empty"))
 	}
 	switch s.DeliveryMode {
-	case OverTheAir, ChangeTicket:
+	case "", OverTheAir, ChangeTicket:
 	default:
 		errs = append(errs, fmt.Errorf("delivery mode is %q: want %q or %q", s.DeliveryMode, OverTheAir, ChangeTicket))
 	}
 	return errors.Join(errs...)
 }
 
-// Map returns the facts as Machine Room's AdditionalFacts expects them.
+// Map returns the facts as Machine Room's AdditionalFacts expects them. A
+// site with no delivery mode or kube-system UID reports neither.
 func (s Site) Map() map[string]any {
-	return map[string]any{
+	m := map[string]any{
 		"namespace":     s.Namespace,
 		"organization":  s.Organization,
 		"project":       s.Project,
 		"agent_version": s.AgentVersion,
-		"delivery_mode": string(s.DeliveryMode),
 	}
+	if s.DeliveryMode != "" {
+		m["delivery_mode"] = string(s.DeliveryMode)
+	}
+	if s.KubeSystemUID != "" {
+		m[KubeSystemUIDKey] = s.KubeSystemUID
+	}
+	return m
 }
 
 // Write writes the facts to FileName in dir. It writes a temporary file and

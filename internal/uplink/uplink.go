@@ -49,8 +49,12 @@ const (
 	// was issued for.
 	ProjectKey = "plugin.holos.project"
 	// ClusterKey is the console's id of the cluster of the site's
-	// placement. Enrollment writes it only for an agent of a placement.
+	// placement. Enrollment writes it only for an agent of a placement,
+	// and for a broker, for its own cluster.
 	ClusterKey = "plugin.holos.cluster"
+	// BrokerKey is "true" in the configuration of a broker, and absent in
+	// a project agent's.
+	BrokerKey = "plugin.holos.broker"
 	// IdentityKey is the site's Choria identity, which enrollment writes
 	// as the site enrolled with it.
 	IdentityKey = "identity"
@@ -122,6 +126,13 @@ func (c Config) Organization() string { return c[OrganizationKey] }
 // Project returns the console's id of the project the site enrolled for,
 // or "" if enrollment did not set one.
 func (c Config) Project() string { return c[ProjectKey] }
+
+// Cluster returns the console's id of the cluster of the site, or "" if
+// enrollment did not set one.
+func (c Config) Cluster() string { return c[ClusterKey] }
+
+// Broker reports whether the site enrolled as a cluster's broker.
+func (c Config) Broker() bool { return c[BrokerKey] == "true" }
 
 // Identity returns the site's Choria identity, or "" if the configuration
 // names none.
