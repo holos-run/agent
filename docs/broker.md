@@ -22,15 +22,18 @@ differs from it in three ways:
 ## Current state
 
 This release enrolls the broker, replicates to the uplink and reads every
-record of its bucket. It acts on claims and owner changes, reports each
-placement it holds and the cluster's claim policy, as
-[Claims, owners and reports](#claims-owners-and-reports) says, where the
+record of its bucket. It acts on claims, releases and owner changes,
+seeds the project agent of each claim, and reports each placement it holds
+and the cluster's claim policy, as
+[Claims, owners and reports](#claims-owners-and-reports),
+[Releases and the hold](#releases-and-the-hold) and
+[Seeding the project agent](#seeding-the-project-agent) say, where the
 cluster's values of them are set; the distribution's package sets them.
 `holos-broker.yaml` sets none, so a broker installed from it alone acts on
 no record. Every other record goes to the handler of unknown kinds, which
 says so in the broker's log and in its condition `Records`. Later releases
-add the handlers of releases, seeding, adoption and the emergency update,
-and the rights each needs.
+add the handlers of adoption and the emergency update, and the rights each
+needs.
 
 ## Install
 
@@ -169,7 +172,46 @@ namespace of the root's name that another made; and `READY` once KRO
 reports the root `ACTIVE` and `Ready`. It reports the `ClaimPolicy` on
 `holos.console.broker.claimpolicy` at its start and whenever it changes.
 
-A release is not acted on yet: it goes to the handler of unknown kinds.
+## Releases and the hold
+
+Releasing a project locks people out at once and deletes nothing in a
+hurry. On a release record with a counter higher than the one it holds,
+the broker acts only on a root it made for a claim it acted on:
+
+1. It stamps the root, as itself, with `spec.releasedAt`,
+   `spec.releasedBy` and `spec.deleteAt`: the release time, the person who
+   released, and the release time plus the claim policy's `hold`, at least
+   one hour. The distribution's root definition reads `releasedAt` and
+   renders the owners' access no more.
+2. It cuts access itself, and does not wait for KRO, which removes a child
+   only in a prune pass that runs when every apply of the root succeeds. It
+   deletes the owner group's RoleBinding `{project}-owners` in the
+   namespace, the writes impersonator's identity grant, the ClusterRole
+   `project-root-{project}-writes-identity`, and the project agent's
+   `HolosAgent`, whose workload KRO then deletes. Workloads keep running.
+3. Only then it reports `RELEASED`, with the delete time as `purge_time`.
+4. When the delete time passes, it deletes the root as itself, and KRO
+   deletes the namespace. Once the namespace is gone it reports `DELETED`,
+   with the time it saw it gone as `purge_time`.
+
+Every 30 seconds the broker takes these steps again for each project it
+released, so an access object made again meanwhile is deleted again.
+
+A claim of the same project before the delete time clears the stamp from
+the root and makes no new root: KRO renders the owners' access again, and
+the broker writes and seeds a fresh project agent when the console asks for
+it. A claim after `DELETED` is a new claim, which makes a new root.
+
+A release of a project whose claim the broker refused, or of which it holds
+no claim, touches no root: the broker reports `DELETED` at once. A record
+missing from the bucket is never a release.
+
+After it deleted a root, the broker keeps the placement's counter as a
+tombstone for a day, so a claim signed before the release cannot make the
+root again.
+
+Not cut at release: workload service accounts, and RoleBindings a person
+made by hand in the namespace. They end with the namespace.
 
 ## Seeding the project agent
 
