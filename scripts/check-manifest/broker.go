@@ -20,6 +20,9 @@ const (
 	brokerName       = "holos-broker"
 	brokerNamespace  = "holos-broker"
 	brokerStatusName = "holos-broker-status"
+	// brokerPlacementsName is the ConfigMap the broker keeps what it holds
+	// of each placement in.
+	brokerPlacementsName = "holos-broker-placements"
 )
 
 // brokerObjects are the objects holos-broker.yaml must hold, by kind and
@@ -34,6 +37,7 @@ var brokerObjects = []string{
 	"ClusterRole/" + brokerName,
 	"ClusterRoleBinding/" + brokerName,
 	"ConfigMap/" + brokerStatusName,
+	"ConfigMap/" + brokerPlacementsName,
 	"NetworkPolicy/" + brokerName,
 	"StatefulSet/" + brokerName,
 }
@@ -46,7 +50,8 @@ var brokerClusterScoped = map[string]bool{
 }
 
 // The broker's rights, exactly. The Role lets it read and delete its
-// provisioning Secret and write its status in its own namespace; the
+// provisioning Secret, write its status and keep what it holds of each
+// placement in its own namespace; the
 // ClusterRole lets it read the namespace kube-system, whose UID names the
 // cluster. Each names the objects it covers. A later release that needs
 // more rights changes these with the manifest.
@@ -54,6 +59,7 @@ var (
 	brokerRoleRules = []policyRule{
 		{APIGroups: []string{""}, Resources: []string{"secrets"}, ResourceNames: []string{"holos-broker-provisioning"}, Verbs: []string{"get", "delete"}},
 		{APIGroups: []string{""}, Resources: []string{"configmaps"}, ResourceNames: []string{brokerStatusName}, Verbs: []string{"get", "patch"}},
+		{APIGroups: []string{""}, Resources: []string{"configmaps"}, ResourceNames: []string{brokerPlacementsName}, Verbs: []string{"get", "patch"}},
 	}
 	brokerClusterRoleRules = []policyRule{
 		{APIGroups: []string{""}, Resources: []string{"namespaces"}, ResourceNames: []string{"kube-system"}, Verbs: []string{"get"}},

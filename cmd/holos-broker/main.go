@@ -29,17 +29,22 @@ package main
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"syscall"
 	"time"
 
 	"github.com/choria-io/go-choria/plugin"
 	machineroom "github.com/choria-io/machine-room"
 	"github.com/sirupsen/logrus"
+	"go.holos.run/authenticator/delegated"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 
 	"github.com/holos-run/agent/internal/broker"
@@ -63,6 +68,17 @@ const (
 	// namespaceEnv is the broker's namespace, from the downward API, which
 	// holds its Secret and its status ConfigMap.
 	namespaceEnv = "HOLOS_BROKER_NAMESPACE"
+
+	// The cluster's values of the broker's handlers, which the distro's
+	// package sets: the cluster's identifier the console issued, the
+	// console's issuer URL, the base URLs of the authenticator's two
+	// Backends of delegated writes, and whether the cluster's API server
+	// has constrained impersonation, true unless it says false.
+	clusterEnv                  = "HOLOS_BROKER_CLUSTER"
+	issuerEnv                   = "HOLOS_BROKER_CONSOLE_ISSUER"
+	writesBackendEnv            = "HOLOS_BROKER_WRITES_BACKEND"
+	firstWriteBackendEnv        = "HOLOS_BROKER_FIRST_WRITE_BACKEND"
+	constrainedImpersonationEnv = "HOLOS_BROKER_CONSTRAINED_IMPERSONATION"
 
 	// pollIntervalEnv sets how often the broker reads its provisioning
 	// Secret and the kube-system namespace, for the tests. It is not
@@ -121,7 +137,7 @@ func run() error {
 	}
 	log.Infof("Starting holos-broker %s in namespace %s with configuration directory %s", version, sf.Namespace, configDir)
 
-	client, _, err := site.KubeClients("holos-broker/" + version)
+	client, dyn, err := site.KubeClients("holos-broker/" + version)
 	if err != nil {
 		return err
 	}
@@ -151,10 +167,25 @@ func run() error {
 
 	opts.Args = []string{"run", "--config", filepath.Join(configDir, layout.ConfigFile)}
 	opts.ReadyFunc = site.Ready(conditions)
-	// The loop over the bucket runs beside the enrolled site's server.
-	// This release registers no handler: every record goes to
+	// The loop over the bucket runs beside the enrolled site's server,
+	// with the handlers of claims and owner changes where the cluster's
+	// values are set. Without them every record goes to
 	// broker.ReportUnknown.
-	opts.Plugins["holos_broker"] = broker.Plugin(broker.Options{Conditions: conditions})
+	bopts := broker.Options{Conditions: conditions}
+	h, err := handlers(os.Getenv, client, dyn, sf.Namespace, log)
+	if err != nil {
+		return err
+	}
+	if h == nil {
+		log.Warnf("Acting on no record: set %s, %s, %s and %s to act on claims and owner changes", clusterEnv, issuerEnv, writesBackendEnv, firstWriteBackendEnv)
+	} else {
+		bopts.Routes = func(r *broker.Reporter) []broker.Route {
+			h.Reporter = r
+			return h.Routes()
+		}
+		bopts.Start = func(ctx context.Context, _ *broker.Reporter) { h.Run(ctx) }
+	}
+	opts.Plugins["holos_broker"] = broker.Plugin(bopts)
 	app, err := machineroom.New(opts)
 	if err != nil {
 		return err
@@ -171,6 +202,65 @@ func run() error {
 		PollInterval: poll,
 	}
 	return site.Run(ctx, stop, e, app.Run, conditions, log)
+}
+
+// handlers returns the broker's handlers of claims and owner changes, or
+// nil when the cluster's values of them are not set, as in a manifest of
+// an earlier release.
+func handlers(getenv func(string) string, client kubernetes.Interface, dyn dynamic.Interface, namespace string, log *logrus.Entry) (*broker.Handlers, error) {
+	audience, issuer := getenv(clusterEnv), getenv(issuerEnv)
+	writes, firstWrite := getenv(writesBackendEnv), getenv(firstWriteBackendEnv)
+	if audience == "" || issuer == "" || writes == "" || firstWrite == "" {
+		return nil, nil
+	}
+	constrained := true
+	if v := getenv(constrainedImpersonationEnv); v != "" {
+		var err error
+		if constrained, err = strconv.ParseBool(v); err != nil {
+			return nil, fmt.Errorf("%s: %w", constrainedImpersonationEnv, err)
+		}
+	}
+	// The default transport trusts the roots of SSL_CERT_DIR, where the
+	// pod mounts the cluster's private root, which signs the Backends'
+	// certificates.
+	hc := &http.Client{Timeout: 30 * time.Second}
+	keys := delegated.NewKeys(issuer, hc)
+	roots := dyn.Resource(broker.RootResourceVersion)
+	backend, err := delegated.New(delegated.Config{
+		Issuer:   issuer,
+		Audience: audience,
+		Keys:     keys,
+		Backends: delegated.Backends{Writes: writes, FirstWrite: firstWrite},
+		Kinds: []delegated.Kind{{
+			Group: broker.RootGroup, Version: broker.RootVersion, Kind: broker.RootKind, Resource: broker.RootResource,
+		}},
+		HTTP: hc,
+		// The broker reads a root with its own account, so a first write
+		// that meets a root of its name counts as done only for the same
+		// first owner.
+		RootOwners: func(ctx context.Context, name string) ([]string, error) {
+			u, err := roots.Get(ctx, name, metav1.GetOptions{})
+			if err != nil {
+				return nil, err
+			}
+			owners, _, err := unstructured.NestedStringSlice(u.Object, "spec", "owners")
+			return owners, err
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &broker.Handlers{
+		Issuer:                   issuer,
+		Audience:                 audience,
+		Keys:                     keys,
+		Backend:                  backend,
+		ConstrainedImpersonation: constrained,
+		Dynamic:                  dyn,
+		Namespace:                namespace,
+		Store:                    &broker.PlacementStore{Client: client, Namespace: namespace},
+		Log:                      log.WithField("component", "holos_broker"),
+	}, nil
 }
 
 // clusterUID returns the UID of the kube-system namespace. It tries again

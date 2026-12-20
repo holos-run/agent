@@ -23,6 +23,15 @@ jobs:
           go mod tidy
           git diff --exit-code go.mod go.sum
       - run: go vet ./...
+      # The broker's handlers are tested against a real kube-apiserver and
+      # etcd, which setup-envtest provides; without KUBEBUILDER_ASSETS those
+      # tests skip. setup-envtest is pinned to a commit of controller-runtime's
+      # release-0.25 branch, the release go.mod requires.
+      - name: Provide kube-apiserver and etcd
+        run: |
+          assets="$(go run sigs.k8s.io/controller-runtime/tools/setup-envtest@055e7827047772593bc0700b107ffdaa7b2ee8c7 use 1.37.0 --bin-dir "$RUNNER_TEMP/envtest" -p path)"
+          test -x "$assets/kube-apiserver" && test -x "$assets/etcd"
+          echo "KUBEBUILDER_ASSETS=$assets" >> "$GITHUB_ENV"
       # The tests include a smoke test that builds holos-agent, starts it with
       # an empty configuration directory, and stops it with SIGTERM.
       - run: go test -race -count=1 ./...

@@ -1,0 +1,145 @@
+// Copyright 2026 The Holos Authors
+// SPDX-License-Identifier: Apache-2.0
+
+package broker
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"maps"
+	"sync"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	corev1ac "k8s.io/client-go/applyconfigurations/core/v1"
+	"k8s.io/client-go/kubernetes"
+
+	"github.com/holos-run/api/delegation"
+	consolev1 "github.com/holos-run/api/gen/holos/console/v1"
+)
+
+// PlacementsConfigMap is the ConfigMap of the broker's namespace where it
+// keeps what it holds of each placement, under the key PlacementsKey.
+// The broker's manifest makes it empty, and the broker writes the key by
+// server-side apply.
+const (
+	PlacementsConfigMap = "holos-broker-placements"
+	PlacementsKey       = "placements.json"
+)
+
+// Placement is what the broker holds of one project's placement on its
+// cluster: the counter and purpose of the last claim or release it acted
+// on, as the contract says it keeps them in its own state, and not on the
+// root alone, and what it last decided.
+type Placement struct {
+	// Placement is the placement's ID, the cluster's ID.
+	Placement string `json:"placement"`
+	// Generation and Purpose are the placement_generation and purpose of
+	// the record the broker acted on last.
+	Generation int64              `json:"generation"`
+	Purpose    delegation.Purpose `json:"purpose"`
+	// Person is the email address of the person who claimed, by which
+	// the claim policy counts projects per person.
+	Person string `json:"person"`
+	// Refused is the reason the broker refused the claim, unset when it
+	// did not, and Message its words.
+	Refused consolev1.Placement_Reason `json:"refused,omitempty"`
+	Message string                     `json:"message,omitempty"`
+}
+
+// Live reports whether the placement holds a claim the broker acted on:
+// one that counts against the claim policy's caps.
+func (p Placement) Live() bool {
+	return p.Purpose == delegation.PurposeClaim && p.Refused == consolev1.Placement_REASON_UNSPECIFIED
+}
+
+// PlacementStore keeps the broker's Placements, by project, in memory and
+// in the ConfigMap PlacementsConfigMap. It is safe for concurrent use.
+type PlacementStore struct {
+	// Client and Namespace find the ConfigMap. With no Client, the store
+	// keeps the placements in memory alone, as the tests do.
+	Client    kubernetes.Interface
+	Namespace string
+
+	mu     sync.Mutex
+	loaded bool
+	byID   map[string]Placement
+}
+
+// Load reads the ConfigMap. Get, All and Put call it when it has not
+// succeeded yet.
+func (s *PlacementStore) Load(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.load(ctx)
+}
+
+func (s *PlacementStore) load(ctx context.Context) error {
+	if s.loaded {
+		return nil
+	}
+	m := map[string]Placement{}
+	if s.Client != nil {
+		cm, err := s.Client.CoreV1().ConfigMaps(s.Namespace).Get(ctx, PlacementsConfigMap, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			return fmt.Errorf("the ConfigMap %s does not exist in namespace %s, where the broker keeps what it holds of each placement; apply the broker's manifest again to make it", PlacementsConfigMap, s.Namespace)
+		}
+		if err != nil {
+			return fmt.Errorf("read the ConfigMap %s: %w", PlacementsConfigMap, err)
+		}
+		if v := cm.Data[PlacementsKey]; v != "" {
+			if err := json.Unmarshal([]byte(v), &m); err != nil {
+				return fmt.Errorf("the key %s of the ConfigMap %s: %w", PlacementsKey, PlacementsConfigMap, err)
+			}
+		}
+	}
+	s.byID, s.loaded = m, true
+	return nil
+}
+
+// Get returns the placement of project, and whether the broker holds one.
+func (s *PlacementStore) Get(ctx context.Context, project string) (Placement, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.load(ctx); err != nil {
+		return Placement{}, false, err
+	}
+	p, ok := s.byID[project]
+	return p, ok, nil
+}
+
+// All returns a copy of every placement, by project.
+func (s *PlacementStore) All(ctx context.Context) (map[string]Placement, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.load(ctx); err != nil {
+		return nil, err
+	}
+	return maps.Clone(s.byID), nil
+}
+
+// Put sets the placement of project and writes every placement to the
+// ConfigMap. On an error the store holds what it held before.
+func (s *PlacementStore) Put(ctx context.Context, project string, p Placement) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.load(ctx); err != nil {
+		return err
+	}
+	next := maps.Clone(s.byID)
+	next[project] = p
+	if s.Client != nil {
+		b, err := json.Marshal(next)
+		if err != nil {
+			return err
+		}
+		cms := s.Client.CoreV1().ConfigMaps(s.Namespace)
+		ac := corev1ac.ConfigMap(PlacementsConfigMap, s.Namespace).WithData(map[string]string{PlacementsKey: string(b)})
+		if _, err := cms.Apply(ctx, ac, metav1.ApplyOptions{FieldManager: Name, Force: true}); err != nil {
+			return fmt.Errorf("write the ConfigMap %s: %w", PlacementsConfigMap, err)
+		}
+	}
+	s.byID = next
+	return nil
+}
