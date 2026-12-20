@@ -12,6 +12,8 @@ import (
 
 	"github.com/holos-run/api/delegation"
 	delegationv1 "github.com/holos-run/api/gen/holos/console/delegation/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+
 	consolev1 "github.com/holos-run/api/gen/holos/console/v1"
 )
 
@@ -124,5 +126,21 @@ func TestAnswer(t *testing.T) {
 	}
 	if err := r.Answer(&delegationv1.Answer{RequestId: a.GetRequestId()}); err == nil {
 		t.Error("submitted an answer with no state")
+	}
+}
+
+func TestRootStateStaleReady(t *testing.T) {
+	u := &unstructured.Unstructured{Object: map[string]any{
+		"metadata": map[string]any{"name": "p", "generation": int64(4)},
+		"status": map[string]any{"state": "ACTIVE", "conditions": []any{
+			map[string]any{"type": "Ready", "status": "True", "observedGeneration": int64(3)},
+		}},
+	}}
+	if s, r, _ := rootState(u); s != consolev1.Placement_STATE_PENDING_BROKER || r != consolev1.Placement_REASON_ROOT_NOT_READY {
+		t.Fatalf("a Ready of generation 3 of a root at 4 is %v %v, want PENDING_BROKER ROOT_NOT_READY", s, r)
+	}
+	u.Object["status"].(map[string]any)["conditions"].([]any)[0].(map[string]any)["observedGeneration"] = int64(4)
+	if s, _, _ := rootState(u); s != consolev1.Placement_STATE_READY {
+		t.Fatalf("a Ready of the root's generation is %v, want READY", s)
 	}
 }
