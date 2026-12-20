@@ -79,6 +79,10 @@ func rootState(u *unstructured.Unstructured) (consolev1.Placement_State, console
 		}
 	}
 	switch {
+	case state == kroActive && ready != nil && ready["status"] == "True" && stale(u, ready):
+		// The Ready of an older spec, such as before the broker cleared a
+		// release: KRO has not rendered the owners' access again yet.
+		return notReady(fmt.Sprintf("KRO has not reconciled generation %d of the %s %s yet", u.GetGeneration(), RootKind, u.GetName()))
 	case state == kroActive && ready != nil && ready["status"] == "True":
 		return consolev1.Placement_STATE_READY, consolev1.Placement_REASON_UNSPECIFIED, ""
 	case state == "":
@@ -93,4 +97,23 @@ func rootState(u *unstructured.Unstructured) (consolev1.Placement_State, console
 		return notReady(fmt.Sprintf("KRO reports the %s %s %s", RootKind, u.GetName(), state))
 	}
 	return notReady(fmt.Sprintf("KRO is making what the %s %s holds: %s", RootKind, u.GetName(), state))
+}
+
+// stale reports whether a condition KRO wrote names an older generation of
+// the root than the one it has. A condition that names none is not stale.
+func stale(u *unstructured.Unstructured, cond map[string]any) bool {
+	g, ok := cond["observedGeneration"]
+	if !ok {
+		return false
+	}
+	var observed int64
+	switch v := g.(type) {
+	case int64:
+		observed = v
+	case float64:
+		observed = int64(v)
+	default:
+		return false
+	}
+	return observed < u.GetGeneration()
 }

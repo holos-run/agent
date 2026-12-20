@@ -77,6 +77,11 @@ func (h *Handlers) HandleDelegation(ctx context.Context, r Record) error {
 		// The console asks for the agent after the claim, and the loop
 		// acts on the claim first; a claim it has not read yet comes.
 		return fmt.Errorf("the agent of project %s: the broker holds no claim of the project yet", project)
+	case held.Purpose == delegation.PurposeRelease:
+		// A released project: a claim of it again, which the console
+		// writes before it asks for the agent, may not be read yet. The
+		// record waits, and is dropped once it expires.
+		return fmt.Errorf("the agent of project %s: the broker holds a release of the project, and no claim of it yet", project)
 	case !held.Live():
 		return h.refuseRecord(c, delegationv1.Answer_REASON_FORBIDDEN,
 			fmt.Sprintf("the broker holds no live claim of project %s on the cluster: %s", project, held.Message))
