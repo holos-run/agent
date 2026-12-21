@@ -20,7 +20,8 @@ It adds five facts about the site to Machine Room's own facts: the
 namespace, organization, project, agent version and delivery mode. It adds
 `site_identity`, the site's [identity](#site-identity), once the site has
 one; `agent_id`, the console's id of the site's agent, once the site
-enrolled; and `uplink_reconnects`, which [Conditions](#conditions)
+enrolled; `identity_expire_time`, when that identity expires, in RFC 3339;
+and `uplink_reconnects`, which [Conditions](#conditions)
 describes, once the site runs enrolled. They appear under
 `machine_room.additional_facts`. Machine Room's facts about the host it
 runs on are turned off.

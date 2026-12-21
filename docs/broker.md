@@ -61,6 +61,27 @@ and reports it as the fact `kube_system_uid`. The console enrolls a broker
 only with it, and refuses a second broker that reports another UID for the
 same cluster.
 
+## The broker's identity expires
+
+Enrollment gives the broker an identity that expires, a year on today.
+This release does not renew it. When it expires, the broker stops: no claim,
+release or owner change on the cluster is acted on, and projects keep
+running. Nobody has to remember the date:
+
+- The condition `IdentityValid` is `IdentityExpiring` from 30 days before.
+- The broker reports the date as the fact `identity_expire_time`, and the
+  cluster's page in the console shows it, with a warning from 30 days
+  before.
+
+To enroll the broker again, a Cluster Admin issues a new broker token on the
+cluster's page and runs the one `kubectl apply` command it shows. The broker
+sees the new Secret within seconds, starts again, and enrolls with a new key
+and a new identity. The broker that runs now keeps running until the new one
+connects. If the new enrollment does not finish in 15 minutes, the broker
+puts its old identity back. It keeps what it holds of each placement, which
+is in the ConfigMap `holos-broker-placements` and not in the identity. This
+also works after the identity expired.
+
 ## Rights
 
 | Where | Object | Verbs |

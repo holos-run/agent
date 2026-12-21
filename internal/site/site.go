@@ -187,7 +187,8 @@ func Ready(conditions *status.Writer) machineroom.ReadyFunc {
 // AdditionalFacts returns the site's facts from the file the program wrote
 // in the configuration directory when it started, with the organization
 // and project from the enrolled configuration file where the environment
-// set none, the agent's id and the site's Choria identity, and the count
+// set none, the agent's id and the site's Choria identity, when that
+// identity expires, and the count
 // of the uplink's reconnects from the status last written there, if it
 // counts them. It is Machine Room's AdditionalFacts of both programs.
 func AdditionalFacts(_ context.Context, opts machineroom.RuntimeOptions, _ *logrus.Entry) (map[string]any, error) {
@@ -214,6 +215,9 @@ func AdditionalFacts(_ context.Context, opts machineroom.RuntimeOptions, _ *logr
 	}
 	if identity != "" {
 		m[facts.SiteIdentityKey] = identity
+	}
+	if exp, err := enroll.IdentityExpiry(dir); err == nil && !exp.IsZero() {
+		m[facts.IdentityExpireTimeKey] = exp.UTC().Format(time.RFC3339)
 	}
 	if st, err := status.ReadFile(filepath.Join(dir, layout.StatusFile)); err == nil && st.UplinkReconnects != nil {
 		m[facts.UplinkReconnectsKey] = *st.UplinkReconnects
