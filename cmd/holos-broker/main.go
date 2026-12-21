@@ -17,6 +17,9 @@
 // conditions to the ConfigMap holos-broker-status of its namespace. The
 // directory is HOLOS_BROKER_CONFIG_DIR, /var/lib/holos-broker by default.
 //
+// The one thing it takes outside GitOps is an emergency update of its own
+// image, signed by the offline Holos release key: see broker.Updater.
+//
 // The broker takes no product over the air: Machine Room's reader of the
 // product list checks each product against a key nobody holds, as the
 // project agent's does, so none runs.
@@ -28,7 +31,9 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"os/signal"
@@ -46,6 +51,8 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
+
+	"github.com/holos-run/api/brokerupdate"
 
 	"github.com/holos-run/agent/internal/broker"
 	"github.com/holos-run/agent/internal/enroll"
@@ -82,6 +89,10 @@ const (
 	// consoleURLEnv is the console's base URL, where the broker mints the
 	// seed tokens of the project agents. The issuer URL if unset.
 	consoleURLEnv = "HOLOS_BROKER_CONSOLE_URL"
+
+	// releaseKeyEnv is the release public key the broker trusts to sign its
+	// emergency update, in place of broker.ReleaseKey, for a test key.
+	releaseKeyEnv = "HOLOS_BROKER_RELEASE_KEY"
 
 	// pollIntervalEnv sets how often the broker reads its provisioning
 	// Secret and the kube-system namespace, for the tests. It is not
@@ -144,6 +155,10 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	releaseKey, err := brokerReleaseKey(os.Getenv)
+	if err != nil {
+		return err
+	}
 	// The conditions are written from the start, so a broker that cannot
 	// enroll says why in the ConfigMap as well as in the log.
 	conditions := status.NewWriterWith(client, sf.Namespace, log, broker.InitialConditions())
@@ -155,6 +170,20 @@ func run() error {
 	// The last conditions are written as the broker stops, with a context
 	// of their own, since ctx may have ended.
 	defer site.FlushStatus(conditions)
+
+	// The broker compares its image with git's pin from the start, enrolled
+	// or not, so an emergency image that cannot reach the console still
+	// gives way to git's next pin.
+	updater := &broker.Updater{
+		Client:     client,
+		Namespace:  sf.Namespace,
+		Version:    version,
+		Key:        releaseKey,
+		File:       filepath.Join(configDir, layout.UpdateFile),
+		Conditions: conditions,
+		Log:        log.WithField("component", "emergency_update"),
+	}
+	go updater.Run(ctx)
 
 	// The console enrolls a broker only if it reports its cluster's
 	// kube-system UID, so the facts carry it before Machine Room starts.
@@ -172,19 +201,22 @@ func run() error {
 	opts.ReadyFunc = site.Ready(conditions)
 	// The loop over the bucket runs beside the enrolled site's server,
 	// with the handlers of claims and owner changes where the cluster's
-	// values are set. Without them every record goes to
-	// broker.ReportUnknown.
-	bopts := broker.Options{Conditions: conditions}
+	// values are set, and that of the emergency update always. Any other
+	// record goes to broker.ReportUnknown.
+	bopts := broker.Options{
+		Conditions: conditions,
+		Routes:     func(*broker.Reporter) []broker.Route { return []broker.Route{updater.Route()} },
+	}
 	h, err := handlers(os.Getenv, client, dyn, sf.Namespace, configDir, log)
 	if err != nil {
 		return err
 	}
 	if h == nil {
-		log.Warnf("Acting on no record: set %s, %s, %s and %s to act on claims and owner changes", clusterEnv, issuerEnv, writesBackendEnv, firstWriteBackendEnv)
+		log.Warnf("Acting on no claim: set %s, %s, %s and %s to act on claims and owner changes", clusterEnv, issuerEnv, writesBackendEnv, firstWriteBackendEnv)
 	} else {
 		bopts.Routes = func(r *broker.Reporter) []broker.Route {
 			h.Reporter = r
-			return h.Routes()
+			return append(h.Routes(), updater.Route())
 		}
 		bopts.Start = func(ctx context.Context, _ *broker.Reporter) { h.Run(ctx) }
 	}
@@ -310,6 +342,29 @@ func clusterUID(ctx context.Context, client kubernetes.Interface, conditions *st
 	}
 }
 
+// brokerReleaseKey returns the release public key the broker trusts: the
+// site's, where it sets one, else the one compiled in.
+func brokerReleaseKey(getenv func(string) string) (ed25519.PublicKey, error) {
+	if v := getenv(releaseKeyEnv); v != "" {
+		k, err := brokerupdate.ParsePublicKey(v)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", releaseKeyEnv, err)
+		}
+		return k, nil
+	}
+	return brokerupdate.ParsePublicKey(broker.ReleaseKey)
+}
+
+// additionalFacts are the site's facts, with those of the emergency update.
+func additionalFacts(ctx context.Context, opts machineroom.RuntimeOptions, log *logrus.Entry) (map[string]any, error) {
+	m, err := site.AdditionalFacts(ctx, opts, log)
+	if err != nil {
+		return nil, err
+	}
+	maps.Copy(m, broker.UpdateFacts(opts.ConfigurationDirectory()))
+	return m, nil
+}
+
 // options returns the Machine Room options of the broker.
 func options() machineroom.Options {
 	return machineroom.Options{
@@ -332,7 +387,7 @@ func options() machineroom.Options {
 		NoMemoryFacts:   true,
 		NoSwapFacts:     true,
 		NoDiskFacts:     true,
-		AdditionalFacts: site.AdditionalFacts,
+		AdditionalFacts: additionalFacts,
 
 		// The provisioning target resolver names the site by its own
 		// identity. run adds the loop over the bucket and sets

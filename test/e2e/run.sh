@@ -475,6 +475,7 @@ eventually "the broker's status says it waits" 60 has_broker_condition Enrolled 
 equals "UplinkConnected before the broker enrolls" "$(broker_condition UplinkConnected)" "Unknown NotEnrolled"
 equals "IdentityValid before the broker enrolls" "$(broker_condition IdentityValid)" "Unknown NotEnrolled"
 equals "Records before the broker enrolls" "$(broker_condition Records)" "Unknown Starting"
+equals "ImagePinned with no right on the StatefulSet" "$(broker_condition ImagePinned)" "True EmergencyUpdateOff"
 equals "Reporting, which the broker does not have" "$(broker_condition Reporting)" ""
 grep -q 'broker token' <<<"$(kubectl -n "$bns" get configmap holos-broker-status -o jsonpath='{.data.status\.json}')" ||
   fail "the broker's remedy does not name a broker token"

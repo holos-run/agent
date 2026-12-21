@@ -34,6 +34,9 @@ const (
 	FactsFile = "instance.json"
 	// MachinesDir is Machine Room's store of autonomous agents.
 	MachinesDir = "machines"
+	// UpdateFile is what a broker keeps of the emergency update it runs, and
+	// of the last one it read.
+	UpdateFile = "emergency-update.json"
 	// StateFile is the agent's own record of enrollment.
 	StateFile = "enrollment.json"
 	// StatusFile is the agent's status, as it writes it to the ConfigMap

@@ -51,6 +51,7 @@ func InitialConditions() []status.Condition {
 		{Type: status.UplinkConnected, Status: status.Unknown, Reason: status.Starting, Message: "the broker has not probed the uplink yet"},
 		{Type: status.IdentityValid, Status: status.Unknown, Reason: status.Starting, Message: "the broker has not read the site's identity yet"},
 		{Type: Records, Status: status.Unknown, Reason: status.Starting, Message: "the broker has not read its bucket yet"},
+		{Type: ImagePinned, Status: status.Unknown, Reason: status.Starting, Message: "the broker has not compared its image with git's pin yet"},
 	}
 }
 
@@ -95,6 +96,13 @@ func brokerRemedies() map[status.Reason]string {
 		UnknownRecordKind:               "nothing, unless the console expects this broker to act on them: install the release of the broker the console names",
 		HandlerFailed:                   "read the broker's log for the record it could not act on: " + logs,
 		BucketUnavailable:               "wait for the broker to enroll and reach the uplink; if it persists, read its log: " + logs,
+		Pinned:                          "",
+		EmergencyUpdateOff:              "",
+		EmergencyUpdateDeclined:         "update the broker's pin in git to the release the update names, or later",
+		EmergencyUpdateRefused:          "none on the cluster if the update was not expected; otherwise tell Holos, and update the broker's pin in git",
+		EmergencyUpdateInEffect:         "update the broker's pin in git to the release the update names, or later",
+		ImageNotPinned:                  "set the image of the container broker of the StatefulSet holos-broker to git's pin, which its annotation console.holos.run/broker-image names",
+		StatefulSetUnreadable:           "read the broker's log: " + logs,
 		ClusterIdentityUnknown:          "let the broker's ServiceAccount get the Namespace kube-system, as the ClusterRole holos-broker of its manifest does",
 	})
 	return m
