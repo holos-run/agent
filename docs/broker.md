@@ -13,7 +13,8 @@ differs from it in three ways:
 - A platform engineer installs it, once per cluster, as a cluster admin.
   Its manifest may hold cluster-scoped objects. The project agent's never
   may.
-- It takes no product over the air. Machine Room checks the product list
+- It takes no product over the air, and nothing outside GitOps but the
+  emergency update of its own image. Machine Room checks the product list
   of its bucket against a key nobody holds, as for the project agent, so no
   product runs in the broker's pod.
 - It reads every record of its bucket, and acts on each kind of record
@@ -30,9 +31,10 @@ and the cluster's claim policy, as
 [Seeding the project agent](#seeding-the-project-agent) say, where the
 cluster's values of them are set; the distribution's package sets them.
 `holos-broker.yaml` sets none, so a broker installed from it alone acts on
-no record. Every other record goes to the handler of unknown kinds, which
-says so in the broker's log and in its condition `Records`. A later release
-adds the handler of the emergency update, and the right it needs.
+no claim. It takes an [emergency update](#the-emergency-update) of its own
+image where the platform grants it the right. Every other record goes to
+the handler of unknown kinds, which says so in the broker's log and in its
+condition `Records`.
 
 ## Install
 
@@ -67,6 +69,10 @@ same cluster.
 | `holos-broker` | Secret `holos-broker-provisioning` | get, delete |
 | `holos-broker` | ConfigMap `holos-broker-status` | get, patch |
 | `holos-broker` | ConfigMap `holos-broker-placements` | get, patch |
+
+`holos-broker.yaml` grants no right on the broker's StatefulSet, so a broker
+installed from it declines every emergency update. The distribution's
+package grants it, with an admission policy that holds it to the image.
 
 Each rule names the one object it covers. `scripts/check-manifest` holds the
 manifest to exactly these rights, so a release that needs more changes the
@@ -301,12 +307,77 @@ In each project namespace the broker needs create and patch on the Secret
 by their names. The distro's package grants them per root. The broker also
 reaches the console on port 443.
 
+## The emergency update
+
+If a serious flaw is found in the broker, Holos can move brokers to a fixed
+image without waiting for each platform to merge a release. Holos reserves
+this path for that one case. It is not a way to ship releases, and a
+platform can opt out.
+
+The console delivers the directive at `holos.console.broker.update`. It
+names one image by digest, the broker versions it replaces, an expiry and a
+reason, and an offline Holos release key signs it. The console holds no key
+that can make one. The broker verifies the signature with the public key
+compiled into it, and with no network call. The signature covers the image
+digest, so nothing else about the image needs a check on the cluster.
+
+The broker acts only when all of these hold:
+
+1. The signature verifies.
+2. The version the broker runs is on the directive's list. A directive read
+   again from the bucket therefore cannot downgrade a newer broker.
+3. The version git pins is on the list too. Otherwise git has the fix
+   already, or is about to.
+4. The directive has not expired.
+
+It then sets the image of its own StatefulSet, and Kubernetes replaces its
+pod. The new broker says so in its condition `ImagePinned`, in its log, in
+an event on the StatefulSet, and to the console, which shows the update on
+the cluster's page.
+
+**How it gives way to git.** The distribution's package stamps what git pins
+on the StatefulSet, in the annotations `console.holos.run/broker-version`
+and `console.holos.run/broker-image`. Every 30 seconds the broker compares
+them with the update in effect. Once git pins a version that is not on the
+update's list, the broker sets its image to the pin. A second update keeps
+the versions of the first on its list, so the broker never moves back to a
+version either of them replaced. The expiry stops new uses only: a broker on
+the image stays on it until git moves.
+
+**How it fits Argo CD.** The broker sets an emergency image as the field
+manager `holos-broker-emergency-update`, and uses that manager for nothing
+else. The package's Application ignores fields that manager owns
+(`ignoreDifferences` with `managedFieldsManagers`, and the sync option
+`RespectIgnoreDifferences=true`). So Argo CD leaves the image alone while an
+update is in effect, and sets it as always at any other time. The broker
+moves back to git's pin as another field manager, which hands the field
+back.
+
+**If the emergency image does not start**, the broker cannot move itself
+back. A platform engineer sets the image to the pin, which also takes the
+field from the broker's manager, so Argo CD keeps it from then on:
+
+```bash
+kubectl -n holos-broker set image statefulset/holos-broker "broker=$(kubectl -n holos-broker get statefulset holos-broker -o jsonpath='{.metadata.annotations.console\.holos\.run/broker-image}')"
+```
+
+**Opting out.** A broker with no right on its StatefulSet declines each
+update, and reports it as declined. The distribution's site value
+`broker.emergencyUpdate: false` renders the package without the right.
+
+The broker needs get and patch on the StatefulSet `holos-broker` by its name,
+and create on Events, in its own namespace.
+
+`cmd/broker-update` signs a directive on the machine that holds the release
+key, and verifies one. No release ships it. The console's runbook has the
+procedure, with who may sign.
+
 ## Conditions
 
 The broker writes its conditions to the ConfigMap `holos-broker-status`, as
 `status.json`, as the project agent writes its own. They are `Enrolled`,
-`UplinkConnected` and `IdentityValid`, with the agent's reasons, and
-`Records`:
+`UplinkConnected` and `IdentityValid`, with the agent's reasons, `Records`
+and `ImagePinned`. `Records` is:
 
 | Status | Reason | Meaning |
 |---|---|---|
@@ -315,6 +386,18 @@ The broker writes its conditions to the ConfigMap `holos-broker-status`, as
 | `True` | `Handled` | The broker acted on every record. |
 | `False` | `UnknownRecordKind` | A record is of a kind this release does not act on. The message names the kinds. |
 | `False` | `HandlerFailed` | The broker could not act on a record, and tries again. |
+
+`ImagePinned` is:
+
+| Status | Reason | Meaning |
+|---|---|---|
+| `True` | `Pinned` | The broker runs the image git pins. |
+| `True` | `EmergencyUpdateOff` | The platform opted out of the emergency update. |
+| `True` | `EmergencyUpdateDeclined` | An update came, and the platform opted out. |
+| `True` | `EmergencyUpdateRefused` | An update came that the broker did not accept. The message says why. |
+| `False` | `EmergencyUpdateInEffect` | The broker runs an emergency update. The message names it, its image and its expiry. |
+| `False` | `ImageNotPinned` | The StatefulSet runs an emergency image the broker holds no record of. |
+| `Unknown` | `StatefulSetUnreadable` | The broker could not read its StatefulSet. It tries again. |
 
 `Enrolled` is `Unknown`, `ClusterIdentityUnknown`, while the broker cannot
 read the namespace `kube-system`. Each message ends with its remedy, in the
@@ -331,6 +414,7 @@ words of the platform engineer who installed the broker.
 | `HOLOS_BROKER_WRITES_BACKEND` | The base URL of the authenticator's Backend of delegated writes. |
 | `HOLOS_BROKER_FIRST_WRITE_BACKEND` | The base URL of the authenticator's first-write Backend, which creates a project's root as the person. |
 | `HOLOS_BROKER_CONSOLE_URL` | The console's base URL, where the broker mints seed tokens. Default the issuer URL. |
+| `HOLOS_BROKER_RELEASE_KEY` | The public key the broker trusts to sign its emergency update, ed25519 in its PKIX form in base64, in place of the Holos release key compiled in. For a test key. |
 | `HOLOS_BROKER_CONSTRAINED_IMPERSONATION` | `false` where the cluster's API server has no constrained impersonation, so the broker creates a root as itself. Default `true`. |
 
 The broker acts on claims and owner changes only when the first four of
