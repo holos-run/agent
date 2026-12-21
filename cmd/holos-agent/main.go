@@ -39,6 +39,7 @@ import (
 	"github.com/holos-run/agent/internal/enroll"
 	"github.com/holos-run/agent/internal/facts"
 	"github.com/holos-run/agent/internal/layout"
+	"github.com/holos-run/agent/internal/renew"
 	"github.com/holos-run/agent/internal/site"
 	"github.com/holos-run/agent/internal/siteid"
 	"github.com/holos-run/agent/internal/status"
@@ -127,6 +128,7 @@ func run() error {
 	// The usage reporter runs beside the enrolled site's server. Every
 	// report passes the publish rule, which this release does not apply
 	// yet: usage.AllowAll is where it goes.
+	opts.Plugins["holos_renewal"] = renew.Plugin(configDir)
 	opts.Plugins["holos_usage"] = usage.Plugin(usage.Options{
 		Version:    version,
 		Namespace:  sf.Namespace,

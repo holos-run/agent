@@ -61,26 +61,32 @@ and reports it as the fact `kube_system_uid`. The console enrolls a broker
 only with it, and refuses a second broker that reports another UID for the
 same cluster.
 
-## The broker's identity expires
+## The broker renews its identity
 
-Enrollment gives the broker an identity that expires, a year on today.
-This release does not renew it. When it expires, the broker stops: no claim,
-release or owner change on the cluster is acted on, and projects keep
-running. Nobody has to remember the date:
+Enrollment gives the broker an identity that lasts 90 days. From 30 days
+before its end, the console renews it, and nobody has to do anything:
 
-- The condition `IdentityValid` is `IdentityExpiring` from 30 days before.
-- The broker reports the date as the fact `identity_expire_time`, and the
-  cluster's page in the console shows it, with a warning from 30 days
-  before.
+1. The broker reports when its identity expires, as the fact
+   `identity_expire_time`. The cluster's page in the console shows it.
+2. The console writes a renewal token to the broker's bucket, at
+   `holos.console.broker.renewal`.
+3. The broker sets its identity aside, keeps its NATS key and its name, and
+   starts again to enroll with the token. The console answers with the same
+   broker. It takes about 20 seconds.
+4. If the uplink does not accept the new identity in 15 minutes, the broker
+   puts the old one back, and says so in its condition `IdentityValid`, as
+   `RenewalFailed`. The console still sees the old date, and writes another
+   token within a day.
 
-To enroll the broker again, a Cluster Admin issues a new broker token on the
+The broker keeps what it holds of each placement, which is in the ConfigMap
+`holos-broker-placements` and not in the identity.
+
+A broker that is off for longer than its identity lasts cannot renew it.
+When it runs again, a Cluster Admin issues a new broker token on the
 cluster's page and runs the one `kubectl apply` command it shows. The broker
-sees the new Secret within seconds, starts again, and enrolls with a new key
-and a new identity. The broker that runs now keeps running until the new one
-connects. If the new enrollment does not finish in 15 minutes, the broker
-puts its old identity back. It keeps what it holds of each placement, which
-is in the ConfigMap `holos-broker-placements` and not in the identity. This
-also works after the identity expired.
+sees the new Secret within seconds, starts again, and enrolls with a new key.
+The same steps enroll a broker of a release before v0.13.0, which does not
+renew.
 
 ## Rights
 
@@ -118,6 +124,7 @@ and Machine Room copies them down:
 | `holos.console.owners.{project}` | `owners`: an owner change |
 | `holos.console.delegations.{project}.{api_group}.{kind}.{name}` | `delegation`: a delegated write |
 | `holos.console.broker.update` | `emergency-update`: the emergency update directive |
+| `holos.console.broker.renewal` | `renewal`: a token to renew the broker's own identity |
 
 The loop hands each record to the handler whose prefix is the longest that
 matches its key, or to the handler of unknown kinds. Machine Room copies

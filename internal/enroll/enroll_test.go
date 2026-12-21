@@ -946,7 +946,7 @@ func TestRestoreStoppedAfterConfig(t *testing.T) {
 	if err := removeAll(v.path(layout.ConfigFile)); err != nil {
 		t.Fatal(err)
 	}
-	st.markFailed()
+	st.markFailed(f.now)
 	if err := v.writeState(st); err != nil {
 		t.Fatal(err)
 	}

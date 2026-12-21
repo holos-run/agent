@@ -41,6 +41,13 @@ type Token struct {
 	// Addresses are the enroll addresses in the JWT, such as
 	// wss://enroll.holos.build:443.
 	Addresses []string
+	// Renewal is true for a token that renews the site's identity: the site
+	// enrolls again with the NATS key and the name it has, as the same agent
+	// or broker. The console signs it, and says so in the JWT's extension
+	// renewal.
+	Renewal bool
+	// file is true for a token from layout.RenewalFile, not from the Secret.
+	file bool
 	// SecretUID and SecretVersion are the uid and resourceVersion of the
 	// Secret it came from, so the agent deletes that Secret and not one
 	// applied since.
@@ -108,6 +115,8 @@ func (t *Token) parse() error {
 	}
 	t.ID = c.ID
 	t.Expires = c.ExpiresAt.Time
+	renewal, _ := c.Extensions["renewal"].(string)
+	t.Renewal = renewal == "true"
 	for a := range strings.SplitSeq(c.URLs, ",") {
 		if a = strings.TrimSpace(a); a != "" {
 			t.Addresses = append(t.Addresses, a)

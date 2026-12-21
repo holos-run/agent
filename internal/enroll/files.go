@@ -45,6 +45,11 @@ type State struct {
 	// Failed are the ids of tokens whose enrollment over an identity the
 	// agent gave up, oldest first. The agent does not try them again.
 	Failed []string `json:"failed,omitempty"`
+	// Renewing is whether the enrolling token renews the site's identity.
+	Renewing bool `json:"renewing,omitempty"`
+	// RenewalFailed is when the last renewal was given up, until one
+	// succeeds.
+	RenewalFailed time.Time `json:"renewal_failed,omitzero"`
 }
 
 // IsUsed reports whether the site enrolled with the token id already.
@@ -59,10 +64,17 @@ func (s *State) markUsed(id string) {
 	s.Used = appendCapped(s.Used, id)
 	s.Enrolling = ""
 	s.Started = time.Time{}
+	s.Renewing = false
+	s.RenewalFailed = time.Time{}
 }
 
-// markFailed records the enrolling token as given up and clears Enrolling.
-func (s *State) markFailed() {
+// markFailed records the enrolling token as given up at now and clears
+// Enrolling.
+func (s *State) markFailed(now time.Time) {
+	if s.Renewing {
+		s.RenewalFailed = now
+	}
+	s.Renewing = false
 	if s.Enrolling != "" {
 		s.Failed = appendCapped(s.Failed, s.Enrolling)
 	}
@@ -140,7 +152,7 @@ func (v volume) hasBackup() (bool, error) {
 // sweep removes what an agent stopped half way left: temporary files, and a
 // move aside that was not committed, whose files go back.
 func (v volume) sweep() error {
-	for _, pattern := range []string{"." + layout.StateFile + ".*", "." + layout.TokenFile + ".*", "." + layout.StatusFile + ".*", "." + layout.SiteIdentityFile + ".*"} {
+	for _, pattern := range []string{"." + layout.StateFile + ".*", "." + layout.TokenFile + ".*", "." + layout.StatusFile + ".*", "." + layout.RenewalFile + ".*", "." + layout.SiteIdentityFile + ".*"} {
 		matches, err := filepath.Glob(v.path(pattern))
 		if err != nil {
 			return err
@@ -195,6 +207,39 @@ func (v volume) moveAside() error {
 		return err
 	}
 	if err := moveToBackup(v.config, layout.Reset); err != nil {
+		return err
+	}
+	return removeAll(v.path(layout.TokenFile))
+}
+
+// renewed are the files a renewal replaces: the configuration, the server's
+// JWT and seed, and what Machine Room makes from them.
+var renewed = []string{layout.ConfigFile, layout.JWTFile, layout.SeedFile, layout.CredsFile, layout.CAFile, layout.CertFile, layout.KeyFile, layout.FactsFile}
+
+// setAsideToRenew moves what a renewal replaces to the backup directory, and
+// removes the provisioning token. The site keeps its NATS key, its name, its
+// autonomous agents and its data, which the backup's identity needs too: the
+// key and the name are copied there, so the backup is whole whatever becomes
+// of the originals. Machine Room then finds no configuration, and enrolls as
+// it did first.
+func (v volume) setAsideToRenew() error {
+	partial := v.path(partialName)
+	if err := os.MkdirAll(partial, 0o700); err != nil {
+		return err
+	}
+	for _, name := range []string{layout.NKeyFile, layout.SiteIdentityFile} {
+		b, err := os.ReadFile(v.path(name))
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if err := writeFileAtomic(filepath.Join(partial, name), b); err != nil {
+			return err
+		}
+	}
+	if err := moveToBackup(v.config, renewed); err != nil {
 		return err
 	}
 	return removeAll(v.path(layout.TokenFile))

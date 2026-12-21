@@ -186,8 +186,8 @@ var remedies = map[Reason]string{
 	NotPlaced:                "issue a new provisioning token in the Holos console for the project's placement on this cluster and apply the Secret its install URL serves, so the site enrolls again",
 	SubmitFailed:             "check the agent's volume and its log (kubectl logs statefulset/holos-agent)",
 	PublishRuleInvalid:       "fix publishRule of the HolosAgent: it must be a CEL expression that evaluates to a bool",
-	IdentityExpiring:         "this release does not renew the identity: before it expires, " + newToken,
-	RenewalFailed:            "read the agent's state in the Holos console, then " + newToken,
+	IdentityExpiring:         "",
+	RenewalFailed:            "none yet: the console sends another token within a day while the agent is connected; if it fails again, read the agent's log and its renewal in the Holos console, and before the identity expires, " + newToken,
 	IdentityExpired:          newToken,
 	IdentityUnreadable:       "check the agent's volume and its log (kubectl logs statefulset/holos-agent); if it persists, " + newToken,
 }

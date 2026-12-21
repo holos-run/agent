@@ -31,8 +31,9 @@ runs on are turned off.
 This release enrolls the site from a provisioning Secret, replicates to
 the uplink, as Machine Room does, reports the namespace's previews to the
 console, as [Usage reports](#usage-reports) says, and writes its conditions
-to the ConfigMap `holos-agent-status`. It does not renew its identity or
-apply the publish rule yet. Later releases add each of those.
+to the ConfigMap `holos-agent-status`. It renews its identity, as
+[Renewal](#renewal) says. It does not apply the publish rule yet. A later
+release adds that.
 
 ## What it may reach
 
@@ -237,6 +238,32 @@ An expired token does not move an identity aside.
 The agent sets the `Enrolled` condition at each step, and
 [Conditions](#conditions) says what each of its reasons means.
 
+### Renewal
+
+The site's identity lasts 90 days, and nothing in Choria renews it. The
+console does, from 30 days before its end, while the agent is connected:
+
+1. The agent reports the date as the fact `identity_expire_time`.
+2. The console writes a renewal token to the site's bucket, at
+   `holos.console.agents.<agent>.renewal`. The agent reads the key each
+   minute. It takes a token only for the identity it runs, and tries each
+   token once.
+3. The agent sets aside the configuration, the server's JWT and seed and the
+   NATS credentials, and starts again to enroll with the token. The site
+   keeps its NATS key, its name and Machine Room's data, so the console
+   answers with the same agent, and its usage history goes on.
+4. If the uplink has not accepted the new identity in 15 minutes, or by the
+   token's expiry if sooner, the agent puts back what it set aside and runs
+   it. `IdentityValid` says `RenewalFailed`. The console goes by the date the
+   agent reports, so it writes another token.
+
+An agent that was off for longer than its identity lasts gets no token
+through its bucket. Its project's owner renews it by hand: ask Claude to
+renew the agent, or call `CreateProvisioningToken` with `renew_agent`, and
+apply the install URL to the agent's namespace while it runs. The agent sees
+the Secret within seconds and restarts by itself, as the same agent. If its
+volume is gone, so is its key: it needs a token that enrolls a new agent.
+
 ### Site identity
 
 Choria names a site by its host name unless its configuration names one, and
@@ -427,12 +454,17 @@ misses reconnects the log leaves out. They are absent before then.
 | `Reporting` | `False` | `PublishRuleInvalid` | The `publishRule` is not a CEL expression the agent can apply. A later release applies it. | Fix `publishRule`. |
 | `IdentityValid` | `Unknown` | `NotEnrolled` | The site has no identity yet. | |
 | `IdentityValid` | `True` | `Valid` | The site's identity is valid for more than 30 days, or does not expire. | |
-| `IdentityValid` | `True` | `IdentityExpiring` | The site's identity expires within 30 days. This release does not renew it. | Before it expires, issue a new token and apply its Secret. |
-| `IdentityValid` | `False` | `IdentityExpired` | The site's identity expired: the earliest of its server JWT's, that JWT's issuer's, and its NATS user JWT's expiry. | Issue a new token and apply its Secret. |
+| `IdentityValid` | `True` | `IdentityExpiring` | The site's identity expires within 30 days. The console renews it: see [Renewal](#renewal). | |
+| `IdentityValid` | `False` | `IdentityExpired` | The site's identity expired: the earliest of its server JWT's, that JWT's issuer's, and its NATS user JWT's expiry. | As the project's owner, renew the agent, as [Renewal](#renewal) says, or issue a new token, which makes a new agent. |
 | `IdentityValid` | `Unknown` | `IdentityUnreadable` | The agent could not read the site's identity. | Check the agent's volume and its log; if it persists, issue a new token and apply its Secret. |
-| `IdentityValid` | `False` | `RenewalFailed` | The agent could not renew the identity. A later release renews. | Read the agent's state in the console, then issue a new token. |
+| `IdentityValid` | `True` | `RenewalFailed` | The last renewal failed, and the site runs on the identity it had. The console sends another token within a day while the agent is connected. | None yet. If it fails again, read the agent's log and its renewal in the console, and before the identity expires, issue a new token. |
 
 ## Upgrade notes
+
+From v0.12.0: v0.13.0 is the first release that renews its identity. An
+agent of an earlier release stops when its identity expires, 90 days after
+it enrolled. `RenewalFailed` of `IdentityValid` is `True` now, since the site
+still runs on the identity it had.
 
 From v0.5.0: v0.6.0 is the first release that reports usage. On a
 cluster whose `admin` does not read Stacks, apply `holos-agent-stacks-rbac.yaml`, or the agent reports 0

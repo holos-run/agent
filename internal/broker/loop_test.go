@@ -449,6 +449,7 @@ func TestKindOf(t *testing.T) {
 		"holos.console.owners.checkout":                           KindOwners,
 		"holos.console.delegations.checkout.example_com.Widget.w": KindDelegation,
 		"holos.console.broker.update":                             KindEmergencyUpdate,
+		"holos.console.broker.renewal":                            KindRenewal,
 		"holos.console.broker.update.x":                           KindOther,
 		"machines":                                                KindOther,
 	} {

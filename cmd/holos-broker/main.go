@@ -58,6 +58,7 @@ import (
 	"github.com/holos-run/agent/internal/enroll"
 	"github.com/holos-run/agent/internal/facts"
 	"github.com/holos-run/agent/internal/layout"
+	"github.com/holos-run/agent/internal/renew"
 	"github.com/holos-run/agent/internal/site"
 	"github.com/holos-run/agent/internal/siteid"
 	"github.com/holos-run/agent/internal/status"
@@ -201,11 +202,18 @@ func run() error {
 	opts.ReadyFunc = site.Ready(conditions)
 	// The loop over the bucket runs beside the enrolled site's server,
 	// with the handlers of claims and owner changes where the cluster's
-	// values are set, and that of the emergency update always. Any other
+	// values are set, and those of the emergency update and of the renewal
+	// of the broker's identity always. Any other
 	// record goes to broker.ReportUnknown.
+	// The broker's loop reads the bucket already, so it hands the renewal of
+	// the broker's identity to a Taker.
+	taker := &renew.Taker{ConfigDir: configDir, Log: log.WithField("component", "holos_renewal")}
+	own := []broker.Route{updater.Route(), {Prefix: broker.RenewalKey, Handler: broker.HandlerFunc(func(_ context.Context, r broker.Record) error {
+		return taker.Take(r.Value)
+	})}}
 	bopts := broker.Options{
 		Conditions: conditions,
-		Routes:     func(*broker.Reporter) []broker.Route { return []broker.Route{updater.Route()} },
+		Routes:     func(*broker.Reporter) []broker.Route { return own },
 	}
 	h, err := handlers(os.Getenv, client, dyn, sf.Namespace, configDir, log)
 	if err != nil {
@@ -216,7 +224,7 @@ func run() error {
 	} else {
 		bopts.Routes = func(r *broker.Reporter) []broker.Route {
 			h.Reporter = r
-			return append(h.Routes(), updater.Route())
+			return append(h.Routes(), own...)
 		}
 		bopts.Start = func(ctx context.Context, _ *broker.Reporter) { h.Run(ctx) }
 	}

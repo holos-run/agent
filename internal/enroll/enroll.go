@@ -54,9 +54,18 @@
 // of the data directory. Only the last identity the uplink confirmed is
 // kept there.
 //
-// A renewal token, which keeps the site's key, is a later change: it would
-// be a Token whose kind tells Prepare to write provisioning.jwt without
-// moving the identity aside.
+// # Renewal
+//
+// The site's identity expires, and the console renews it before: it writes a
+// renewal token to the site's bucket, which package renew keeps in
+// renewal.jwt with Offer. An owner may also apply one as the Secret, for a
+// site that was off past its expiry. Prepare enrolls with it as with a new
+// token, but sets aside only what a renewal replaces: the site keeps its NATS
+// key and its name, so the console answers with the same agent or broker, and
+// its data. If the uplink has not accepted the new identity in time, the one
+// set aside is put back, as for any enrollment, IdentityValid says
+// RenewalFailed, and the console, which still sees the old expiry, writes
+// another token.
 package enroll
 
 import (
@@ -185,19 +194,24 @@ func (e *Enroller) prepare(ctx context.Context) (bool, error) {
 		if err := removeAll(v.path(layout.ConfigFile)); err != nil {
 			return false, err
 		}
-		st.markFailed()
+		renewing := st.Renewing
+		st.markFailed(e.now())
 		if err := v.writeState(st); err != nil {
 			return false, err
 		}
 		if err := v.restore(); err != nil {
 			return false, fmt.Errorf("put the previous identity back: %w", err)
 		}
-		e.report(status.False, status.ProvisioningFailed,
-			fmt.Sprintf("enrollment with token %s did not finish in time; put back the identity the site had before", orNone(id)))
+		if renewing {
+			e.Log.Warnf("Renewal with token %s did not finish in time; put back the identity the site had before", orNone(id))
+		} else {
+			e.report(status.False, status.ProvisioningFailed,
+				fmt.Sprintf("enrollment with token %s did not finish in time; put back the identity the site had before", orNone(id)))
+		}
 		identity, backup = true, false
 	}
 
-	tok, tokErr := e.getToken(ctx)
+	tok, tokErr := e.nextToken(ctx, st)
 	apiErr := tokErr != nil && !errors.Is(tokErr, errInvalidToken)
 
 	if identity {
@@ -238,9 +252,15 @@ func (e *Enroller) prepare(ctx context.Context) (bool, error) {
 			e.reportIdentity(st)
 			return true, nil
 		}
-		e.Log.Infof("The Secret %s holds token %s, which the site has not used: enrolling again with it", e.secretName(), tok.ID)
 		// Only an identity the uplink confirmed is worth keeping.
-		return e.enroll(ctx, st, tok, !backup && st.Enrolling == "")
+		keep := !backup && st.Enrolling == ""
+		if tok.Renewal && !keep {
+			// There is no confirmed identity to renew.
+			e.reportIdentity(st)
+			return true, nil
+		}
+		e.Log.Infof("%s holds token %s, which the site has not used: enrolling again with it", e.source(tok), tok.ID)
+		return e.enroll(ctx, st, tok, keep)
 	}
 
 	switch {
@@ -257,6 +277,10 @@ func (e *Enroller) prepare(ctx context.Context) (bool, error) {
 	case st.IsSpent(tok.ID):
 		e.report(status.False, status.ProvisioningTokenInvalid,
 			fmt.Sprintf("the site enrolled, or gave up enrolling, with token %s already, and a token is tried once", tok.ID))
+		return false, nil
+	case tok.Renewal && tok.ID != st.Enrolling:
+		e.report(status.False, status.ProvisioningTokenInvalid,
+			fmt.Sprintf("token %s renews a site, and this one has no identity to renew: its volume is new, or lost its NATS key", tok.ID))
 		return false, nil
 	case tok.Expired(e.now()) && tok.ID == st.Enrolling:
 		e.report(status.False, status.ProvisioningFailed,
@@ -282,15 +306,22 @@ func (e *Enroller) enroll(ctx context.Context, st State, tok *Token, keep bool) 
 
 	v := e.vol()
 	if tok.ID != st.Enrolling {
-		if keep {
+		switch {
+		case keep && tok.Renewal:
+			if err := v.setAsideToRenew(); err != nil {
+				return false, fmt.Errorf("set aside the identity to renew: %w", err)
+			}
+		case keep:
 			if err := v.moveAside(); err != nil {
 				return false, fmt.Errorf("move the site's identity aside: %w", err)
 			}
-		} else if err := v.discard(); err != nil {
-			return false, fmt.Errorf("discard what an earlier enrollment left: %w", err)
+		default:
+			if err := v.discard(); err != nil {
+				return false, fmt.Errorf("discard what an earlier enrollment left: %w", err)
+			}
 		}
 		e.notEnrolled()
-		st.Enrolling, st.Started = tok.ID, e.now()
+		st.Enrolling, st.Started, st.Renewing = tok.ID, e.now(), tok.Renewal
 		if err := v.writeState(st); err != nil {
 			return false, err
 		}
@@ -375,7 +406,7 @@ func (e *Enroller) supervise(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	tok, tokErr := e.getToken(ctx)
+	tok, tokErr := e.nextToken(ctx, st)
 	switch {
 	case tokErr != nil && !errors.Is(tokErr, errInvalidToken):
 		e.Log.Warnf("Could not read the provisioning Secret, will try again: %v", tokErr)
@@ -385,6 +416,8 @@ func (e *Enroller) supervise(ctx context.Context) error {
 	case e.isNew(st, tok, tokErr) && tok.Expired(e.now()):
 		e.note(tok.SecretVersion, status.ProvisioningTokenExpired,
 			fmt.Sprintf("token %s in the Secret %s expired at %s; not enrolling with it", tok.ID, e.secretName(), stamp(tok.Expires)))
+	case e.isNew(st, tok, tokErr) && tok.Renewal && (st.Enrolling != "" || !identity):
+		// A renewal waits until the identity to renew is confirmed.
 	case e.isNew(st, tok, tokErr):
 		// A new token whose enroll address does not answer leaves the site
 		// as it is.
@@ -392,7 +425,7 @@ func (e *Enroller) supervise(ctx context.Context) error {
 			e.note(tok.SecretVersion, uplink.ReasonOf(err), fmt.Sprintf("not enrolling with token %s: %v", tok.ID, err))
 			return nil
 		}
-		e.Log.Infof("The Secret %s holds a new token %s: starting again to enroll with it", e.secretName(), tok.ID)
+		e.Log.Infof("%s holds a new token %s: starting again to enroll with it", e.source(tok), tok.ID)
 		return ErrRestart
 	}
 
@@ -424,7 +457,7 @@ func (e *Enroller) supervise(ctx context.Context) error {
 		return e.giveUp(st, "")
 	case st.Enrolling != "":
 		return e.giveUp(st, "enrollment did not finish in time")
-	case tok != nil && tokErr == nil && st.IsUsed(tok.ID) && identity:
+	case tok != nil && tokErr == nil && !tok.file && st.IsUsed(tok.ID) && identity:
 		e.Log.Infof("The Secret %s holds token %s, which the site used already: deleting the Secret", e.secretName(), tok.ID)
 		e.deleteSecret(ctx, tok)
 	}
@@ -525,6 +558,9 @@ func (e *Enroller) notEnrolled() {
 func (e *Enroller) checkIdentity() {
 	c := status.Condition{Type: status.IdentityValid}
 	exp, err := IdentityExpiry(e.ConfigDir)
+	// The state says whether the last renewal failed; a state that cannot be
+	// read is Supervise's to report.
+	st, _ := e.vol().readState()
 	if natsExp, err := NATSUserExpiry(e.ConfigDir); err == nil {
 		e.natsExpiry = natsExp
 	}
@@ -536,6 +572,9 @@ func (e *Enroller) checkIdentity() {
 		c.Status, c.Reason, c.Message = status.True, status.Valid, "the site's identity does not expire"
 	case !now.Before(exp):
 		c.Status, c.Reason, c.Message = status.False, status.IdentityExpired, "the site's identity expired at "+stamp(exp)
+	case !st.RenewalFailed.IsZero():
+		c.Status, c.Reason, c.Message = status.True, status.RenewalFailed,
+			fmt.Sprintf("the site's identity expires at %s, and its renewal at %s failed; the site runs on the identity it had", stamp(exp), stamp(st.RenewalFailed))
 	case exp.Sub(now) < status.ExpiringWithin:
 		c.Status, c.Reason, c.Message = status.True, status.IdentityExpiring, "the site's identity expires at "+stamp(exp)
 	default:
@@ -567,7 +606,11 @@ func (e *Enroller) giveUp(st State, why string) error {
 		return err
 	}
 	if why != "" {
-		e.report(status.False, status.ProvisioningFailed, fmt.Sprintf("token %s: %s", st.Enrolling, why))
+		if st.Renewing {
+			e.Log.Warnf("Renewal with token %s failed: %s", st.Enrolling, why)
+		} else {
+			e.report(status.False, status.ProvisioningFailed, fmt.Sprintf("token %s: %s", st.Enrolling, why))
+		}
 	}
 	e.Log.Info("Starting again to put back the identity the site had before")
 	return ErrRestart
@@ -583,8 +626,11 @@ func (e *Enroller) finish(ctx context.Context, st State, tok *Token) error {
 	if err := v.dropBackup(); err != nil {
 		return err
 	}
-	if tok != nil && tok.ID == id {
+	if tok != nil && tok.ID == id && !tok.file {
 		e.deleteSecret(ctx, tok)
+	}
+	if err := removeAll(v.path(layout.RenewalFile)); err != nil {
+		return err
 	}
 	if err := removeAll(v.path(layout.TokenFile)); err != nil {
 		return err
