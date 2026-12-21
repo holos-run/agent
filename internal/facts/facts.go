@@ -82,6 +82,13 @@ const AgentIDKey = "agent_id"
 // agent's id.
 const SiteIdentityKey = "site_identity"
 
+// IdentityExpireTimeKey is the fact of when the site's identity expires, in
+// RFC 3339 and UTC: the earliest of its server JWT's expiry, that JWT's
+// issuer's and its NATS user JWT's. It is read from the identity on the
+// volume each time, so it moves only when the site holds a new one. It is
+// absent until the site enrolled, and when the identity does not expire.
+const IdentityExpireTimeKey = "identity_expire_time"
+
 // DeliveryMode says how changes reach the site.
 type DeliveryMode string
 

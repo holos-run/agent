@@ -88,7 +88,7 @@ func brokerRemedies() map[status.Reason]string {
 		status.UplinkUnauthorized:       "read the broker token's state on the cluster's page in the Holos console, then " + newToken,
 		status.Revoked:                  "read the broker's state on the cluster's page in the Holos console: a Cluster Admin may have cancelled its token; only if the broker should still run, " + newToken,
 		status.ConnectionLimit:          "stop any other broker enrolled as this one: only one broker runs on a cluster",
-		status.IdentityExpiring:         "this release does not renew the identity: before it expires, " + newToken,
+		status.IdentityExpiring:         "this release does not renew the identity, and the broker stops when it expires: before then, " + newToken + "; the broker enrolls again by itself",
 		status.RenewalFailed:            "read the broker's state in the Holos console, then " + newToken,
 		status.IdentityExpired:          newToken,
 		status.IdentityUnreadable:       "check the broker's volume and its log (" + logs + "); if it persists, " + newToken,
