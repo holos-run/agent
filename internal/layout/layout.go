@@ -39,6 +39,9 @@ const (
 	UpdateFile = "emergency-update.json"
 	// StateFile is the agent's own record of enrollment.
 	StateFile = "enrollment.json"
+	// RenewalFile is the renewal token the console wrote for the site, which
+	// the agent enrolls again with.
+	RenewalFile = "renewal.jwt"
 	// StatusFile is the agent's status, as it writes it to the ConfigMap
 	// holos-agent-status, which the agent's facts read.
 	StatusFile = "status.json"

@@ -25,6 +25,9 @@ const (
 	// KindEmergencyUpdate is the emergency update directive,
 	// holos.console.broker.update.
 	KindEmergencyUpdate = "emergency-update"
+	// KindRenewal is the renewal of the broker's own identity,
+	// holos.console.broker.renewal.
+	KindRenewal = "renewal"
 	// KindOther is any other key.
 	KindOther = "other"
 )
@@ -37,6 +40,8 @@ const (
 	// EmergencyUpdateKey is a key, not a prefix: a route of it matches
 	// the one key, and any key that starts with it.
 	EmergencyUpdateKey = delegation.EmergencyUpdateKey
+	// RenewalKey is a key, as EmergencyUpdateKey is.
+	RenewalKey = delegation.BrokerRenewalKey
 )
 
 // KindOf returns the kind of the record at key.
@@ -50,6 +55,8 @@ func KindOf(key string) string {
 		return KindDelegation
 	case key == EmergencyUpdateKey:
 		return KindEmergencyUpdate
+	case key == RenewalKey:
+		return KindRenewal
 	}
 	return KindOther
 }
