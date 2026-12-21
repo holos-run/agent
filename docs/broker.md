@@ -31,9 +31,8 @@ and the cluster's claim policy, as
 cluster's values of them are set; the distribution's package sets them.
 `holos-broker.yaml` sets none, so a broker installed from it alone acts on
 no record. Every other record goes to the handler of unknown kinds, which
-says so in the broker's log and in its condition `Records`. Later releases
-add the handlers of adoption and the emergency update, and the rights each
-needs.
+says so in the broker's log and in its condition `Records`. A later release
+adds the handler of the emergency update, and the right it needs.
 
 ## Install
 
@@ -171,6 +170,48 @@ with KRO's own words when it cannot apply the root, such as for a
 namespace of the root's name that another made; and `READY` once KRO
 reports the root `ACTIVE` and `Ready`. It reports the `ClaimPolicy` on
 `holos.console.broker.claimpolicy` at its start and whenever it changes.
+
+## Adopting a namespace made by hand
+
+A person may have made a namespace of the project's name before the cluster
+had a broker. When an owner confirms in the console that the placement is
+handed to the broker, the console marks the claim's record as an adoption,
+in the claim `holos_adopt`. A plain claim never takes over a namespace.
+
+For such a claim, after the claim policy and before the root, the broker
+reads the namespace of the project's name. When none exists, or a root made
+it, there is nothing to adopt, and the claim goes on as any other. Otherwise
+it adopts the namespace only when all of these hold:
+
+1. The namespace is not being deleted, carries no `argocd.argoproj.io/tracking-id`
+   annotation, and is owned by no KRO instance; and admission admits the
+   broker's label, which the distribution refuses on a reserved name and on
+   what the platform keeps. The broker asks admission with a dry run.
+   Otherwise it reports `REFUSED`, `NAMESPACE_NOT_ADOPTABLE`, with what
+   failed.
+2. The namespace holds the marker: the ConfigMap `holos-project-adoption`
+   whose key `placement` is `projects/{project}/placements/{cluster}`. Only a
+   person who may write in the namespace can make it. Otherwise it reports
+   `REFUSED`, `ADOPTION_PROOF_MISSING`, with the one `kubectl` command that
+   makes it. The owner runs it and confirms again.
+
+A refusal changes nothing on the cluster, and the broker does not hold it.
+
+The broker then sets the label `console.holos.run/adopt`, with the
+namespace's name, and creates the root as for any claim. The distribution's
+guards let KRO take over a namespace, and what is in it, only while it
+carries the label. When the cluster refuses the root, the broker takes the
+label off again.
+
+A project agent a person installed keeps its site identity: the `HolosAgent`
+the broker writes takes over the agent's objects, and the broker does not
+seed an agent that reports `Enrolled`. From then on the namespace is a
+root's like any other, and a release deletes it, with everything in it,
+after the hold.
+
+The broker needs, on the cluster, get and patch on Namespaces, and get on
+the ConfigMap `holos-project-adoption` by its name. The distribution's
+package grants them.
 
 ## Releases and the hold
 
