@@ -211,6 +211,21 @@ func (h *Handlers) claim(ctx context.Context, project string, cr *consolev1.Clai
 		}
 	}
 
+	marked := false
+	if c.Adopt {
+		var ref *Refusal
+		if marked, ref, err = h.adopt(ctx, project, c.Placement); err != nil {
+			return err
+		}
+		if ref != nil {
+			// Not held, as a refusal by the policy: once the marker is
+			// there, the owner confirms again and the claim passes.
+			p.Refused, p.Message = ref.Reason, ref.Message
+			h.Log.Infof("Refused the claim of project %s by %s: %s", project, c.Email, ref.Message)
+			return h.reportHeld(ctx, project, p)
+		}
+	}
+
 	res := h.createRoot(ctx, c, fwEnv.GetRecord(), instance)
 	switch res.State {
 	case delegationv1.Answer_STATE_APPLIED:
@@ -222,6 +237,9 @@ func (h *Handlers) claim(ctx context.Context, project string, cr *consolev1.Clai
 		}
 		p.Message = fmt.Sprintf("the cluster refused the root of project %s (%s): %s", project, res.GetReason(), res.GetMessage())
 		h.Log.Infof("Refused the claim of project %s by %s: %s", project, c.Email, p.Message)
+		if marked {
+			h.unmark(ctx, project)
+		}
 	default:
 		// The cluster did not answer: the loop tries the claim again.
 		return fmt.Errorf("create the root of project %s: %s: %s", project, res.GetReason(), res.GetMessage())
