@@ -355,7 +355,9 @@ back.
 
 **If the emergency image does not start**, the broker cannot move itself
 back. A platform engineer sets the image to the pin, which also takes the
-field from the broker's manager, so Argo CD keeps it from then on:
+field from the broker's manager, so Argo CD keeps it from then on. The
+broker does not apply the same update again, though the directive still
+stands in its bucket; it reports it as refused:
 
 ```bash
 kubectl -n holos-broker set image statefulset/holos-broker "broker=$(kubectl -n holos-broker get statefulset holos-broker -o jsonpath='{.metadata.annotations.console\.holos\.run/broker-image}')"

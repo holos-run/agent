@@ -353,6 +353,24 @@ func TestUpdaterAgainstAPIServer(t *testing.T) {
 		if f := UpdateFacts(w.dir); f[UpdateIDFact] != nil {
 			t.Errorf("the facts still name a running update: %v", f)
 		}
+		// The directive still stands in the bucket. The broker does not
+		// apply it again, however often it reads it.
+		for range 2 {
+			w.handle(w.updater("v0.11.0"), directive(t, key, 1, "v0.11.1", tomorrow, "v0.11.0"))
+			w.want("a replay", updateImage("v0.11.0"), status.True, EmergencyUpdateRefused, "", updateID(1), UpdateRefused)
+		}
+		// Another update is another matter.
+		w.handle(w.updater("v0.11.0"), directive(t, key, 2, "v0.11.2", tomorrow, "v0.11.0", "v0.11.1"))
+		w.want("the next update", updateImage("v0.11.2"), status.False, EmergencyUpdateInEffect, updateID(2), updateID(2), UpdateRunning)
+	})
+
+	run("an update whose change never landed is applied", "v0.11.0", func(w *updateWorld) {
+		u := w.updater("v0.11.0")
+		if err := u.write(updateFile{Running: &runningUpdate{UpdateID: updateID(1), Image: updateImage("v0.11.1"), Version: "v0.11.1"}}); err != nil {
+			t.Fatal(err)
+		}
+		w.handle(u, directive(t, key, 1, "v0.11.1", tomorrow, "v0.11.0"))
+		w.want("the update", updateImage("v0.11.1"), status.False, EmergencyUpdateInEffect, updateID(1), updateID(1), UpdateRunning)
 	})
 
 	for _, tc := range []struct {

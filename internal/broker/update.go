@@ -157,6 +157,16 @@ type updateFile struct {
 	Running *runningUpdate `json:"running,omitempty"`
 	// Seen is the last update the broker read, and what it did with it.
 	Seen *seenUpdate `json:"seen,omitempty"`
+	// Undone is the update_id of an update that was in effect until someone
+	// on the cluster set another image. The broker does not apply it again.
+	Undone string `json:"undone,omitempty"`
+}
+
+// undone reports whether the update id was in effect, and someone set
+// another image since. A patch that never landed is not one: the broker says
+// running only after it.
+func (f *updateFile) undone(id string) bool {
+	return f.Undone == id || (f.Seen != nil && f.Seen.UpdateID == id && f.Seen.State == UpdateRunning)
 }
 
 type runningUpdate struct {
@@ -272,6 +282,11 @@ func (u *Updater) Handle(ctx context.Context, r Record) error {
 		return u.answer(ctx, f, sts, id, UpdateRefused, fmt.Sprintf("the StatefulSet %s carries no annotations %s and %s, which say what git pins, so the broker could not move back", Name, PinnedVersionAnnotation, PinnedImageAnnotation))
 	case !slices.Contains(up.GetReplacesVersions(), pinVersion) && (f.Running == nil || !slices.Contains(f.Running.Replaces, pinVersion)):
 		return u.answer(ctx, f, sts, id, UpdateNotNeeded, fmt.Sprintf("git pins %s, which it does not replace", pinVersion))
+	case f.undone(id):
+		// The directive stands in the bucket, so a broker an admin moved
+		// back, from an image that does not start, reads it again.
+		f.Undone, f.Running = id, nil
+		return u.answer(ctx, f, sts, id, UpdateRefused, "it was in effect, and someone on the cluster set another image since; the broker does not apply it again")
 	case brokerupdate.Expired(up, u.now()):
 		return u.answer(ctx, f, sts, id, UpdateRefused, "it expired at "+up.GetExpireTime().AsTime().UTC().Format(time.RFC3339))
 	}
