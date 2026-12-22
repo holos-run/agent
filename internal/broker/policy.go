@@ -146,5 +146,8 @@ func (p ClaimPolicy) Proto() *consolev1.ClaimPolicy {
 		// What the broker gives people beside owners. The console signs a
 		// project's editors and viewers for such a broker alone.
 		ProjectRoles: []consolev1.ProjectRole{consolev1.ProjectRole_PROJECT_ROLE_EDITOR, consolev1.ProjectRole_PROJECT_ROLE_VIEWER},
+		// The console signs a project's name and description for a broker
+		// that says so alone, since an older one refuses the claims.
+		ProjectDetails: true,
 	}
 }

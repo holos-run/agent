@@ -44,6 +44,14 @@ const (
 	PendingMembersField = "pendingMembers"
 )
 
+// The spec fields of a root that hold the project's name and description,
+// which the broker writes from an owner change too, and KRO copies to the
+// annotations of the project's namespace.
+const (
+	DisplayNameField = "displayName"
+	DescriptionField = "description"
+)
+
 // The states KRO writes to an instance's status.state, and the condition it
 // is ready by.
 const (
@@ -79,6 +87,16 @@ func rootMembers(u *unstructured.Unstructured) (delegation.Members, int64, error
 		}
 	}
 	return m, rev, nil
+}
+
+// rootDetails returns the project's name and description a root holds.
+func rootDetails(u *unstructured.Unstructured) (name, desc string, err error) {
+	for field, v := range map[string]*string{DisplayNameField: &name, DescriptionField: &desc} {
+		if *v, _, err = unstructured.NestedString(u.Object, "spec", field); err != nil {
+			return "", "", fmt.Errorf("spec.%s of %s %s: %w", field, RootKind, u.GetName(), err)
+		}
+	}
+	return name, desc, nil
 }
 
 // pendingMembers returns the people of the root with no account in the

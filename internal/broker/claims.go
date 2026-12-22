@@ -395,6 +395,9 @@ func (h *Handlers) HandleOwners(ctx context.Context, r Record) error {
 	case err != nil:
 		return err
 	case !apply:
+		if err := h.fillDetails(ctx, c, root); err != nil {
+			return err
+		}
 		return h.answer(c, delegationv1.Answer_STATE_APPLIED, 0, wordsOwnersHeld)
 	}
 
@@ -402,33 +405,97 @@ func (h *Handlers) HandleOwners(ctx context.Context, r Record) error {
 	if len(members.Owners) > 0 {
 		first = members.Owners[0]
 	}
-	patch, err := json.Marshal(map[string]any{
-		// The resourceVersion makes the patch fail, and the loop try again,
-		// if the root changed since the broker read its revision.
-		"metadata": map[string]any{"resourceVersion": root.GetResourceVersion()},
-		"spec": map[string]any{
-			OwnersField:         firstOwnerFirst(c.Owners, first),
-			EditorsField:        orNull(c.Editors),
-			ViewersField:        orNull(c.Viewers),
-			OwnersRevisionField: c.OwnersGeneration,
-		},
-	})
-	if err != nil {
-		return err
+	spec := map[string]any{
+		OwnersField:         firstOwnerFirst(c.Owners, first),
+		EditorsField:        orNull(c.Editors),
+		ViewersField:        orNull(c.Viewers),
+		OwnersRevisionField: c.OwnersGeneration,
+		DisplayNameField:    textOrNull(c.DisplayName),
+		DescriptionField:    textOrNull(c.Description),
 	}
-	// Strict, so that a root definition from before the editors and viewers
-	// refuses a change that lists some, and the API server does not drop
-	// them in silence.
-	_, err = roots.Patch(ctx, project, types.MergePatchType, patch, metav1.PatchOptions{FieldManager: Name, FieldValidation: metav1.FieldValidationStrict})
+	err = h.patchRoot(ctx, root, spec)
+	if refusedByCluster(err) && (c.DisplayName != "" || c.Description != "") {
+		// Who may use the project never waits for its name or description,
+		// such as on a root definition from before them.
+		detail := err
+		delete(spec, DisplayNameField)
+		delete(spec, DescriptionField)
+		if err = h.patchRoot(ctx, root, spec); err == nil {
+			h.Log.Warnf("The cluster refused the name and description of project %s, so its root keeps the ones it had: %v", project, detail)
+		}
+	}
 	switch {
 	case err == nil:
-	case apierrors.IsForbidden(err), apierrors.IsInvalid(err), apierrors.IsBadRequest(err):
+	case refusedByCluster(err):
 		return h.refuseRecord(c, delegationv1.Answer_REASON_ADMISSION_REFUSED, wordsOwnersRefused, err.Error())
 	default:
 		return fmt.Errorf("change the owners of the root of project %s: %w", project, err)
 	}
 	h.Log.Infof("Applied owner change %d to the root of project %s: owners %q, editors %q, viewers %q", c.OwnersGeneration, project, c.Owners, c.Editors, c.Viewers)
 	return h.answer(c, delegationv1.Answer_STATE_APPLIED, 0, wordsOwnersHeld)
+}
+
+// fillDetails sets the project's name and description on a root that holds
+// the owner change c already and lacks them, such as one whose definition
+// had no fields for them when the change applied. The console raises the
+// counter with each change of either, so at one counter there is one name and
+// one description. A record that carries neither fills nothing: the console
+// signs such a one for a broker that did not take them yet. A refusal by the
+// cluster holds nothing back, and is logged alone.
+func (h *Handlers) fillDetails(ctx context.Context, c delegation.Claims, root *unstructured.Unstructured) error {
+	if c.DisplayName == "" && c.Description == "" {
+		return nil
+	}
+	name, desc, err := rootDetails(root)
+	if err != nil {
+		return err
+	}
+	if name == c.DisplayName && desc == c.Description {
+		return nil
+	}
+	err = h.patchRoot(ctx, root, map[string]any{
+		DisplayNameField: textOrNull(c.DisplayName),
+		DescriptionField: textOrNull(c.Description),
+	})
+	if refusedByCluster(err) {
+		h.Log.Warnf("The cluster refused the name and description of project %s: %v", c.Project, err)
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("set the name and description of the root of project %s: %w", c.Project, err)
+	}
+	h.Log.Infof("Set the name and description of the root of project %s", c.Project)
+	return nil
+}
+
+// patchRoot merges spec into the root's. The resourceVersion makes the patch
+// fail, and the loop try again, if the root changed since the broker read it.
+// The patch is strict, so that a root definition from before a field refuses
+// it, and the API server does not drop it in silence.
+func (h *Handlers) patchRoot(ctx context.Context, root *unstructured.Unstructured, spec map[string]any) error {
+	patch, err := json.Marshal(map[string]any{
+		"metadata": map[string]any{"resourceVersion": root.GetResourceVersion()},
+		"spec":     spec,
+	})
+	if err != nil {
+		return err
+	}
+	_, err = h.Dynamic.Resource(RootResourceVersion).Patch(ctx, root.GetName(), types.MergePatchType, patch, metav1.PatchOptions{FieldManager: Name, FieldValidation: metav1.FieldValidationStrict})
+	return err
+}
+
+// refusedByCluster reports whether the API server or its admission refused a
+// write, which trying again does not change.
+func refusedByCluster(err error) bool {
+	return apierrors.IsForbidden(err) || apierrors.IsInvalid(err) || apierrors.IsBadRequest(err)
+}
+
+// textOrNull is s, or the null that removes a field in a merge patch.
+func textOrNull(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
 }
 
 // orNull returns list, or, for an empty one, the null that removes the
