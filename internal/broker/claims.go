@@ -87,6 +87,9 @@ type Handlers struct {
 	// message and pending members, so a report is sent once for each change and again
 	// after each start.
 	sent map[string]sentReport
+	// failing is what KRO last said of each project's root it could not
+	// apply, so the log has it once for each change.
+	failing map[string]string
 }
 
 // sentReport is the last report sent of a project.
@@ -132,20 +135,20 @@ func (h *Handlers) claim(ctx context.Context, project string, cr *consolev1.Clai
 		return h.drop(cr.GetRecord(), delegation.PurposeClaim, err, "the claim of project "+project)
 	}
 	if c.Project != project {
-		return h.refuseRecord(c, delegationv1.Answer_REASON_OBJECT_MISMATCH,
+		return h.refuseRecord(c, delegationv1.Answer_REASON_OBJECT_MISMATCH, wordsOtherKey,
 			fmt.Sprintf("the claim is for project %s, and sits at the key of project %s", c.Project, project))
 	}
 	if id := h.clusterID(); id != "" && c.Placement != id {
-		return h.refuseRecord(c, delegationv1.Answer_REASON_OBJECT_MISMATCH,
+		return h.refuseRecord(c, delegationv1.Answer_REASON_OBJECT_MISMATCH, wordsOtherPlacement,
 			fmt.Sprintf("the claim is for placement %s, and this cluster is %s", c.Placement, id))
 	}
 	fwEnv := cr.GetFirstWrite()
 	fw, err := h.verify(fwEnv.GetRecord(), delegation.PurposeFirstWrite)
 	if err != nil {
-		return h.refuseRecord(c, delegation.Reason(err), "the claim's first write does not verify: "+err.Error())
+		return h.refuseRecord(c, delegation.Reason(err), wordsFirstWrite, "the claim's first write does not verify: "+err.Error())
 	}
 	if err := checkFirstWrite(c, fw, fwEnv.GetInstance().AsMap()); err != nil {
-		return h.refuseRecord(c, delegation.Reason(err), "the claim's first write: "+err.Error())
+		return h.refuseRecord(c, delegation.Reason(err), wordsFirstWrite, "the claim's first write: "+err.Error())
 	}
 	// The signature covers the instance's group, kind, namespace and name
 	// alone, so the broker presents a root it makes from the signed claims,
@@ -165,7 +168,7 @@ func (h *Handlers) claim(ctx context.Context, project string, cr *consolev1.Clai
 	apply, err := c.CheckPlacementChange(heldGen, heldPurpose)
 	switch {
 	case errors.Is(err, delegation.ErrCounterStale):
-		return h.refuseRecord(c, delegationv1.Answer_REASON_COUNTER_STALE, err.Error())
+		return h.refuseRecord(c, delegationv1.Answer_REASON_COUNTER_STALE, wordsStale, err.Error())
 	case err != nil:
 		return err
 	case !apply:
@@ -191,9 +194,7 @@ func (h *Handlers) claim(ctx context.Context, project string, cr *consolev1.Clai
 		// again every few minutes, and the broker checks it again each
 		// time, so a claim refused while the policy was missing, or a cap
 		// was reached, passes once the policy allows it.
-		p.Refused, p.Message = ref.Reason, ref.Message
-		h.Log.Infof("Refused the claim of project %s by %s: %s", project, c.Email, ref.Message)
-		return h.reportHeld(ctx, project, p)
+		return h.reportRefusal(project, p, ref)
 	}
 
 	if held.HoldsRoot() {
@@ -220,9 +221,7 @@ func (h *Handlers) claim(ctx context.Context, project string, cr *consolev1.Clai
 		if ref != nil {
 			// Not held, as a refusal by the policy: once the marker is
 			// there, the owner confirms again and the claim passes.
-			p.Refused, p.Message = ref.Reason, ref.Message
-			h.Log.Infof("Refused the claim of project %s by %s: %s", project, c.Email, ref.Message)
-			return h.reportHeld(ctx, project, p)
+			return h.reportRefusal(project, p, ref)
 		}
 	}
 
@@ -357,11 +356,11 @@ func (h *Handlers) HandleOwners(ctx context.Context, r Record) error {
 		return h.drop(env.GetRecord(), delegation.PurposeOwnerChange, err, "the owner change of project "+project)
 	}
 	if c.Project != project {
-		return h.refuseRecord(c, delegationv1.Answer_REASON_OBJECT_MISMATCH,
+		return h.refuseRecord(c, delegationv1.Answer_REASON_OBJECT_MISMATCH, wordsOtherKey,
 			fmt.Sprintf("the owner change is for project %s, and sits at the key of project %s", c.Project, project))
 	}
 	if err := delegation.CheckEnvelope(c, env.GetInstance().AsMap()); err != nil {
-		return h.refuseRecord(c, delegation.Reason(err), err.Error())
+		return h.refuseRecord(c, delegation.Reason(err), wordsInstance, err.Error())
 	}
 
 	// The broker changes the owners only of a root it made for a claim it
@@ -392,11 +391,11 @@ func (h *Handlers) HandleOwners(ctx context.Context, r Record) error {
 	apply, err := c.CheckOwnerChange(rev, members)
 	switch {
 	case errors.Is(err, delegation.ErrCounterStale):
-		return h.refuseRecord(c, delegationv1.Answer_REASON_COUNTER_STALE, err.Error())
+		return h.refuseRecord(c, delegationv1.Answer_REASON_COUNTER_STALE, wordsStale, err.Error())
 	case err != nil:
 		return err
 	case !apply:
-		return h.answer(c, delegationv1.Answer_STATE_APPLIED, 0, fmt.Sprintf("the root of project %s holds owner change %d already", project, rev))
+		return h.answer(c, delegationv1.Answer_STATE_APPLIED, 0, wordsOwnersHeld)
 	}
 
 	first := ""
@@ -424,12 +423,12 @@ func (h *Handlers) HandleOwners(ctx context.Context, r Record) error {
 	switch {
 	case err == nil:
 	case apierrors.IsForbidden(err), apierrors.IsInvalid(err), apierrors.IsBadRequest(err):
-		return h.refuseRecord(c, delegationv1.Answer_REASON_ADMISSION_REFUSED, err.Error())
+		return h.refuseRecord(c, delegationv1.Answer_REASON_ADMISSION_REFUSED, wordsOwnersRefused, err.Error())
 	default:
 		return fmt.Errorf("change the owners of the root of project %s: %w", project, err)
 	}
 	h.Log.Infof("Applied owner change %d to the root of project %s: owners %q, editors %q, viewers %q", c.OwnersGeneration, project, c.Owners, c.Editors, c.Viewers)
-	return h.answer(c, delegationv1.Answer_STATE_APPLIED, 0, fmt.Sprintf("the root of project %s holds owner change %d", project, c.OwnersGeneration))
+	return h.answer(c, delegationv1.Answer_STATE_APPLIED, 0, wordsOwnersHeld)
 }
 
 // orNull returns list, or, for an empty one, the null that removes the
@@ -475,7 +474,7 @@ func (h *Handlers) reportHeld(ctx context.Context, project string, p Placement) 
 		return nil
 	}
 	if p.Refused != consolev1.Placement_REASON_UNSPECIFIED {
-		return h.report(project, p, consolev1.Placement_STATE_REFUSED, p.Refused, p.Message, time.Time{}, nil)
+		return h.report(project, p, consolev1.Placement_STATE_REFUSED, p.Refused, rootRefusedWords(p.Refused), time.Time{}, nil)
 	}
 	root, err := h.Dynamic.Resource(RootResourceVersion).Get(ctx, project, metav1.GetOptions{})
 	switch {
@@ -484,8 +483,33 @@ func (h *Handlers) reportHeld(ctx context.Context, project string, p Placement) 
 	case err != nil:
 		return fmt.Errorf("read the root of project %s: %w", project, err)
 	}
-	state, reason, msg := rootState(root)
+	state, reason, msg, detail := rootState(root)
+	h.logFailing(project, detail)
 	return h.report(project, p, state, reason, placementMessage(p, state, msg), time.Time{}, pendingMembers(root))
+}
+
+// reportRefusal logs why the broker refuses the claim p, and reports it.
+// The broker does not hold such a refusal.
+func (h *Handlers) reportRefusal(project string, p Placement, ref *Refusal) error {
+	h.Log.Infof("Refused the claim of project %s by %s: %s", project, p.Person, ref.Detail)
+	return h.report(project, p, consolev1.Placement_STATE_REFUSED, ref.Reason, ref.Message, time.Time{}, nil)
+}
+
+// logFailing logs what KRO says of a project's root it could not apply,
+// once for each change. The report says only that KRO could not.
+func (h *Handlers) logFailing(project, detail string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.failing[project] == detail {
+		return
+	}
+	if h.failing == nil {
+		h.failing = map[string]string{}
+	}
+	h.failing[project] = detail
+	if detail != "" {
+		h.Log.Warnf("The root of project %s is not ready: %s", project, detail)
+	}
 }
 
 // report sends the placement's report unless it is the one sent last.
@@ -549,15 +573,16 @@ func (h *Handlers) drop(record string, purpose delegation.Purpose, err error, wh
 		RequestId: id,
 		State:     delegationv1.Answer_STATE_REFUSED,
 		Reason:    delegation.Reason(err),
-		Message:   "the broker dropped the record, which does not verify: " + err.Error(),
+		Message:   wordsDropped,
 		Purpose:   purpose.Proto(),
 	})
 }
 
-// refuseRecord answers a verified record the broker refuses.
-func (h *Handlers) refuseRecord(c delegation.Claims, reason delegationv1.Answer_Reason, msg string) error {
-	h.Log.Warnf("Refused the %s record %s of project %s: %s: %s", c.Purpose, c.RequestID, c.Project, reason, msg)
-	return h.answer(c, delegationv1.Answer_STATE_REFUSED, reason, msg)
+// refuseRecord answers a verified record the broker refuses with words, and
+// logs detail, which can quote the cluster.
+func (h *Handlers) refuseRecord(c delegation.Claims, reason delegationv1.Answer_Reason, words, detail string) error {
+	h.Log.Warnf("Refused the %s record %s of project %s: %s: %s", c.Purpose, c.RequestID, c.Project, reason, detail)
+	return h.answer(c, delegationv1.Answer_STATE_REFUSED, reason, words)
 }
 
 // answer answers a verified record.

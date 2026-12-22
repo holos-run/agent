@@ -5,6 +5,7 @@ package broker
 
 import (
 	"fmt"
+	"slices"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -82,8 +83,10 @@ func rootMembers(u *unstructured.Unstructured) (delegation.Members, int64, error
 
 // pendingMembers returns the people of the root with no account in the
 // platform's Keycloak yet, by email, sorted. They hold nothing back: each
-// joins their group once they have an account. A nil root, and one of a
-// definition that does not say, has none.
+// joins their group once they have an account. Only a person the root's
+// spec lists counts, whom the console named, so nothing else written to the
+// status leaves the cluster. A nil root, and one of a definition that does
+// not say, has none.
 func pendingMembers(u *unstructured.Unstructured) []string {
 	if u == nil {
 		return nil
@@ -92,20 +95,33 @@ func pendingMembers(u *unstructured.Unstructured) []string {
 	if err != nil || len(list) == 0 {
 		return nil
 	}
-	return delegation.SortOwners(list)
+	m, _, err := rootMembers(u)
+	if err != nil {
+		return nil
+	}
+	known := delegation.SortOwners(slices.Concat(m.Owners, m.Editors, m.Viewers))
+	var pending []string
+	for _, p := range delegation.SortOwners(list) {
+		if _, ok := slices.BinarySearch(known, p); ok {
+			pending = append(pending, p)
+		}
+	}
+	return pending
 }
 
 // rootState is the state, reason and message of a claimed placement, from
 // its root: READY once KRO made everything the root holds, and
-// PENDING_BROKER with ROOT_NOT_READY until then, with KRO's own words when
-// it could not apply the root, such as for a namespace of the root's name
-// that another made. A nil root is one the broker does not see yet.
-func rootState(u *unstructured.Unstructured) (consolev1.Placement_State, consolev1.Placement_Reason, string) {
-	notReady := func(msg string) (consolev1.Placement_State, consolev1.Placement_Reason, string) {
-		return consolev1.Placement_STATE_PENDING_BROKER, consolev1.Placement_REASON_ROOT_NOT_READY, msg
+// PENDING_BROKER with ROOT_NOT_READY until then. A nil root is one the
+// broker does not see yet. detail is what KRO itself says of a root it
+// could not apply, such as for a namespace of the root's name that another
+// made. It quotes the cluster, so it is for the broker's log and status
+// alone, and never for a report.
+func rootState(u *unstructured.Unstructured) (s consolev1.Placement_State, r consolev1.Placement_Reason, msg, detail string) {
+	notReady := func(msg, detail string) (consolev1.Placement_State, consolev1.Placement_Reason, string, string) {
+		return consolev1.Placement_STATE_PENDING_BROKER, consolev1.Placement_REASON_ROOT_NOT_READY, msg, detail
 	}
 	if u == nil {
-		return notReady("the broker created the project's root and does not see it yet")
+		return notReady(wordsRootUnseen, "")
 	}
 	state, _, _ := unstructured.NestedString(u.Object, "status", "state")
 	conds, _, _ := unstructured.NestedSlice(u.Object, "status", "conditions")
@@ -126,21 +142,21 @@ func rootState(u *unstructured.Unstructured) (consolev1.Placement_State, console
 	case state == kroActive && ready != nil && ready["status"] == "True" && stale(u, ready):
 		// The Ready of an older spec, such as before the broker cleared a
 		// release: KRO has not rendered the owners' access again yet.
-		return notReady(fmt.Sprintf("KRO has not reconciled generation %d of the %s %s yet", u.GetGeneration(), RootKind, u.GetName()))
+		return notReady(wordsRootStale, "")
 	case state == kroActive && ready != nil && ready["status"] == "True":
-		return consolev1.Placement_STATE_READY, consolev1.Placement_REASON_UNSPECIFIED, ""
+		return consolev1.Placement_STATE_READY, consolev1.Placement_REASON_UNSPECIFIED, "", ""
 	case state == "":
-		return notReady(fmt.Sprintf("KRO has not reconciled the %s %s yet; is the project-root definition installed?", RootKind, u.GetName()))
+		return notReady(wordsRootUntouched, "")
 	case failing != nil:
-		msg := fmt.Sprintf("KRO reports the %s %s %s: %v %v", RootKind, u.GetName(), state, failing["type"], failing["reason"])
+		detail := fmt.Sprintf("KRO reports the %s %s %s: %v %v", RootKind, u.GetName(), state, failing["type"], failing["reason"])
 		if m, _ := failing["message"].(string); m != "" {
-			msg += ": " + m
+			detail += ": " + m
 		}
-		return notReady(msg)
+		return notReady(wordsRootFailing, detail)
 	case state == kroError:
-		return notReady(fmt.Sprintf("KRO reports the %s %s %s", RootKind, u.GetName(), state))
+		return notReady(wordsRootFailing, fmt.Sprintf("KRO reports the %s %s %s", RootKind, u.GetName(), state))
 	}
-	return notReady(fmt.Sprintf("KRO is making what the %s %s holds: %s", RootKind, u.GetName(), state))
+	return notReady(wordsRootMaking, "")
 }
 
 // stale reports whether a condition KRO wrote names an older generation of

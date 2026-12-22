@@ -88,11 +88,11 @@ func (h *Handlers) release(ctx context.Context, project string, rr *consolev1.Re
 		return h.drop(rr.GetRecord(), delegation.PurposeRelease, err, "the release of project "+project)
 	}
 	if c.Project != project {
-		return h.refuseRecord(c, delegationv1.Answer_REASON_OBJECT_MISMATCH,
+		return h.refuseRecord(c, delegationv1.Answer_REASON_OBJECT_MISMATCH, wordsOtherKey,
 			fmt.Sprintf("the release is for project %s, and sits at the key of project %s", c.Project, project))
 	}
 	if id := h.clusterID(); id != "" && c.Placement != id {
-		return h.refuseRecord(c, delegationv1.Answer_REASON_OBJECT_MISMATCH,
+		return h.refuseRecord(c, delegationv1.Answer_REASON_OBJECT_MISMATCH, wordsOtherPlacement,
 			fmt.Sprintf("the release is for placement %s, and this cluster is %s", c.Placement, id))
 	}
 
@@ -103,7 +103,7 @@ func (h *Handlers) release(ctx context.Context, project string, rr *consolev1.Re
 	apply, err := c.CheckPlacementChange(held.Generation, held.Purpose)
 	switch {
 	case errors.Is(err, delegation.ErrCounterStale):
-		return h.refuseRecord(c, delegationv1.Answer_REASON_COUNTER_STALE, err.Error())
+		return h.refuseRecord(c, delegationv1.Answer_REASON_COUNTER_STALE, wordsStale, err.Error())
 	case err != nil:
 		return err
 	case !apply:
@@ -155,7 +155,7 @@ func (h *Handlers) holdRelease(ctx context.Context, project string, p Placement)
 	}
 	if !p.HoldsRoot() {
 		return h.report(project, p, consolev1.Placement_STATE_DELETED, consolev1.Placement_REASON_RELEASED_BY_USER,
-			fmt.Sprintf("the project is released, and the broker holds no namespace of it on the cluster since %s", p.DeletedAt.Format(releaseTimeFormat)), p.DeletedAt, nil)
+			wordsDeleted, p.DeletedAt, nil)
 	}
 	roots := h.Dynamic.Resource(RootResourceVersion)
 	root, err := roots.Get(ctx, project, metav1.GetOptions{})
@@ -174,8 +174,7 @@ func (h *Handlers) holdRelease(ctx context.Context, project string, p Placement)
 		return err
 	}
 	if err := h.report(project, p, consolev1.Placement_STATE_RELEASED, consolev1.Placement_REASON_RELEASED_BY_USER,
-		fmt.Sprintf("everyone's access to namespace %s is cut, its workloads keep running, and the broker deletes it at %s unless the project is claimed again first",
-			project, p.DeleteAt.Format(releaseTimeFormat)), p.DeleteAt, nil); err != nil {
+		wordsReleased, p.DeleteAt, nil); err != nil {
 		return err
 	}
 	if h.now().Before(p.DeleteAt) {

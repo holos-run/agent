@@ -43,6 +43,15 @@ const (
 	ClusterIdentityUnknown status.Reason = "ClusterIdentityUnknown"
 )
 
+// Publishing is the broker's condition of the outbound allowlist: True while
+// it denied no message since the broker started, and False from the first
+// one it denied, or while the publishRule is not valid. Its other reasons
+// are status.PublishDenied and status.PublishRuleInvalid.
+const Publishing status.ConditionType = "Publishing"
+
+// Allowed: the outbound allowlist denied no message.
+const Allowed status.Reason = "Allowed"
+
 // InitialConditions returns the broker's conditions before it looked, in the
 // order it writes them.
 func InitialConditions() []status.Condition {
@@ -52,6 +61,7 @@ func InitialConditions() []status.Condition {
 		{Type: status.IdentityValid, Status: status.Unknown, Reason: status.Starting, Message: "the broker has not read the site's identity yet"},
 		{Type: Records, Status: status.Unknown, Reason: status.Starting, Message: "the broker has not read its bucket yet"},
 		{Type: ImagePinned, Status: status.Unknown, Reason: status.Starting, Message: "the broker has not compared its image with git's pin yet"},
+		{Type: Publishing, Status: status.Unknown, Reason: status.Starting, Message: "the broker has not read its publishRule yet"},
 	}
 }
 
@@ -96,6 +106,9 @@ func brokerRemedies() map[status.Reason]string {
 		UnknownRecordKind:               "nothing, unless the console expects this broker to act on them: install the release of the broker the console names",
 		HandlerFailed:                   "read the broker's log for the record it could not act on: " + logs,
 		BucketUnavailable:               "wait for the broker to enroll and reach the uplink; if it persists, read its log: " + logs,
+		Allowed:                         "",
+		status.PublishRuleInvalid:       "fix the broker's publishRule, HOLOS_BROKER_PUBLISH_RULE: it must be a CEL expression that evaluates to a bool; try it with holos-broker check-rule; until then the console learns of no claim or release the broker acts on",
+		status.PublishDenied:            "if the broker's publishRule denied it and should not, change it, and try it with holos-broker check-rule; if no rule of this release allows it, read the broker's log and tell Holos: " + logs,
 		Pinned:                          "",
 		EmergencyUpdateOff:              "",
 		EmergencyUpdateDeclined:         "update the broker's pin in git to the release the update names, or later",

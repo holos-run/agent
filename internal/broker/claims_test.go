@@ -197,6 +197,13 @@ func (w *world) handlers(constrained bool) (*Handlers, *lockedSubmitter) {
 	sub := &lockedSubmitter{}
 	log := logrus.New()
 	log.SetOutput(io.Discard)
+	// Every message the handlers send passes the broker's own rules.
+	gate := newGate(w.t, "")
+	w.t.Cleanup(func() {
+		if n := gate.Denied(); n != 0 {
+			w.t.Errorf("the outbound allowlist denied %d message(s) of the broker's own", n)
+		}
+	})
 	return &Handlers{
 		Issuer:                   testIssuer,
 		Audience:                 testAudience,
@@ -206,7 +213,7 @@ func (w *world) handlers(constrained bool) (*Handlers, *lockedSubmitter) {
 		Dynamic:                  w.dyn,
 		Namespace:                brokerNS,
 		Store:                    &PlacementStore{Client: w.cs, Namespace: brokerNS},
-		Reporter:                 &Reporter{Submitter: sub},
+		Reporter:                 &Reporter{Submitter: sub, Gate: gate},
 		Log:                      logrus.NewEntry(log),
 	}, sub
 }
@@ -299,7 +306,7 @@ func TestHandlersAgainstAPIServer(t *testing.T) {
 		eventually(t, "the root KRO cannot apply reported from its conditions", func() bool {
 			r := sub.reports(t)
 			last := r[len(r)-1]
-			return last.GetReason() == consolev1.Placement_REASON_ROOT_NOT_READY && strings.Contains(last.GetMessage(), "is owned by another")
+			return last.GetReason() == consolev1.Placement_REASON_ROOT_NOT_READY && last.GetMessage() == wordsRootFailing
 		})
 
 		w.setRootStatus("checkout", "ACTIVE", map[string]any{"type": "Ready", "status": "True"})
@@ -322,7 +329,7 @@ func TestHandlersAgainstAPIServer(t *testing.T) {
 			t.Fatal(err)
 		}
 		r := wantReports(t, sub, "elsewhere", 1, consolev1.Placement_STATE_REFUSED, consolev1.Placement_REASON_POLICY_DOMAIN)
-		if !strings.Contains(r.GetMessage(), "example.com") {
+		if r.GetMessage() != wordsPolicyDomain {
 			t.Fatalf("the refusal does not name the rule: %q", r.GetMessage())
 		}
 

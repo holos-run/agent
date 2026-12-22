@@ -50,21 +50,21 @@ func (h *Handlers) HandleDelegation(ctx context.Context, r Record) error {
 		return h.drop(env.GetRecord(), delegation.PurposeContractWrite, err, "the delegation record at "+r.Key)
 	}
 	if key, err := c.Key(); err != nil || key != r.Key {
-		return h.refuseRecord(c, delegationv1.Answer_REASON_OBJECT_MISMATCH,
+		return h.refuseRecord(c, delegationv1.Answer_REASON_OBJECT_MISMATCH, wordsOtherKey,
 			fmt.Sprintf("the record names %s %s/%s, and sits at the key %s", c.Kind, c.Project, c.Name, r.Key))
 	}
 	if id := h.clusterID(); id != "" && c.Placement != id {
-		return h.refuseRecord(c, delegationv1.Answer_REASON_OBJECT_MISMATCH,
+		return h.refuseRecord(c, delegationv1.Answer_REASON_OBJECT_MISMATCH, wordsOtherPlacement,
 			fmt.Sprintf("the record is for placement %s, and this cluster is %s", c.Placement, id))
 	}
 	if c.Purpose != delegation.PurposeContractWrite || c.APIGroup != AgentGroup || c.Kind != AgentKind || c.Name != AgentName {
-		return h.refuseRecord(c, delegationv1.Answer_REASON_OBJECT_MISMATCH,
+		return h.refuseRecord(c, delegationv1.Answer_REASON_OBJECT_MISMATCH, wordsAgentAlone,
 			fmt.Sprintf("the broker writes only the project agent, the %s %s, and the record asks for a %s of the %s %s",
 				AgentKind, AgentName, c.Purpose, c.Kind, c.Name))
 	}
 	instance := env.GetInstance().AsMap()
 	if err := delegation.CheckEnvelope(c, instance); err != nil {
-		return h.refuseRecord(c, delegation.Reason(err), err.Error())
+		return h.refuseRecord(c, delegation.Reason(err), wordsInstance, err.Error())
 	}
 
 	project := c.Project
@@ -83,10 +83,10 @@ func (h *Handlers) HandleDelegation(ctx context.Context, r Record) error {
 		// record waits, and is dropped once it expires.
 		return fmt.Errorf("the agent of project %s: the broker holds a release of the project, and no claim of it yet", project)
 	case !held.Live():
-		return h.refuseRecord(c, delegationv1.Answer_REASON_FORBIDDEN,
+		return h.refuseRecord(c, delegationv1.Answer_REASON_FORBIDDEN, wordsNoClaim,
 			fmt.Sprintf("the broker holds no live claim of project %s on the cluster: %s", project, held.Message))
 	case held.Agent.Written:
-		return h.answer(c, delegationv1.Answer_STATE_APPLIED, 0, fmt.Sprintf("the project agent of project %s is written already", project))
+		return h.answer(c, delegationv1.Answer_STATE_APPLIED, 0, wordsAgentWritten)
 	}
 	root, err := h.Dynamic.Resource(RootResourceVersion).Get(ctx, project, metav1.GetOptions{})
 	switch {
@@ -95,7 +95,10 @@ func (h *Handlers) HandleDelegation(ctx context.Context, r Record) error {
 	case err != nil:
 		return fmt.Errorf("read the root of project %s: %w", project, err)
 	}
-	if state, _, msg := rootState(root); state != consolev1.Placement_STATE_READY {
+	if state, _, msg, detail := rootState(root); state != consolev1.Placement_STATE_READY {
+		if detail != "" {
+			msg = detail
+		}
 		// The loop tries again, and the console signs the record again
 		// within minutes.
 		return fmt.Errorf("the agent of project %s waits for its root: %s", project, msg)
@@ -105,7 +108,7 @@ func (h *Handlers) HandleDelegation(ctx context.Context, r Record) error {
 	switch res.GetState() {
 	case delegationv1.Answer_STATE_APPLIED:
 	case delegationv1.Answer_STATE_REFUSED:
-		return h.refuseRecord(c, res.GetReason(), res.GetMessage())
+		return h.refuseRecord(c, res.GetReason(), wordsAgentRefused, res.GetMessage())
 	default:
 		return fmt.Errorf("write the agent of project %s: %s: %s", project, res.GetReason(), res.GetMessage())
 	}
@@ -123,5 +126,5 @@ func (h *Handlers) HandleDelegation(ctx context.Context, r Record) error {
 	}
 	h.Log.Infof("Wrote the project agent of project %s as %s: %s", project, c.Email, strings.TrimSpace(res.GetMessage()))
 	h.seedSoon()
-	return h.answer(c, delegationv1.Answer_STATE_APPLIED, 0, fmt.Sprintf("wrote the %s %s of project %s", AgentKind, AgentName, project))
+	return h.answer(c, delegationv1.Answer_STATE_APPLIED, 0, wordsAgentWritten)
 }

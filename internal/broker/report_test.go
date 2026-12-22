@@ -39,14 +39,14 @@ var reportTime = time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
 // report again is a duplicate the streams drop.
 func TestReportPlacement(t *testing.T) {
 	sub := &fakeSubmitter{}
-	r := &Reporter{Submitter: sub, Now: func() time.Time { return reportTime }}
+	r := &Reporter{Submitter: sub, Gate: newGate(t, ""), Now: func() time.Time { return reportTime }}
 	rep := func() *consolev1.PlacementReport {
 		return &consolev1.PlacementReport{
 			Placement:           "projects/checkout/placements/dev-east",
 			PlacementGeneration: 3,
 			State:               consolev1.Placement_STATE_REFUSED,
 			Reason:              consolev1.Placement_REASON_NAME_RESERVED,
-			Message:             "the platform reserves checkout",
+			Message:             wordsRootReserved,
 		}
 	}
 	if err := r.ReportPlacement(rep()); err != nil {
@@ -101,7 +101,7 @@ func TestReportPlacement(t *testing.T) {
 // TestAnswer submits an Answer on the subject the console reads.
 func TestAnswer(t *testing.T) {
 	sub := &fakeSubmitter{}
-	r := &Reporter{Submitter: sub, Now: func() time.Time { return reportTime }}
+	r := &Reporter{Submitter: sub, Gate: newGate(t, ""), Now: func() time.Time { return reportTime }}
 	a := &delegationv1.Answer{
 		RequestId: "6f1c2a3b-4d5e-4f60-8a71-92b3c4d5e6f7",
 		State:     delegationv1.Answer_STATE_REFUSED,
@@ -136,11 +136,11 @@ func TestRootStateStaleReady(t *testing.T) {
 			map[string]any{"type": "Ready", "status": "True", "observedGeneration": int64(3)},
 		}},
 	}}
-	if s, r, _ := rootState(u); s != consolev1.Placement_STATE_PENDING_BROKER || r != consolev1.Placement_REASON_ROOT_NOT_READY {
+	if s, r, _, _ := rootState(u); s != consolev1.Placement_STATE_PENDING_BROKER || r != consolev1.Placement_REASON_ROOT_NOT_READY {
 		t.Fatalf("a Ready of generation 3 of a root at 4 is %v %v, want PENDING_BROKER ROOT_NOT_READY", s, r)
 	}
 	u.Object["status"].(map[string]any)["conditions"].([]any)[0].(map[string]any)["observedGeneration"] = int64(4)
-	if s, _, _ := rootState(u); s != consolev1.Placement_STATE_READY {
+	if s, _, _, _ := rootState(u); s != consolev1.Placement_STATE_READY {
 		t.Fatalf("a Ready of the root's generation is %v, want READY", s)
 	}
 }

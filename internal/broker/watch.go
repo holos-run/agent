@@ -119,7 +119,8 @@ func (h *Handlers) rootChanged(ctx context.Context, u *unstructured.Unstructured
 	if !ok || !p.Live() {
 		return
 	}
-	state, reason, msg := rootState(u)
+	state, reason, msg, detail := rootState(u)
+	h.logFailing(u.GetName(), detail)
 	if err := h.report(u.GetName(), p, state, reason, placementMessage(p, state, msg), time.Time{}, pendingMembers(u)); err != nil {
 		h.Log.Warnf("Could not report the placement of project %s: %v", u.GetName(), err)
 	}

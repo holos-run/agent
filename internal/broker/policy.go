@@ -86,11 +86,13 @@ func ClaimPolicyFrom(u *unstructured.Unstructured) (ClaimPolicy, error) {
 	return p, nil
 }
 
-// Refusal is a claim the policy refused: the reason the console shows and
-// the broker's words, which name the rule.
+// Refusal is a claim the broker refused before it asked the cluster for the
+// root: the reason and the words the console shows, and Detail, for the
+// broker's log alone, which names the rule or quotes the cluster.
 type Refusal struct {
 	Reason  consolev1.Placement_Reason
 	Message string
+	Detail  string
 }
 
 // Check checks a claim by the person email of the project against the
@@ -102,14 +104,14 @@ func (p ClaimPolicy) Check(email, project string, held map[string]Placement) *Re
 	_, domain, _ := strings.Cut(email, "@")
 	switch {
 	case p.Missing:
-		return &Refusal{consolev1.Placement_REASON_POLICY_ADDRESS,
+		return &Refusal{consolev1.Placement_REASON_POLICY_ADDRESS, wordsPolicyMissing,
 			fmt.Sprintf("the cluster has no ClaimPolicy %s in the broker's namespace, so nobody may claim a project on it; the platform team commits one", ClaimPolicyName)}
 	case slices.Contains(p.AllowedEmails, email), slices.Contains(p.AllowedDomains, domain):
 	case len(p.AllowedDomains) == 0:
-		return &Refusal{consolev1.Placement_REASON_POLICY_ADDRESS,
+		return &Refusal{consolev1.Placement_REASON_POLICY_ADDRESS, wordsPolicyAddress,
 			fmt.Sprintf("the cluster's claim policy allows no email domain, and does not list %s among the addresses that may claim", email)}
 	default:
-		return &Refusal{consolev1.Placement_REASON_POLICY_DOMAIN,
+		return &Refusal{consolev1.Placement_REASON_POLICY_DOMAIN, wordsPolicyDomain,
 			fmt.Sprintf("the cluster's claim policy allows the email domains %s, and %s is not of one of them or listed itself", strings.Join(p.AllowedDomains, ", "), email)}
 	}
 	var mine, all int64
@@ -124,10 +126,10 @@ func (p ClaimPolicy) Check(email, project string, held map[string]Placement) *Re
 	}
 	switch {
 	case p.MaxProjectsPerPerson > 0 && mine >= p.MaxProjectsPerPerson:
-		return &Refusal{consolev1.Placement_REASON_POLICY_CAP_PER_PERSON,
+		return &Refusal{consolev1.Placement_REASON_POLICY_CAP_PER_PERSON, wordsPolicyCapPerson,
 			fmt.Sprintf("the cluster's claim policy allows one person %d project(s), and %s holds %d", p.MaxProjectsPerPerson, email, mine)}
 	case p.MaxProjects > 0 && all >= p.MaxProjects:
-		return &Refusal{consolev1.Placement_REASON_POLICY_CAP_PER_CLUSTER,
+		return &Refusal{consolev1.Placement_REASON_POLICY_CAP_PER_CLUSTER, wordsPolicyCapCluster,
 			fmt.Sprintf("the cluster's claim policy allows %d project(s) on the cluster, and it holds %d", p.MaxProjects, all)}
 	}
 	return nil

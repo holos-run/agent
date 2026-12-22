@@ -67,40 +67,37 @@ func (h *Handlers) adopt(ctx context.Context, project, placement string) (marked
 	if ns.GetLabels()[RootNamespaceLabel] == project {
 		return false, nil, nil
 	}
-	not := func(format string, args ...any) (bool, *Refusal, error) {
-		return false, &Refusal{consolev1.Placement_REASON_NAMESPACE_NOT_ADOPTABLE,
-			fmt.Sprintf("namespace %s exists on the cluster, and the broker may not adopt it: ", project) + fmt.Sprintf(format, args...)}, nil
+	not := func(words, why string) (bool, *Refusal, error) {
+		return false, &Refusal{consolev1.Placement_REASON_NAMESPACE_NOT_ADOPTABLE, words,
+			fmt.Sprintf("namespace %s exists on the cluster, and the broker may not adopt it: %s", project, why)}, nil
 	}
 	switch {
 	case ns.GetDeletionTimestamp() != nil:
-		return not("it is being deleted; confirm the hand over again once it is gone")
+		return not(wordsAdoptDeleting, "it is being deleted")
 	case ns.GetAnnotations()[argocdTracking] != "":
-		return not("Argo CD tracks it")
+		return not(wordsAdoptArgoCD, "Argo CD tracks it")
 	case ns.GetLabels()[kroApplySet] != "", ns.GetLabels()[RootNamespaceLabel] != "":
-		return not("another KRO instance owns it")
+		return not(wordsAdoptKRO, "another KRO instance owns it")
 	}
 	// Admission holds the reserved names, and what else the platform keeps:
 	// a dry run asks it before the person is told to make the marker.
 	if err := h.markNamespace(ctx, ns, true, true); err != nil {
 		if refusedByAPI(err) {
-			return not("%v", err)
+			return not(wordsAdoptRefused, err.Error())
 		}
 		return false, nil, err
 	}
 
-	proof, err := h.adoptionProof(ctx, project, placement)
-	if err != nil {
-		return false, nil, err
-	}
-	if proof != "" {
-		return false, &Refusal{consolev1.Placement_REASON_ADOPTION_PROOF_MISSING, proof}, nil
+	ref, err = h.adoptionProof(ctx, project, placement)
+	if err != nil || ref != nil {
+		return false, ref, err
 	}
 	if ns.GetLabels()[AdoptLabel] == project {
 		return false, nil, nil
 	}
 	if err := h.markNamespace(ctx, ns, true, false); err != nil {
 		if refusedByAPI(err) {
-			return not("%v", err)
+			return not(wordsAdoptRefused, err.Error())
 		}
 		return false, nil, err
 	}
@@ -108,23 +105,26 @@ func (h *Handlers) adopt(ctx context.Context, project, placement string) (marked
 	return true, nil, nil
 }
 
-// adoptionProof returns what the marker of the project's namespace lacks,
-// or nothing when it names the placement.
-func (h *Handlers) adoptionProof(ctx context.Context, project, placement string) (string, error) {
-	what := fmt.Sprintf("namespace %s exists on the cluster, and the broker adopts it only with proof that you control it: ", project)
-	todo := fmt.Sprintf("; run %s, then confirm the hand over again", delegation.AdoptionCommand(project, placement))
+// adoptionProof returns the refusal of a namespace whose marker is missing
+// or names another placement, or nil when it names the placement.
+func (h *Handlers) adoptionProof(ctx context.Context, project, placement string) (*Refusal, error) {
+	missing := func(words, why string) (*Refusal, error) {
+		return &Refusal{consolev1.Placement_REASON_ADOPTION_PROOF_MISSING, words,
+			fmt.Sprintf("namespace %s exists on the cluster, and %s; its owner runs %s, then confirms the hand over again",
+				project, why, delegation.AdoptionCommand(project, placement))}, nil
+	}
 	u, err := h.Dynamic.Resource(configMapResource).Namespace(project).Get(ctx, delegation.AdoptionConfigMap, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
-		return what + fmt.Sprintf("it holds no ConfigMap %s", delegation.AdoptionConfigMap) + todo, nil
+		return missing(wordsAdoptNoProof, fmt.Sprintf("holds no ConfigMap %s", delegation.AdoptionConfigMap))
 	}
 	if err != nil {
-		return "", fmt.Errorf("read the ConfigMap %s of namespace %s: %w", delegation.AdoptionConfigMap, project, err)
+		return nil, fmt.Errorf("read the ConfigMap %s of namespace %s: %w", delegation.AdoptionConfigMap, project, err)
 	}
 	got, _, err := unstructured.NestedString(u.Object, "data", delegation.AdoptionPlacementKey)
 	if want := delegation.AdoptionPlacement(project, placement); err != nil || got != want {
-		return what + fmt.Sprintf("the key %s of its ConfigMap %s is %q, not %s; delete the ConfigMap", delegation.AdoptionPlacementKey, delegation.AdoptionConfigMap, got, want) + todo, nil
+		return missing(wordsAdoptOther, fmt.Sprintf("the key %s of its ConfigMap %s is %q, not %s", delegation.AdoptionPlacementKey, delegation.AdoptionConfigMap, got, want))
 	}
-	return "", nil
+	return nil, nil
 }
 
 // markNamespace sets AdoptLabel on the namespace as it was read, or takes

@@ -149,7 +149,7 @@ func (h *Handlers) seed(ctx context.Context, project string, p Placement) error 
 	if err != nil {
 		return fmt.Errorf("read the root: %w", err)
 	}
-	if state, _, _ := rootState(root); state != consolev1.Placement_STATE_READY {
+	if state, _, _, _ := rootState(root); state != consolev1.Placement_STATE_READY {
 		return nil
 	}
 
@@ -267,10 +267,11 @@ func (h *Handlers) seedBackoff(tries int) time.Duration {
 }
 
 // placementMessage is the message a placement is reported with: the
-// root's, or, for a ready root, what stops the seeding of its agent.
+// root's, or, for a ready root, that the console refused to seed its agent.
+// The console's own words for that stay in what the broker holds.
 func placementMessage(p Placement, state consolev1.Placement_State, msg string) string {
 	if state == consolev1.Placement_STATE_READY && p.Agent.Message != "" {
-		return p.Agent.Message
+		return wordsSeedRefused
 	}
 	return msg
 }

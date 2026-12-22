@@ -24,7 +24,13 @@
 // product list checks each product against a key nobody holds, as the
 // project agent's does, so none runs.
 //
-// With arguments it hands them to Machine Room's command line unchanged.
+// What the broker's own code sends to the console passes the outbound
+// allowlist first: the rules of package broker, and the platform's own
+// publishRule, from HOLOS_BROKER_PUBLISH_RULE.
+//
+// "holos-broker check-rule <expression>" tries a publishRule on a sample of
+// each message, and connects to nothing. With other arguments it hands them
+// to Machine Room's command line unchanged.
 // Machine Room refreshes its facts that way, by running
 // "holos-broker facts --config <file>".
 package main
@@ -54,6 +60,7 @@ import (
 
 	"github.com/holos-run/api/brokerupdate"
 
+	"github.com/holos-run/agent/internal/allowlist"
 	"github.com/holos-run/agent/internal/broker"
 	"github.com/holos-run/agent/internal/enroll"
 	"github.com/holos-run/agent/internal/facts"
@@ -95,6 +102,10 @@ const (
 	// emergency update, in place of broker.ReleaseKey, for a test key.
 	releaseKeyEnv = "HOLOS_BROKER_RELEASE_KEY"
 
+	// publishRuleEnv is the platform's own rule of what the broker sends to
+	// the console, a CEL expression that narrows the broker's rules.
+	publishRuleEnv = "HOLOS_BROKER_PUBLISH_RULE"
+
 	// pollIntervalEnv sets how often the broker reads its provisioning
 	// Secret and the kube-system namespace, for the tests. It is not
 	// documented.
@@ -110,6 +121,9 @@ const (
 var env = facts.Env{Namespace: namespaceEnv}
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == checkRuleCommand {
+		os.Exit(checkRule(os.Args[2:], os.Stdout, os.Stderr))
+	}
 	if err := run(); err != nil {
 		fmt.Fprintf(os.Stderr, "holos-broker: %v\n", err)
 		os.Exit(1)
@@ -160,6 +174,16 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	// A publishRule that is not valid denies every message. The broker
+	// enrolls and acts on its records all the same, and says so in its
+	// condition Publishing.
+	gate, err := allowlist.New(broker.Publisher(), os.Getenv(publishRuleEnv), log.WithField("component", "holos_broker"))
+	if err != nil {
+		return err
+	}
+	if err := gate.Invalid(); err != nil {
+		log.Warnf("%s: %v", publishRuleEnv, err)
+	}
 	// The conditions are written from the start, so a broker that cannot
 	// enroll says why in the ConfigMap as well as in the log.
 	conditions := status.NewWriterWith(client, sf.Namespace, log, broker.InitialConditions())
@@ -167,6 +191,8 @@ func run() error {
 	conditions.FieldManager = broker.Name
 	conditions.Remedies = broker.Remedies
 	conditions.File = filepath.Join(configDir, layout.StatusFile)
+	conditions.Set(broker.PublishingCondition(gate))
+	conditions.CountDenied(gate.Denied)
 	go conditions.Run(ctx)
 	// The last conditions are written as the broker stops, with a context
 	// of their own, since ctx may have ended.
@@ -213,6 +239,7 @@ func run() error {
 	})}}
 	bopts := broker.Options{
 		Conditions: conditions,
+		Gate:       gate,
 		Routes:     func(*broker.Reporter) []broker.Route { return own },
 	}
 	h, err := handlers(os.Getenv, client, dyn, sf.Namespace, configDir, log)

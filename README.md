@@ -536,6 +536,10 @@ misses reconnects the log leaves out. They are absent before then.
 
 ## Upgrade notes
 
+From v0.15.0: what the broker sends passes an allowlist too, and its reports
+and answers no longer quote the cluster:
+[What the broker sends](docs/broker.md#what-the-broker-sends).
+
 From v0.14.0: v0.15.0 applies `publishRule`, which earlier ones
 ignored. Try a `publishRule` that is set already with
 `holos-agent check-rule` before you upgrade: one that does not compile, or

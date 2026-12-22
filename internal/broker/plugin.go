@@ -16,14 +16,19 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/sirupsen/logrus"
 
+	"github.com/holos-run/agent/internal/allowlist"
 	"github.com/holos-run/agent/internal/status"
 	"github.com/holos-run/agent/internal/submit"
 )
 
 // Options are what the broker's plugin needs beyond what Choria gives it.
 type Options struct {
-	// Conditions is where the loop sets Records.
+	// Conditions is where the loop sets Records, and the Reporter
+	// Publishing.
 	Conditions Conditions
+	// Gate is the outbound allowlist, which every report and answer passes.
+	// Nil denies every one.
+	Gate *allowlist.Gate
 	// Routes returns the handlers of the kinds of record the broker acts
 	// on, which report through the Reporter it is given. Nil is none, and
 	// every record goes to ReportUnknown.
@@ -96,7 +101,11 @@ func (p *provider) loop(fw inter.Framework, conn inter.AgentConnector, log *logr
 	if err != nil {
 		return nil, nil, fmt.Errorf("the submission spool: %w", err)
 	}
-	reporter := &Reporter{Submitter: &submit.Spool{Spool: spool, TTL: SubmissionTTL, Priority: submissionPriority}}
+	reporter := &Reporter{
+		Submitter:  &submit.Spool{Spool: spool, TTL: SubmissionTTL, Priority: submissionPriority},
+		Gate:       p.opts.Gate,
+		Conditions: p.opts.Conditions,
+	}
 	var routes []Route
 	if p.opts.Routes != nil {
 		routes = p.opts.Routes(reporter)
