@@ -141,7 +141,171 @@ record is never read as a release or a delete.
 The handlers send what they did back to the console as Machine Room
 submissions, in protobuf JSON: a `PlacementReport` on
 `holos.console.broker.placement`, and an `Answer` on
-`holos.console.delegation.answer`.
+`holos.console.delegation.answer`. [What the broker sends](#what-the-broker-sends)
+has the rules they pass.
+
+## What the broker sends
+
+Everything the broker's own code sends to the console over the uplink passes
+an allowlist first, which denies what no rule allows. There are three
+messages and one rule for each, a [CEL](https://cel.dev) expression, which is
+compiled into the image, so the image's signature is the rule's too.
+
+No rule has room for text of the cluster. A name, an ID, an address or a
+domain has a fixed form, and `message`, the one field with words, holds one
+of the sentences the rule lists, or nothing. What an admission policy, KRO or
+the API server says goes to the broker's log, and what KRO says is in the
+root's status too. Both stay on the cluster.
+
+**The placement report**: what became of a claim or a release.
+
+```
+subject == "holos.console.broker.placement" &&
+fields.all(f, f in [
+  "placement", "placement_generation", "state", "reason", "message",
+  "purge_time", "report_time", "pending_members"
+]) &&
+message.placement.matches("^projects/[a-z0-9-]{1,63}/placements/[a-z0-9-]{1,63}$") &&
+message.pending_members.all(m, size(m) <= 254 && m.matches("^[^@[:space:][:cntrl:]]+@[^@[:space:][:cntrl:]]+$")) &&
+message.message in [
+  "",
+  "the broker created the project's root and does not see it yet",
+  "KRO has not reconciled the project's root yet; if it stays so, the platform team checks that the project-root definition is installed",
+  "KRO has not reconciled the latest change of the project's root yet",
+  "KRO is making what the project's root holds",
+  "KRO could not make what the project's root holds yet; the broker's log and the status of the ProjectRoot, both on the cluster, have KRO's words",
+  "the cluster has no claim policy, so nobody may claim a project on it; the platform team commits one",
+  "the cluster's claim policy does not list the person's email address, and allows no email domain",
+  "the cluster's claim policy allows neither the person's email domain nor their email address",
+  "the person holds as many projects on the cluster as its claim policy allows one person",
+  "the cluster holds as many projects as its claim policy allows",
+  "the cluster keeps the project's name, or a root of the name belongs to another person",
+  "the cluster refused the project's root; the broker's log on the cluster says why",
+  "a namespace of the project's name exists on the cluster and is being deleted; confirm the hand over again once it is gone",
+  "a namespace of the project's name exists on the cluster, and the broker may not adopt it: Argo CD tracks it",
+  "a namespace of the project's name exists on the cluster, and the broker may not adopt it: another KRO instance owns it",
+  "a namespace of the project's name exists on the cluster, and the cluster does not let the broker adopt it; the broker's log on the cluster says why",
+  "a namespace of the project's name exists on the cluster, and the broker adopts it only with proof that you control it: make the ConfigMap holos-project-adoption in it, whose key placement holds the resource name of this placement, then confirm the hand over again",
+  "a namespace of the project's name exists on the cluster, and its ConfigMap holos-project-adoption does not name this placement: delete the ConfigMap, make it again with the resource name of this placement in its key placement, then confirm the hand over again",
+  "the project agent has no provisioning token yet: the console refused one, such as while a token an owner created is active; the broker asks again later",
+  "everyone's access to the project's namespace is cut, and its workloads keep running; the broker deletes the namespace at the purge time, unless the project is claimed again first",
+  "the project is released, and the broker holds no namespace of it on the cluster"
+]
+```
+
+**The answer** to a record the console signed.
+
+```
+subject == "holos.console.delegation.answer" &&
+fields.all(f, f in [
+  "request_id", "state", "reason", "message", "purpose", "object",
+  "object.project", "object.placement", "object.api_group", "object.kind",
+  "object.name", "owners_generation", "answer_time", "placement_generation"
+]) &&
+message.request_id.matches("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$") &&
+message.object.project.matches("^[a-z0-9-]{0,63}$") &&
+message.object.placement.matches("^[a-z0-9-]{0,63}$") &&
+message.object.api_group.matches("^[a-z0-9.-]{0,253}$") &&
+message.object.kind.matches("^[A-Za-z0-9]{0,63}$") &&
+message.object.name.matches("^[a-z0-9.-]{0,253}$") &&
+message.message in [
+  "",
+  "the broker dropped the record, which does not verify",
+  "the record is not for the project or the object of its key",
+  "the record is for a placement on another cluster",
+  "the claim's first write does not verify, or is not the claim's",
+  "the record's instance is not the object the record names",
+  "the broker holds a newer change than the record's",
+  "the project's root holds the owner change",
+  "the cluster refused the owner change; the broker's log on the cluster says why",
+  "the broker writes no object but the project agent",
+  "the broker holds no live claim of the project on the cluster",
+  "the project agent is written",
+  "the cluster refused the project agent; the broker's log on the cluster says why"
+]
+```
+
+**The claim policy**, which the console shows on the cluster's page. It also
+says which roles the broker gives people.
+
+```
+subject == "holos.console.broker.claimpolicy" &&
+fields.all(f, f in [
+  "allowed_domains", "allowed_emails", "max_projects_per_person",
+  "max_projects", "hold_duration", "report_time", "project_roles"
+]) &&
+message.allowed_domains.all(d, d.matches("^[a-z0-9.-]{1,253}$")) &&
+message.allowed_emails.all(m, size(m) <= 254 && m.matches("^[^@[:space:][:cntrl:]]+@[^@[:space:][:cntrl:]]+$"))
+```
+
+### A rule of your own
+
+`HOLOS_BROKER_PUBLISH_RULE` is the platform's `publishRule`; the
+distribution's package sets it from the site value `broker.publishRule`. The
+broker sends a message only when its own rule and yours both allow it, so
+yours can narrow what leaves the cluster and can never widen it. It is a CEL
+expression that evaluates to a bool, over the same three variables:
+
+| Variable | Type | Meaning |
+|---|---|---|
+| `subject` | string | Which message it is: `holos.console.broker.placement`, `holos.console.delegation.answer` or `holos.console.broker.claimpolicy`. |
+| `message` | the message | Its fields have their protobuf names, such as `message.placement`. A field the message's type does not have is an error, which denies the message, so test `subject` first. |
+| `fields` | list of strings | The paths of the fields the message sets, such as `object.kind`. |
+
+This one keeps the addresses of the people who have no account yet out of the
+reports. The broker then sends no `READY` report while someone waits:
+
+```
+!("pending_members" in fields)
+```
+
+An empty rule adds nothing. Try a rule on a sample of each message before you
+set it:
+
+```bash
+docker run --rm ghcr.io/holos-run/holos-broker@sha256:<digest> \
+  check-rule 'subject != "holos.console.broker.claimpolicy"'
+```
+
+It prints each message and whether the broker would send it, and exits 0 if
+it would send all, 1 if it would not send one and 2 if the rule is not valid.
+It connects to nothing.
+
+**What a denied message costs you.** The broker acts on claims, releases and
+owner changes all the same, and does not send the message again. The console
+does not learn what it says:
+
+- without placement reports, a claim or a release stays waiting in the
+  console, though the cluster did it;
+- without answers, a refused owner change or a refused agent shows no reason;
+- without the claim policy, the cluster's page shows none, and the console
+  signs no editors or viewers for the cluster.
+
+To see the allowlist work:
+
+- the broker logs one line for each message it sends, with its subject, its
+  ID and its size, and one for each it denies, with the reason;
+- `deniedMessages` of `status.json` counts the messages denied since the
+  broker started;
+- the condition `Publishing` is `False` from the first denied message on, and
+  while the rule is not valid. Such a rule denies every message.
+
+What the allowlist does not cover:
+
+- The request for a seed token, which the broker sends to the console over
+  HTTPS and signs. It holds the resource name of the placement, and nothing
+  else.
+- Choria's own messages. Choria sends the site's facts, among them the UID of
+  `kube-system`, the broker's version and namespace, and the ID and state of
+  an emergency update, and its own events, without passing through the
+  broker's loop.
+- What the hub would take. The site's account on the hub may submit on any
+  subject, so the allowlist is a statement about the broker's code, not a
+  limit the hub enforces.
+- A message the broker spooled before an upgrade or a change of the rule,
+  while the uplink was down. It still goes out.
+- Where the pod may connect, which is the job of the
+  [network policy](#network).
 
 ## Claims, owners and reports
 
@@ -171,7 +335,7 @@ the broker's namespace: the person's email address or its domain must be
 listed, and the person and the cluster must hold fewer live claims than the
 caps. A claim outside it is reported `REFUSED`, with the reason of the rule,
 `POLICY_DOMAIN`, `POLICY_ADDRESS`, `POLICY_CAP_PER_PERSON` or
-`POLICY_CAP_PER_CLUSTER`, and a message that names it. A cluster with no
+`POLICY_CAP_PER_CLUSTER`. The broker's log names the rule with its values. A cluster with no
 `ClaimPolicy` allows nobody. The broker does not hold a refusal by the
 policy: it checks the claim again each time the console signs it again, so
 the claim passes once the policy allows it.
@@ -203,9 +367,9 @@ the console to sign it again.
 
 **Reports.** The broker watches the roots and reports each placement it
 holds whenever its root's state changes, and again at each start:
-`PENDING_BROKER`, `ROOT_NOT_READY`, while KRO makes what the root holds,
-with KRO's own words when it cannot apply the root, such as for a
-namespace of the root's name that another made; and `READY` once KRO
+`PENDING_BROKER`, `ROOT_NOT_READY`, while KRO makes what the root holds, or
+cannot, such as for a namespace of the root's name that another made, whose
+reason from KRO is in the broker's log; and `READY` once KRO
 reports the root `ACTIVE` and `Ready`. A `READY` report lists in
 `pending_members` the owners, editors and viewers with no account in the
 platform's Keycloak yet, which the broker reads from the root's
@@ -230,13 +394,14 @@ it adopts the namespace only when all of these hold:
    annotation, and is owned by no KRO instance; and admission admits the
    broker's label, which the distribution refuses on a reserved name and on
    what the platform keeps. The broker asks admission with a dry run.
-   Otherwise it reports `REFUSED`, `NAMESPACE_NOT_ADOPTABLE`, with what
-   failed.
+   Otherwise it reports `REFUSED`, `NAMESPACE_NOT_ADOPTABLE`. What admission
+   says is in the broker's log.
 2. The namespace holds the marker: the ConfigMap `holos-project-adoption`
    whose key `placement` is `projects/{project}/placements/{cluster}`. Only a
    person who may write in the namespace can make it. Otherwise it reports
-   `REFUSED`, `ADOPTION_PROOF_MISSING`, with the one `kubectl` command that
-   makes it. The owner runs it and confirms again.
+   `REFUSED`, `ADOPTION_PROOF_MISSING`. The console shows the one `kubectl`
+   command that makes it, and so does the broker's log. The owner runs it and
+   confirms again.
 
 A refusal changes nothing on the cluster, and the broker does not hold it.
 
@@ -333,8 +498,8 @@ each live claim whose `HolosAgent` it wrote:
 If the agent has not enrolled when the token expires, the broker mints
 another, after a wait of 1 minute that doubles with each try, up to 1 hour.
 A refusal of the console, such as while an owner's own token lives, is
-reported with the placement, `READY` with the console's words, and asked
-again after the same wait. The broker never revokes a person's token.
+reported with the placement, `READY` with a sentence that says so, and asked
+again after the same wait. The console's words are in the broker's log. The broker never revokes a person's token.
 
 A new claim of the project, with a higher counter, starts the seeding
 afresh. The broker keeps the seeding of each claim in
@@ -416,8 +581,8 @@ procedure, with who may sign.
 
 The broker writes its conditions to the ConfigMap `holos-broker-status`, as
 `status.json`, as the project agent writes its own. They are `Enrolled`,
-`UplinkConnected` and `IdentityValid`, with the agent's reasons, `Records`
-and `ImagePinned`. `Records` is:
+`UplinkConnected` and `IdentityValid`, with the agent's reasons, `Records`,
+`ImagePinned` and `Publishing`. `Records` is:
 
 | Status | Reason | Meaning |
 |---|---|---|
@@ -439,6 +604,14 @@ and `ImagePinned`. `Records` is:
 | `False` | `ImageNotPinned` | The StatefulSet runs an emergency image the broker holds no record of. |
 | `Unknown` | `StatefulSetUnreadable` | The broker could not read its StatefulSet. It tries again. |
 
+`Publishing` is:
+
+| Status | Reason | Meaning |
+|---|---|---|
+| `True` | `Allowed` | The [allowlist](#what-the-broker-sends) denied no message since the broker started. |
+| `False` | `PublishDenied` | It denied one, and the broker did not send it. The message says whether your `publishRule` did, or no rule of the release allows it. |
+| `False` | `PublishRuleInvalid` | The `publishRule` is not a CEL expression that evaluates to a bool, so the broker sends nothing. The message has the error. |
+
 `Enrolled` is `Unknown`, `ClusterIdentityUnknown`, while the broker cannot
 read the namespace `kube-system`. Each message ends with its remedy, in the
 words of the platform engineer who installed the broker.
@@ -455,12 +628,18 @@ words of the platform engineer who installed the broker.
 | `HOLOS_BROKER_FIRST_WRITE_BACKEND` | The base URL of the authenticator's first-write Backend, which creates a project's root as the person. |
 | `HOLOS_BROKER_CONSOLE_URL` | The console's base URL, where the broker mints seed tokens. Default the issuer URL. |
 | `HOLOS_BROKER_RELEASE_KEY` | The public key the broker trusts to sign its emergency update, ed25519 in its PKIX form in base64, in place of the Holos release key compiled in. For a test key. |
+| `HOLOS_BROKER_PUBLISH_RULE` | A CEL expression that narrows [what the broker sends](#what-the-broker-sends). Empty narrows nothing. |
 | `HOLOS_BROKER_CONSTRAINED_IMPERSONATION` | `false` where the cluster's API server has no constrained impersonation, so the broker creates a root as itself. Default `true`. |
-
-The broker acts on claims and owner changes only when the first four of
-these are set.
 | `KUBECONFIG` | Read only outside a pod: the kubeconfig to reach the API with. In a pod the broker uses its ServiceAccount. |
 | `SSL_CERT_DIR` | Set only with a CA: `/etc/ssl/certs:/etc/holos-broker/ca`, the system's certificates and the CA ConfigMap's. |
+
+The broker acts on claims and owner changes only when
+`HOLOS_BROKER_CLUSTER`, `HOLOS_BROKER_CONSOLE_ISSUER` and the two Backends are
+set.
+
+With no arguments, `holos-broker` runs the site. `holos-broker check-rule`
+tries a `publishRule`. With other arguments, it passes them to Machine Room's
+command line.
 
 ## Build and test
 

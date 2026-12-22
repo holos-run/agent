@@ -6,7 +6,6 @@ package broker
 import (
 	"fmt"
 	"os"
-	"strings"
 	"testing"
 
 	jose "github.com/go-jose/go-jose/v4"
@@ -96,8 +95,8 @@ func TestAdoptionAgainstAPIServer(t *testing.T) {
 		before := namespace(t, "checkout", metav1.ObjectMeta{Labels: map[string]string{"team": "pay"}})
 		claim(t, h, "checkout", 1)
 		r := wantReports(t, sub, "checkout", 1, consolev1.Placement_STATE_REFUSED, consolev1.Placement_REASON_ADOPTION_PROOF_MISSING)
-		if cmd := delegation.AdoptionCommand("checkout", testPlacement); !strings.Contains(r.GetMessage(), cmd) {
-			t.Fatalf("the message %q does not give the command %q", r.GetMessage(), cmd)
+		if r.GetMessage() != wordsAdoptNoProof {
+			t.Fatalf("the message is %q", r.GetMessage())
 		}
 		unchanged(t, h, before)
 
@@ -129,9 +128,9 @@ func TestAdoptionAgainstAPIServer(t *testing.T) {
 		meta          metav1.ObjectMeta
 		want          string
 	}{
-		{"tracked by Argo CD", "tracked", metav1.ObjectMeta{Annotations: map[string]string{argocdTracking: "x:/Namespace:x/tracked"}}, "Argo CD tracks it"},
-		{"owned by a KRO instance", "owned", metav1.ObjectMeta{Labels: map[string]string{kroApplySet: "applyset-x"}}, "another KRO instance owns it"},
-		{"reserved by admission", "platform-dns", metav1.ObjectMeta{}, "a reserved name"},
+		{"tracked by Argo CD", "tracked", metav1.ObjectMeta{Annotations: map[string]string{argocdTracking: "x:/Namespace:x/tracked"}}, wordsAdoptArgoCD},
+		{"owned by a KRO instance", "owned", metav1.ObjectMeta{Labels: map[string]string{kroApplySet: "applyset-x"}}, wordsAdoptKRO},
+		{"reserved by admission", "platform-dns", metav1.ObjectMeta{}, wordsAdoptRefused},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			h, sub := w.handlers(true)
@@ -140,8 +139,8 @@ func TestAdoptionAgainstAPIServer(t *testing.T) {
 			marker(t, tt.project, delegation.AdoptionPlacement(tt.project, testPlacement))
 			claim(t, h, tt.project, 1)
 			r := wantReports(t, sub, tt.project, 1, consolev1.Placement_STATE_REFUSED, consolev1.Placement_REASON_NAMESPACE_NOT_ADOPTABLE)
-			if !strings.Contains(r.GetMessage(), tt.want) {
-				t.Fatalf("the message is %q, want %q in it", r.GetMessage(), tt.want)
+			if r.GetMessage() != tt.want {
+				t.Fatalf("the message is %q, want %q", r.GetMessage(), tt.want)
 			}
 			unchanged(t, h, before)
 		})

@@ -166,7 +166,7 @@ func TestSeedingAgainstAPIServer(t *testing.T) {
 	now.Add(time.Hour)
 	h.SeedAll(ctx)
 	r := sub.reports(t)
-	if len(r) == 0 || r[len(r)-1].GetState() != consolev1.Placement_STATE_READY || !strings.Contains(r[len(r)-1].GetMessage(), "an owner created") {
+	if len(r) == 0 || r[len(r)-1].GetState() != consolev1.Placement_STATE_READY || r[len(r)-1].GetMessage() != wordsSeedRefused {
 		t.Fatalf("reports %v, want READY naming the refusal last", r)
 	}
 	// It is asked again after the backoff, not before.

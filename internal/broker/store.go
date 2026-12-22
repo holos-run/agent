@@ -44,7 +44,8 @@ type Placement struct {
 	// the claim policy counts projects per person.
 	Person string `json:"person"`
 	// Refused is the reason the broker refused the claim, unset when it
-	// did not, and Message its words.
+	// did not, and Message the cluster's words for it, which stay on the
+	// cluster.
 	Refused consolev1.Placement_Reason `json:"refused,omitempty"`
 	Message string                     `json:"message,omitempty"`
 
@@ -85,8 +86,8 @@ type AgentSeed struct {
 	Tries int       `json:"tries,omitempty"`
 	Next  time.Time `json:"next,omitzero"`
 	// Message says what stops the seeding, such as the console's refusal
-	// while an owner's own token lives. The broker reports it with the
-	// placement.
+	// while an owner's own token lives. The broker reports with the
+	// placement that something does, and not these words.
 	Message string `json:"message,omitempty"`
 }
 

@@ -4,6 +4,7 @@
 package broker
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -61,8 +62,8 @@ func TestClaimPolicyCheck(t *testing.T) {
 			case tc.want == consolev1.Placement_REASON_UNSPECIFIED:
 			case got == nil:
 				t.Fatalf("allowed, want %v", tc.want)
-			case got.Reason != tc.want || !strings.Contains(got.Message, tc.words):
-				t.Fatalf("got %v %q, want %v naming %q", got.Reason, got.Message, tc.want, tc.words)
+			case got.Reason != tc.want || !strings.Contains(got.Detail, tc.words) || !slices.Contains(placementWords, got.Message):
+				t.Fatalf("got %v %q %q, want %v naming %q", got.Reason, got.Message, got.Detail, tc.want, tc.words)
 			}
 		})
 	}

@@ -11,13 +11,15 @@ import (
 	"strconv"
 	"time"
 
-	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/holos-run/api/delegation"
 	delegationv1 "github.com/holos-run/api/gen/holos/console/delegation/v1"
 	consolev1 "github.com/holos-run/api/gen/holos/console/v1"
+
+	"github.com/holos-run/agent/internal/allowlist"
+	"github.com/holos-run/agent/internal/status"
 )
 
 // The submissions of a report wait in Machine Room's spool at most
@@ -43,8 +45,20 @@ type Submitter interface {
 // is made from what the report says, not when: a handler that acts on a
 // replayed record and reports the same outcome again sends a duplicate
 // the streams drop.
+//
+// Everything passes the outbound allowlist first. A message it denies is
+// not an error of the Reporter's methods: the broker has done what the
+// message tells of, trying again would change nothing, and a rule of the
+// platform's that keeps a report in the cluster must not stop the broker's
+// work, such as the end of a hold. The condition Publishing says so.
 type Reporter struct {
 	Submitter Submitter
+	// Gate submits the messages the outbound allowlist allows. Nil denies
+	// every message.
+	Gate *allowlist.Gate
+	// Conditions is where the Reporter sets Publishing when a message is
+	// denied. With none, it sets nothing.
+	Conditions Conditions
 	// Now returns the time. time.Now if nil.
 	Now func() time.Time
 }
@@ -62,8 +76,8 @@ func (r *Reporter) ReportPlacement(rep *consolev1.PlacementReport) error {
 	if rep.ReportTime == nil {
 		rep.ReportTime = timestamppb.New(r.now())
 	}
-	// The message is part of what the report says: KRO's words for a root
-	// it cannot apply change while the state and reason stay.
+	// The message is part of what the report says: it can change while the
+	// state and reason stay.
 	msg := sha256.Sum256([]byte(rep.GetMessage()))
 	id := "placement/" + rep.GetPlacement() + "/" + strconv.FormatInt(rep.GetPlacementGeneration(), 10) +
 		"/" + rep.GetState().String() + "/" + rep.GetReason().String() + "/" + hex.EncodeToString(msg[:8])
@@ -105,14 +119,32 @@ func (r *Reporter) ReportClaimPolicy(p *consolev1.ClaimPolicy) error {
 }
 
 func (r *Reporter) submit(subject, id string, m proto.Message) error {
-	b, err := protojson.Marshal(m)
-	if err != nil {
-		return fmt.Errorf("encode the %s submission: %w", subject, err)
+	err := r.Gate.Publish(r.Submitter, subject, id, m)
+	if !errors.Is(err, allowlist.ErrDenied) && !errors.Is(err, allowlist.ErrRuleInvalid) {
+		return err
 	}
-	if err := r.Submitter.Submit(subject, id, b); err != nil {
-		return fmt.Errorf("submit %s: %w", subject, err)
+	if r.Conditions != nil {
+		r.Conditions.Set(deniedCondition(err))
 	}
 	return nil
+}
+
+// deniedCondition is Publishing after err, an error of the outbound
+// allowlist.
+func deniedCondition(err error) status.Condition {
+	if errors.Is(err, allowlist.ErrRuleInvalid) {
+		return status.Condition{Type: Publishing, Status: status.False, Reason: status.PublishRuleInvalid, Message: err.Error()}
+	}
+	return status.Condition{Type: Publishing, Status: status.False, Reason: status.PublishDenied,
+		Message: "the broker did not send a message to the console: " + err.Error()}
+}
+
+// PublishingCondition is Publishing as the broker starts with the gate.
+func PublishingCondition(g *allowlist.Gate) status.Condition {
+	if err := g.Invalid(); err != nil {
+		return deniedCondition(err)
+	}
+	return status.Condition{Type: Publishing, Status: status.True, Reason: Allowed, Message: "the outbound allowlist denied no message since the broker started"}
 }
 
 func (r *Reporter) now() time.Time {
