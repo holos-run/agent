@@ -12,9 +12,11 @@ import (
 	"strings"
 	"time"
 
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 
@@ -50,8 +52,26 @@ const (
 	WritesIdentityFormat        = "project-root-%s-writes-identity"
 )
 
+// The labels the distro's root definition puts on a root's namespace:
+// RootLabel holds the root's name, and ReleasedLabel is "true" while the
+// root holds releasedAt. An admission policy of the distro refuses every
+// write of a person in a namespace whose ReleasedLabel is "true".
+const (
+	RootLabel     = "console.holos.run/project-root"
+	ReleasedLabel = "console.holos.run/released"
+)
+
+// The ClusterRoles the platform binds to its own accounts in a root's
+// namespace, the writes impersonator's and the broker's, which no person
+// may bind: RBAC lets them grant only what they hold.
+var platformRoles = map[string]bool{"delegated-writes-contracts": true, "holos-broker-seed": true}
+
 // The intervals of the holds.
 const (
+	// DefaultLockWait is how long a release waits for KRO to mark the
+	// namespace as released before it fails, and is tried again.
+	DefaultLockWait = 5 * time.Second
+	lockPoll        = 500 * time.Millisecond
 	// DefaultHoldInterval is how often the broker looks at the projects it
 	// released: it cuts their access again, deletes a root whose hold
 	// ended, and reports a namespace that is gone.
@@ -172,6 +192,16 @@ func (h *Handlers) holdRelease(ctx context.Context, project string, p Placement)
 	}
 	if err := h.cutAccess(ctx, project); err != nil {
 		return err
+	}
+	if root.GetDeletionTimestamp() == nil {
+		if err := h.cutGranted(ctx, project); err != nil {
+			// The root's deletion ends all access, so nothing here holds
+			// it back once the hold ended.
+			if h.now().Before(p.DeleteAt) {
+				return err
+			}
+			h.Log.Warnf("Deleting the root of project %s with access people granted there not cut: %v", project, err)
+		}
 	}
 	if err := h.report(project, p, consolev1.Placement_STATE_RELEASED, consolev1.Placement_REASON_RELEASED_BY_USER,
 		wordsReleased, p.DeleteAt, nil); err != nil {
@@ -306,6 +336,108 @@ func (h *Handlers) cutAccess(ctx context.Context, project string) error {
 		}
 	}
 	return nil
+}
+
+// cutGranted deletes, as the broker itself, the RoleBindings that people
+// made by hand in a released project's namespace, before or after the
+// claim. It waits until the namespace is marked as released, so that nobody
+// can make one again after it looked. A claim again does not bring them
+// back, so each one is logged in full. It touches no namespace but the
+// root's own.
+func (h *Handlers) cutGranted(ctx context.Context, project string) error {
+	if ours, err := h.waitLocked(ctx, project); err != nil || !ours {
+		return err
+	}
+	bindings := h.Dynamic.Resource(roleBindingResource).Namespace(project)
+	list, err := bindings.List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return fmt.Errorf("release project %s: list the RoleBindings of its namespace: %w", project, err)
+	}
+	for i := range list.Items {
+		var rb rbacv1.RoleBinding
+		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(list.Items[i].Object, &rb); err != nil {
+			return fmt.Errorf("release project %s: read RoleBinding %s: %w", project, list.Items[i].GetName(), err)
+		}
+		if !grantsPeople(&rb) {
+			continue
+		}
+		err := bindings.Delete(ctx, rb.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &rb.UID}})
+		switch {
+		case err == nil:
+			subjects := make([]string, 0, len(rb.Subjects))
+			for _, s := range rb.Subjects {
+				name := s.Name
+				if s.Namespace != "" {
+					name = s.Namespace + "/" + name
+				}
+				subjects = append(subjects, s.Kind+" "+name)
+			}
+			h.Log.Infof("Released project %s: deleted RoleBinding %s, made by hand, of %s %s to %s", project, rb.Name, rb.RoleRef.Kind, rb.RoleRef.Name, strings.Join(subjects, ", "))
+		case apierrors.IsNotFound(err):
+		default:
+			return fmt.Errorf("release project %s: delete RoleBinding %s, made by hand: %w", project, rb.Name, err)
+		}
+	}
+	return nil
+}
+
+// grantsPeople reports whether a RoleBinding of a released project's
+// namespace gives access to anyone but the namespace's own ServiceAccounts,
+// which its workloads run as, and the platform's own accounts. A
+// ServiceAccount of another namespace counts as a person's, since a person
+// may hold its token. A RoleBinding of a workload and a person both counts
+// too: the broker may not write one without the person, as RBAC would ask
+// it to hold the role.
+func grantsPeople(rb *rbacv1.RoleBinding) bool {
+	if rb.RoleRef.Kind == "ClusterRole" && platformRoles[rb.RoleRef.Name] {
+		return false
+	}
+	for _, s := range rb.Subjects {
+		switch {
+		case s.Kind == rbacv1.ServiceAccountKind && (s.Namespace == rb.Namespace || s.Namespace == ""):
+		case s.Kind == rbacv1.GroupKind && s.Name == "system:serviceaccounts:"+rb.Namespace:
+		case s.Kind == rbacv1.UserKind && strings.HasPrefix(s.Name, "system:serviceaccount:"+rb.Namespace+":"):
+		default:
+			return true
+		}
+	}
+	return false
+}
+
+// waitLocked waits until KRO marked a released root's namespace as
+// released. It returns false, and waits for nothing, when there is no
+// namespace or it is not the root's.
+func (h *Handlers) waitLocked(ctx context.Context, project string) (bool, error) {
+	var waited time.Duration
+	for {
+		ns, err := h.Dynamic.Resource(namespaceResource).Get(ctx, project, metav1.GetOptions{})
+		switch {
+		case apierrors.IsNotFound(err):
+			return false, nil
+		case err != nil:
+			return false, fmt.Errorf("read the namespace %s: %w", project, err)
+		case ns.GetLabels()[RootLabel] != project:
+			return false, nil
+		}
+		locked := ns.GetLabels()[ReleasedLabel] == "true"
+		if locked && waited == 0 {
+			return true, nil
+		}
+		if !locked && waited >= positive(h.LockWait, DefaultLockWait) {
+			return false, fmt.Errorf("release project %s: its namespace is not marked %s=true after %s, which KRO does from the root", project, ReleasedLabel, waited)
+		}
+		// Once it is marked, one more turn lets the API server's admission
+		// see the label too.
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-time.After(lockPoll):
+		}
+		if locked {
+			return true, nil
+		}
+		waited += lockPoll
+	}
 }
 
 // revive clears the release of a project the broker released and has not

@@ -451,18 +451,30 @@ the broker acts only on a root it made for a claim it acted on:
    `{project}-editors-holos-api` and `{project}-viewers-holos-api`, the writes impersonator's identity grant, the ClusterRole
    `project-root-{project}-writes-identity`, and the project agent's
    `HolosAgent`, whose workload KRO then deletes. Workloads keep running.
-3. Only then it reports `RELEASED`, with the delete time as `purge_time`.
-4. When the delete time passes, it deletes the root as itself, and KRO
+3. It waits until KRO marked the namespace `console.holos.run/released=true`,
+   from the root's `releasedAt`. The distribution's admission policy then
+   refuses every write of a person there, so nobody grants themselves
+   access again. Then it lists the namespace's RoleBindings and deletes the
+   ones people made by hand, before or after the claim: each one with a
+   subject that is not a ServiceAccount of the namespace itself, except the
+   platform's own two. This stops reads too. The broker logs the name, the
+   role and the subjects of each one it deletes.
+4. Only then it reports `RELEASED`, with the delete time as `purge_time`.
+5. When the delete time passes, it deletes the root as itself, and KRO
    deletes the namespace. Once the namespace is gone it reports `DELETED`,
    with the time it saw it gone as `purge_time`.
 
 Every 30 seconds the broker takes these steps again for each project it
-released, so an access object made again meanwhile is deleted again.
+released, so an access object made again meanwhile is deleted again. If the
+namespace is not marked within 5 seconds, the release fails and the broker
+tries it again; the console shows it as releasing until then. A namespace
+of the project's name that is not the root's is never touched.
 
 A claim of the same project before the delete time clears the stamp from
 the root and makes no new root: KRO renders everyone's access again, and
 the broker writes and seeds a fresh project agent when the console asks for
-it. A claim after `DELETED` is a new claim, which makes a new root.
+it. The RoleBindings people made by hand do not come back: an owner makes
+them again. A claim after `DELETED` is a new claim, which makes a new root.
 
 A release of a project whose claim the broker refused, or of which it holds
 no claim, touches no root: the broker reports `DELETED` at once. A record
@@ -472,8 +484,11 @@ After it deleted a root, the broker keeps the placement's counter as a
 tombstone for a day, so a claim signed before the release cannot make the
 root again.
 
-Not cut at release: workload service accounts, and RoleBindings a person
-made by hand in the namespace. They end with the namespace.
+Not cut at release: the namespace's own ServiceAccounts, which its
+workloads run as, and their RoleBindings. A person who holds a token of one
+can still read what that ServiceAccount may until the token expires or the
+namespace is deleted. A RoleBinding that names both such a ServiceAccount
+and a person is deleted, so give a workload a RoleBinding of its own.
 
 ## Seeding the project agent
 
