@@ -334,6 +334,8 @@ pod_spec="$(kubectl -n "$kro_ns" get pod holos-agent-0 -o json)"
 env_of() { jq -r --arg n "$1" '.spec.containers[0].env[] | select(.name == $n) | .value' <<<"$pod_spec"; }
 equals "the delivery mode" "$(env_of HOLOS_AGENT_DELIVERY_MODE)" "ChangeTicket"
 equals "the publish rule" "$(env_of HOLOS_AGENT_PUBLISH_RULE)" "true"
+kubectl -n "$kro_ns" exec holos-agent-0 -- /holos-agent check-rule 'message.active_preview_count < 100' ||
+  fail "check-rule in the pod"
 equals "SSL_CERT_DIR" "$(env_of SSL_CERT_DIR)" "/etc/ssl/certs:/etc/holos-agent/ca"
 equals "the volume, kept" "$(kubectl -n "$kro_ns" get pvc state-holos-agent-0 -o jsonpath='{.metadata.uid}')" "$pvc_uid"
 equals "the owners, kept" "$(key_owners "$kro_ns")" "$owners"

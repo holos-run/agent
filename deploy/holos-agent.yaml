@@ -153,8 +153,9 @@ spec:
             # OverTheAir or ChangeTicket.
             - name: HOLOS_AGENT_DELIVERY_MODE
               value: OverTheAir
-            # A CEL expression over what the agent publishes. Empty publishes
-            # what the agent's own code publishes.
+            # A CEL expression that narrows what the agent's own code
+            # publishes. Empty narrows nothing. One that is not valid
+            # publishes nothing.
             - name: HOLOS_AGENT_PUBLISH_RULE
               value: ""
             # To trust your own CA, such as a proxy's that signs TLS: make a

@@ -18,7 +18,13 @@
 // the Kubernetes API from inside its pod, or through the kubeconfig
 // KUBECONFIG names.
 //
-// With arguments it hands them to Machine Room's command line unchanged.
+// What the agent's own code publishes passes the outbound allowlist first:
+// the rules of package usage, and the HolosAgent's publishRule, from
+// HOLOS_AGENT_PUBLISH_RULE.
+//
+// "holos-agent check-rule <expression>" tries a publishRule on a sample
+// report, and connects to nothing. With other arguments it hands them to
+// Machine Room's command line unchanged.
 // Machine Room refreshes its facts that way, by running
 // "holos-agent facts --config <file>".
 package main
@@ -36,6 +42,7 @@ import (
 	machineroom "github.com/choria-io/machine-room"
 	"github.com/sirupsen/logrus"
 
+	"github.com/holos-run/agent/internal/allowlist"
 	"github.com/holos-run/agent/internal/enroll"
 	"github.com/holos-run/agent/internal/facts"
 	"github.com/holos-run/agent/internal/layout"
@@ -69,7 +76,14 @@ const (
 // products is not set yet, so it is site.NoProductKey, which nobody holds.
 const machineSigningKey = site.NoProductKey
 
+// publishRuleEnv is the customer's rule of what the agent publishes, which
+// a HolosAgent sets from publishRule.
+const publishRuleEnv = "HOLOS_AGENT_PUBLISH_RULE"
+
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == checkRuleCommand {
+		os.Exit(checkRule(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
+	}
 	if err := run(); err != nil {
 		fmt.Fprintf(os.Stderr, "holos-agent: %v\n", err)
 		os.Exit(1)
@@ -125,17 +139,25 @@ func run() error {
 
 	opts.Args = []string{"run", "--config", configFile}
 	opts.ReadyFunc = site.Ready(conditions)
-	// The usage reporter runs beside the enrolled site's server. Every
-	// report passes the publish rule, which this release does not apply
-	// yet: usage.AllowAll is where it goes.
+	// A publishRule that is not valid denies every report. The agent
+	// enrolls and runs on, and says so in its condition Reporting.
+	gate, err := allowlist.New(usage.Publisher(), os.Getenv(publishRuleEnv), log)
+	if err != nil {
+		return err
+	}
+	if err := gate.Invalid(); err != nil {
+		log.Warnf("%s: %v", publishRuleEnv, err)
+	}
+	conditions.CountDenied(gate.Denied)
 	opts.Plugins["holos_renewal"] = renew.Plugin(configDir)
+	// The usage reporter runs beside the enrolled site's server.
 	opts.Plugins["holos_usage"] = usage.Plugin(usage.Options{
 		Version:    version,
 		Namespace:  sf.Namespace,
 		Dynamic:    dyn,
 		Discovery:  client.Discovery(),
 		Conditions: conditions,
-		Publish:    usage.AllowAll,
+		Gate:       gate,
 	})
 	app, err := machineroom.New(opts)
 	if err != nil {

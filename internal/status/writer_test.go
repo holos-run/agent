@@ -291,6 +291,27 @@ func TestCountReconnects(t *testing.T) {
 	}
 }
 
+func TestCountDenied(t *testing.T) {
+	f := newWriterFixture(t)
+	if s := f.w.Status(); s.DeniedMessages != nil {
+		t.Fatalf("got %d with no allowlist, want none", *s.DeniedMessages)
+	}
+	n := int64(0)
+	f.w.CountDenied(func() int64 { return n })
+	before, err := changeKey(f.w.Status())
+	if err != nil {
+		t.Fatal(err)
+	}
+	n = 1
+	s := f.w.Status()
+	if s.DeniedMessages == nil || *s.DeniedMessages != 1 {
+		t.Fatalf("got %v", s.DeniedMessages)
+	}
+	if after, _ := changeKey(s); string(after) == string(before) {
+		t.Error("a denied message makes no write")
+	}
+}
+
 // TestSetIf sets a condition only while it has the reason given, so a
 // later value another goroutine set is kept.
 func TestSetIf(t *testing.T) {

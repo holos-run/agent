@@ -81,6 +81,7 @@ type Writer struct {
 	status     Status
 	logged     map[ConditionType]time.Time
 	reconnects func() int64
+	denied     func() int64
 	changed    chan struct{}
 
 	// Flush's own state, under flushMu.
@@ -226,6 +227,15 @@ func (w *Writer) CountReconnects(f func() int64) {
 	w.signal()
 }
 
+// CountDenied has the status carry the count f returns as DeniedMessages.
+// It does not have Run write: a program calls it before it looked at any
+// condition.
+func (w *Writer) CountDenied(f func() int64) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.denied = f
+}
+
 // Status returns a copy of the status.
 func (w *Writer) Status() Status {
 	w.mu.Lock()
@@ -237,6 +247,10 @@ func (w *Writer) Status() Status {
 	if w.reconnects != nil {
 		n := w.reconnects()
 		s.UplinkReconnects = &n
+	}
+	if w.denied != nil {
+		n := w.denied()
+		s.DeniedMessages = &n
 	}
 	return s
 }
@@ -264,7 +278,7 @@ func (w *Writer) Run(ctx context.Context) {
 }
 
 // Flush writes the status to File and to the ConfigMap, each if a
-// condition's status or reason, or the count of reconnects, changed since
+// condition's status or reason, or a count, changed since
 // its last write, or Interval passed since then. A message that changed
 // alone waits for the Interval, so a message that names an address does
 // not make a write at each probe. The ConfigMap is not written while the
@@ -318,9 +332,9 @@ func (w *Writer) Flush(ctx context.Context) error {
 }
 
 // changeKey returns what of s a change of makes a write: each condition's
-// type, status and reason, and the count of reconnects.
+// type, status and reason, and the counts.
 func changeKey(s Status) ([]byte, error) {
-	k := Status{UplinkReconnects: s.UplinkReconnects}
+	k := Status{UplinkReconnects: s.UplinkReconnects, DeniedMessages: s.DeniedMessages}
 	for _, c := range s.Conditions {
 		k.Conditions = append(k.Conditions, Condition{Type: c.Type, Status: c.Status, Reason: c.Reason})
 	}

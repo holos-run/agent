@@ -32,8 +32,8 @@ This release enrolls the site from a provisioning Secret, replicates to
 the uplink, as Machine Room does, reports the namespace's previews to the
 console, as [Usage reports](#usage-reports) says, and writes its conditions
 to the ConfigMap `holos-agent-status`. It renews its identity, as
-[Renewal](#renewal) says. It does not apply the publish rule yet. A later
-release adds that.
+[Renewal](#renewal) says. What its own code publishes passes an allowlist,
+as [What the agent publishes](#what-the-agent-publishes) says.
 
 ## What it may reach
 
@@ -85,7 +85,7 @@ spec is optional:
 | Field | Meaning |
 |---|---|
 | `deliveryMode` | `OverTheAir`, the default, or `ChangeTicket`. The agent reports it as the `delivery_mode` fact. |
-| `publishRule` | A CEL expression over what the agent's own code publishes. Empty publishes all of it. |
+| `publishRule` | A CEL expression that narrows what the agent's own code publishes: see [What the agent publishes](#what-the-agent-publishes). Empty narrows nothing. |
 | `caBundle` | The name of a ConfigMap in the namespace whose PEM certificates the agent trusts beside the system's, such as a TLS proxy's CA. |
 
 KRO expands it into the agent's ServiceAccount, its RoleBinding to `admin`,
@@ -122,7 +122,8 @@ The `HolosAgent`'s `status.conditions` are, in order:
     {"type": "IdentityValid", "status": "True", "reason": "Valid", "message": "the site's identity is valid until 2027-12-18T06:00:00Z"}
   ],
   "lastProbeTime": "2026-12-18T06:00:00Z",
-  "uplinkReconnects": 0
+  "uplinkReconnects": 0,
+  "deniedMessages": 0
 }
 ```
 
@@ -412,8 +413,81 @@ The agent waits 10 seconds after the server starts before its first report,
 so a directive that pauses or stops it reaches the site first. `Reporting`
 is `True` once a report with counts is spooled.
 
-Every report passes the publish rule before it is spooled. This release
-does not apply `publishRule` yet, and allows every report.
+Every report passes the allowlist of
+[What the agent publishes](#what-the-agent-publishes) before it is spooled.
+
+### What the agent publishes
+
+Everything the agent's own code sends to the console passes an allowlist
+first, which denies what no rule allows. Today that is one message, the
+usage report, and one rule, a [CEL](https://cel.dev) expression, which is
+compiled into the image, so the image's signature is the rule's too:
+
+```
+subject == "holos.console.usage" &&
+fields.all(f, f in [
+  "name", "cluster", "request_id", "observe_time", "agent_version",
+  "active_preview_count", "ready_preview_count", "progressing_preview_count",
+  "sleeping_preview_count", "failed_preview_count"
+]) &&
+message.name.matches("^projects/[a-z0-9-]{1,63}/placements/[a-z0-9-]{1,63}/agents/[a-z0-9-]{1,63}$") &&
+(message.cluster == "" || message.cluster.matches("^organizations/[a-z0-9-]{1,63}/clusters/[a-z0-9-]{1,63}$")) &&
+message.request_id.matches("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$") &&
+message.agent_version.matches("^[0-9A-Za-z.+_-]{1,64}$")
+```
+
+So a report holds names, IDs, a version, a time and counts. A field the rule
+does not name is denied, and none of the named ones has room for text.
+
+`publishRule` of the `HolosAgent` is a rule of your own. The agent publishes
+a message only when its own rule and yours both allow it, so yours can
+narrow what leaves the namespace and can never widen it. It is a CEL
+expression that evaluates to a bool, over the same three variables:
+
+| Variable | Type | Meaning |
+|---|---|---|
+| `subject` | string | The submission subject, `holos.console.usage`. |
+| `message` | `holos.console.v1.ReportUsageSnapshotRequest` | The report, with the protobuf names of its fields, such as `message.active_preview_count`. A field that is not set has its zero value. |
+| `fields` | list of strings | The names of the fields the report sets. A count of 0 is not set. |
+
+An empty `publishRule` adds nothing. `false` publishes nothing. Try a rule
+before you apply it, on a sample report or on one of your own:
+
+```bash
+docker run --rm ghcr.io/holos-run/agent@sha256:<digest> \
+  check-rule 'message.active_preview_count < 100'
+```
+
+It prints the report and whether the agent would publish it, and exits 0 if
+it would, 1 if it would not and 2 if the rule is not valid. `--report FILE`
+reads a report in protobuf JSON from a file, or from standard input with
+`-`. It connects to nothing.
+
+To see the allowlist work:
+
+- the agent logs one line for each message it publishes, with its subject,
+  its ID and its size, and one for each it denies, with the reason;
+- `deniedMessages` of `status.json` counts the messages denied since the
+  agent started;
+- `Reporting` is `False` with the reason `PublishDenied` while a report is
+  denied, and `PublishRuleInvalid`, with the error, while the `publishRule`
+  does not compile. Such a rule denies every report. The agent stays
+  enrolled and connected, and the console shows it `STALE`, since it gets no
+  report.
+
+A change of `publishRule` restarts the Pod. A report the agent spooled before
+that, while the uplink was down, still goes out.
+
+What the allowlist does not cover:
+
+- Choria's own messages. Choria sends the site's facts, which the top of
+  this file lists, and its own events, such as that the server started,
+  without passing through the agent's code.
+- What the hub would take. The site's account on the hub may submit on any
+  subject, so the allowlist is a statement about the agent's code, not a
+  limit the hub enforces.
+- Where the pod may connect. That is the network's job:
+  [docs/rbac-and-egress.md](docs/rbac-and-egress.md).
 
 `uplinkReconnects`, and the fact `uplink_reconnects`, are about how many times
 Machine Room's connections to the uplink reconnected since the agent
@@ -451,7 +525,8 @@ misses reconnects the log leaves out. They are absent before then.
 | `Reporting` | `False` | `StacksUnavailable` | The agent reports 0 previews: the cluster serves no Stack kind, since the Holos API is not installed, or the agent may not list Stacks. | On a cluster without the Holos API, none: the namespace has no previews. Otherwise apply `holos-agent-stacks-rbac.yaml`, or have reading Stacks aggregated into `admin`. |
 | `Reporting` | `False` | `SubmitFailed` | The agent could not hand its report to Machine Room's spool, or the enrolled configuration does not name the agent. | Check the agent's volume and its log. |
 | `Reporting` | `False` | `NotPlaced` | The site enrolled with a configuration that names no cluster, so the hub would drop its reports; the agent sends none. | Issue a new token for the project's placement on this cluster and apply its Secret, so the site enrolls again. |
-| `Reporting` | `False` | `PublishRuleInvalid` | The `publishRule` is not a CEL expression the agent can apply. A later release applies it. | Fix `publishRule`. |
+| `Reporting` | `False` | `PublishRuleInvalid` | The `publishRule` is not a CEL expression that evaluates to a bool, so the agent publishes nothing. The message has the error. | Fix `publishRule`; try it with `holos-agent check-rule`. |
+| `Reporting` | `False` | `PublishDenied` | The [allowlist](#what-the-agent-publishes) denied the last report. The message says whether your `publishRule` did, or no rule of the release allows it. | If your `publishRule` should not, change it. If no rule of the release allows it, read the agent's log and install another release. |
 | `IdentityValid` | `Unknown` | `NotEnrolled` | The site has no identity yet. | |
 | `IdentityValid` | `True` | `Valid` | The site's identity is valid for more than 30 days, or does not expire. | |
 | `IdentityValid` | `True` | `IdentityExpiring` | The site's identity expires within 30 days. The console renews it: see [Renewal](#renewal). | |
@@ -460,6 +535,11 @@ misses reconnects the log leaves out. They are absent before then.
 | `IdentityValid` | `True` | `RenewalFailed` | The last renewal failed, and the site runs on the identity it had. The console sends another token within a day while the agent is connected. | None yet. If it fails again, read the agent's log and its renewal in the console, and before the identity expires, issue a new token. |
 
 ## Upgrade notes
+
+From v0.14.0: v0.15.0 applies `publishRule`, which earlier ones
+ignored. Try a `publishRule` that is set already with
+`holos-agent check-rule` before you upgrade: one that does not compile, or
+that denies the usage report, stops the agent's reports.
 
 From v0.12.0: v0.13.0 is the first release that renews its identity. An
 agent of an earlier release stops when its identity expires, 90 days after
@@ -526,7 +606,8 @@ both to its status ConfigMap, and stops it with SIGTERM. The unit tests of
 `internal/enroll` follow enrollment across Machine Room's restart against a
 fake API and hub, and reach each reason the agent sets from the failure that
 causes it; those of `internal/uplink` probe a NATS server in operator mode
-that refuses, revokes and limits the site; those of `internal/usage` count
+that refuses, revokes and limits the site; those of `internal/allowlist` hold rules
+against messages; those of `internal/usage` count
 a table of Stack states, follow the directive's three modes, build the
 report and spool it, and read the directive from a NATS key-value bucket;
 those of `internal/status` write
@@ -576,11 +657,12 @@ test/e2e/run.sh
 | `HOLOS_AGENT_ORGANIZATION` | The organization the namespace belongs to. The manifests leave it empty, and the agent reports the organization the provisioning token was issued for, which enrollment writes to `plugin.holos.organization` in Machine Room's configuration file. Set, it overrides that. |
 | `HOLOS_AGENT_PROJECT` | The project the namespace belongs to. The manifests leave it empty, and the agent reports the project the provisioning token was issued for, which enrollment writes to `plugin.holos.project` in Machine Room's configuration file. Set, it overrides that. |
 | `HOLOS_AGENT_DELIVERY_MODE` | `OverTheAir`, the default, or `ChangeTicket`. A `HolosAgent` sets it from `deliveryMode`. |
-| `HOLOS_AGENT_PUBLISH_RULE` | A CEL expression over what the agent publishes. A `HolosAgent` sets it from `publishRule`. This release ignores it and publishes every usage report; a later one applies it. |
+| `HOLOS_AGENT_PUBLISH_RULE` | A CEL expression that narrows [what the agent publishes](#what-the-agent-publishes). A `HolosAgent` sets it from `publishRule`. Empty narrows nothing. |
 | `KUBECONFIG` | Read only outside a pod: the kubeconfig to reach the API with. In a pod the agent uses its ServiceAccount. |
 | `SSL_CERT_DIR` | Set only with a CA: `/etc/ssl/certs:/etc/holos-agent/ca`, the system's certificates and the CA ConfigMap's. |
 
-With no arguments, `holos-agent` runs the site. With arguments, it passes them
+With no arguments, `holos-agent` runs the site. `holos-agent check-rule` tries
+a `publishRule`. With other arguments, it passes them
 to Machine Room's command line, as `holos-agent --help` shows.
 
 ## License

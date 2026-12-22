@@ -22,11 +22,11 @@ import (
 	"time"
 
 	"github.com/sirupsen/logrus"
-	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	consolev1 "github.com/holos-run/api/gen/holos/console/v1"
 
+	"github.com/holos-run/agent/internal/allowlist"
 	"github.com/holos-run/agent/internal/status"
 	"github.com/holos-run/agent/internal/uplink"
 )
@@ -110,14 +110,6 @@ type Submitter interface {
 	Submit(subject, id string, payload []byte) error
 }
 
-// PublishFunc decides whether the agent may publish a report. The
-// publishRule of the HolosAgent, a CEL allowlist, is applied here.
-type PublishFunc func(*consolev1.ReportUsageSnapshotRequest) (bool, error)
-
-// AllowAll is the PublishFunc of a release that does not apply the
-// publishRule yet: it allows every report.
-func AllowAll(*consolev1.ReportUsageSnapshotRequest) (bool, error) { return true, nil }
-
 // Conditions are where the Reporter sets the condition Reporting.
 // *status.Writer is one.
 type Conditions interface {
@@ -131,8 +123,9 @@ type Reporter struct {
 	Stacks     StackCounter
 	Directives DirectiveSource
 	Submitter  Submitter
-	// Publish decides whether a report is submitted. Nil is AllowAll.
-	Publish    PublishFunc
+	// Gate submits the reports the outbound allowlist allows. Nil denies
+	// every report.
+	Gate       *allowlist.Gate
 	Conditions Conditions
 	Log        *logrus.Entry
 	// DefaultInterval is the interval until a directive sets one.
@@ -221,27 +214,17 @@ func (r *Reporter) Step(ctx context.Context) (time.Duration, bool) {
 		m.FailedPreviewCount = c.Failed
 	}
 
-	publish := r.Publish
-	if publish == nil {
-		publish = AllowAll
-	}
-	ok, err := publish(m)
-	if err != nil || !ok {
-		why := "the publish rule does not allow it"
-		if err != nil {
-			why = err.Error()
+	if err := r.Gate.Publish(r.Submitter, Subject, m.GetRequestId(), m); err != nil {
+		reason := status.SubmitFailed
+		msg := fmt.Sprintf("the agent could not submit its usage report: %v", err)
+		switch {
+		case errors.Is(err, allowlist.ErrRuleInvalid):
+			reason, msg = status.PublishRuleInvalid, err.Error()
+		case errors.Is(err, allowlist.ErrDenied):
+			reason = status.PublishDenied
+			msg = fmt.Sprintf("the agent did not publish its usage report: %v", err)
 		}
-		r.log().Warnf("Not submitting usage report %s: %s", m.GetRequestId(), why)
-		return interval, false
-	}
-
-	b, err := protojson.Marshal(m)
-	if err != nil {
-		r.set(status.False, status.SubmitFailed, fmt.Sprintf("encode usage report: %v", err))
-		return interval, false
-	}
-	if err := r.Submitter.Submit(Subject, m.GetRequestId(), b); err != nil {
-		r.set(status.False, status.SubmitFailed, fmt.Sprintf("the agent could not spool usage report %s: %v", m.GetRequestId(), err))
+		r.set(status.False, reason, msg)
 		return interval, false
 	}
 	r.mu.Lock()

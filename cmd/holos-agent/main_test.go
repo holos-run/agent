@@ -205,6 +205,7 @@ func TestStartsAndWaitsForToken(t *testing.T) {
 		facts.NamespaceEnv + "=tax-team",
 		facts.OrganizationEnv + "=acme",
 		facts.ProjectEnv + "=tax",
+		publishRuleEnv + "=message.nope",
 	}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
@@ -265,6 +266,12 @@ func TestStartsAndWaitsForToken(t *testing.T) {
 		}
 	}
 	waitForStatus(status.ProvisioningTokenMissing)
+	// A publishRule that is not valid is said at the start, and does not
+	// keep the agent from enrolling.
+	waitFor("undefined field 'nope'")
+	if s, raw := api.lastStatus(); s.DeniedMessages == nil || *s.DeniedMessages != 0 {
+		t.Errorf("the status does not say 0 denied messages: %s", raw)
+	}
 
 	// It keeps waiting.
 	select {

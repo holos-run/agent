@@ -137,6 +137,9 @@ const (
 	// PublishRuleInvalid: the HolosAgent's publishRule is not a CEL
 	// expression the agent can apply.
 	PublishRuleInvalid Reason = "PublishRuleInvalid"
+	// PublishDenied: the outbound allowlist, the agent's own rules and the
+	// HolosAgent's publishRule, denied the last report.
+	PublishDenied Reason = "PublishDenied"
 
 	// IdentityValid.
 
@@ -185,7 +188,8 @@ var remedies = map[Reason]string{
 	StacksUnavailable:        "on a cluster without the Holos API, nothing: the namespace has no previews; otherwise let the agent's ServiceAccount list Stacks in this namespace: apply holos-agent-stacks-rbac.yaml, or ask the platform team to aggregate reading Stacks into admin",
 	NotPlaced:                "issue a new provisioning token in the Holos console for the project's placement on this cluster and apply the Secret its install URL serves, so the site enrolls again",
 	SubmitFailed:             "check the agent's volume and its log (kubectl logs statefulset/holos-agent)",
-	PublishRuleInvalid:       "fix publishRule of the HolosAgent: it must be a CEL expression that evaluates to a bool",
+	PublishRuleInvalid:       "fix publishRule of the HolosAgent: it must be a CEL expression that evaluates to a bool; try it with holos-agent check-rule",
+	PublishDenied:            "if the publishRule of the HolosAgent denied it and should not, change it, and try it with holos-agent check-rule; the console shows the agent STALE while it gets no report; if no rule of this release allows it, read the agent's log and install another release",
 	IdentityExpiring:         "",
 	RenewalFailed:            "none yet: the console sends another token within a day while the agent is connected; if it fails again, read the agent's log and its renewal in the Holos console, and before the identity expires, " + newToken,
 	IdentityExpired:          newToken,
@@ -238,6 +242,9 @@ type Status struct {
 	// to the uplink reconnected since the agent started, as Machine Room
 	// logs them. It is absent until Machine Room runs the site.
 	UplinkReconnects *int64 `json:"uplinkReconnects,omitempty"`
+	// DeniedMessages is how many messages the outbound allowlist denied
+	// since the agent started. It is absent for a program without one.
+	DeniedMessages *int64 `json:"deniedMessages,omitempty"`
 }
 
 // Set sets the condition of c's type to c, in place, or appends it.
