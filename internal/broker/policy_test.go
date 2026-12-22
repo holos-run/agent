@@ -89,6 +89,9 @@ func TestClaimPolicyFrom(t *testing.T) {
 		t.Fatalf("got %+v", p)
 	}
 	m := p.Proto()
+	if r := m.GetProjectRoles(); len(r) != 2 || r[0] != consolev1.ProjectRole_PROJECT_ROLE_EDITOR || r[1] != consolev1.ProjectRole_PROJECT_ROLE_VIEWER {
+		t.Errorf("the policy reports the project roles %v, want editor and viewer", r)
+	}
 	if m.GetHoldDuration().AsDuration() != time.Hour || m.GetMaxProjects() != 10 {
 		t.Fatalf("proto %v", m)
 	}

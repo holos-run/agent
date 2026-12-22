@@ -141,5 +141,8 @@ func (p ClaimPolicy) Proto() *consolev1.ClaimPolicy {
 		MaxProjectsPerPerson: int32(min(p.MaxProjectsPerPerson, 1<<31-1)),
 		MaxProjects:          int32(min(p.MaxProjects, 1<<31-1)),
 		HoldDuration:         durationpb.New(p.Hold),
+		// What the broker gives people beside owners. The console signs a
+		// project's editors and viewers for such a broker alone.
+		ProjectRoles: []consolev1.ProjectRole{consolev1.ProjectRole_PROJECT_ROLE_EDITOR, consolev1.ProjectRole_PROJECT_ROLE_VIEWER},
 	}
 }

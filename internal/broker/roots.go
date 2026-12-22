@@ -9,6 +9,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
+	"github.com/holos-run/api/delegation"
 	consolev1 "github.com/holos-run/api/gen/holos/console/v1"
 )
 
@@ -30,6 +31,18 @@ var RootResourceVersion = schema.GroupVersionResource{Group: RootGroup, Version:
 // where the cluster has no constrained impersonation.
 const CreatedForAnnotation = "console.holos.run/created-for"
 
+// The spec fields of a root that list the project's people by role, which
+// the broker writes from an owner change, and the field of its status that
+// lists the ones of them with no account in the platform's Keycloak yet,
+// which KRO writes from what holos-controller says of each group.
+const (
+	OwnersField         = "owners"
+	EditorsField        = "editors"
+	ViewersField        = "viewers"
+	OwnersRevisionField = "ownersRevision"
+	PendingMembersField = "pendingMembers"
+)
+
 // The states KRO writes to an instance's status.state, and the condition it
 // is ready by.
 const (
@@ -49,6 +62,37 @@ func rootOwners(u *unstructured.Unstructured) ([]string, int64, error) {
 		return nil, 0, fmt.Errorf("spec.ownersRevision of %s %s: %w", RootKind, u.GetName(), err)
 	}
 	return owners, rev, nil
+}
+
+// rootMembers returns a root's owners, editors and viewers, and its
+// ownersRevision, which counts the changes of all three.
+func rootMembers(u *unstructured.Unstructured) (delegation.Members, int64, error) {
+	owners, rev, err := rootOwners(u)
+	m := delegation.Members{Owners: owners}
+	if err != nil {
+		return m, 0, err
+	}
+	for field, list := range map[string]*[]string{EditorsField: &m.Editors, ViewersField: &m.Viewers} {
+		if *list, _, err = unstructured.NestedStringSlice(u.Object, "spec", field); err != nil {
+			return m, 0, fmt.Errorf("spec.%s of %s %s: %w", field, RootKind, u.GetName(), err)
+		}
+	}
+	return m, rev, nil
+}
+
+// pendingMembers returns the people of the root with no account in the
+// platform's Keycloak yet, by email, sorted. They hold nothing back: each
+// joins their group once they have an account. A nil root, and one of a
+// definition that does not say, has none.
+func pendingMembers(u *unstructured.Unstructured) []string {
+	if u == nil {
+		return nil
+	}
+	list, _, err := unstructured.NestedStringSlice(u.Object, "status", PendingMembersField)
+	if err != nil || len(list) == 0 {
+		return nil
+	}
+	return delegation.SortOwners(list)
 }
 
 // rootState is the state, reason and message of a claimed placement, from

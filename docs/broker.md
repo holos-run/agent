@@ -190,11 +190,15 @@ each placement in the ConfigMap `holos-broker-placements`, under
 
 **An owner change** at `holos.console.owners.{project}` is applied only to
 the root of a claim the broker acted on, never to a root of the name it
-refused or did not make. It is applied by the broker as itself: it sets `spec.owners` and
-`spec.ownersRevision` to the change's list and counter, with the root's
-first owner kept first while it is listed. A change of a lower counter than
-the root holds is answered `COUNTER_STALE`, so a replayed older list never
-brings a removed owner back. A change of a project with no root waits for
+refused or did not make. It carries the full lists of the project's owners,
+editors and viewers, with one counter for all three. It is applied by the
+broker as itself: it sets `spec.owners`, `spec.editors`, `spec.viewers` and
+`spec.ownersRevision` to the change's lists and counter, with the root's
+first owner kept first while it is listed. An empty list removes its field. A
+change of a lower counter than the root holds is answered `COUNTER_STALE`, so
+a replayed older list never brings a removed person back. A change that lists
+editors or viewers is refused, `ADMISSION_REFUSED`, on a cluster whose root
+definition has no such fields: update the distribution first. A change of a project with no root waits for
 the console to sign it again.
 
 **Reports.** The broker watches the roots and reports each placement it
@@ -202,8 +206,13 @@ holds whenever its root's state changes, and again at each start:
 `PENDING_BROKER`, `ROOT_NOT_READY`, while KRO makes what the root holds,
 with KRO's own words when it cannot apply the root, such as for a
 namespace of the root's name that another made; and `READY` once KRO
-reports the root `ACTIVE` and `Ready`. It reports the `ClaimPolicy` on
-`holos.console.broker.claimpolicy` at its start and whenever it changes.
+reports the root `ACTIVE` and `Ready`. A `READY` report lists in
+`pending_members` the owners, editors and viewers with no account in the
+platform's Keycloak yet, which the broker reads from the root's
+`status.pendingMembers`, and the broker reports again when the list changes.
+They do not hold the project back. It reports the `ClaimPolicy` on
+`holos.console.broker.claimpolicy` at its start and whenever it changes, with
+the project roles it gives people beside owner.
 
 ## Adopting a namespace made by hand
 
@@ -257,11 +266,12 @@ the broker acts only on a root it made for a claim it acted on:
    `spec.releasedBy` and `spec.deleteAt`: the release time, the person who
    released, and the release time plus the claim policy's `hold`, at least
    one hour. The distribution's root definition reads `releasedAt` and
-   renders the owners' access no more.
+   renders nobody's access any more.
 2. It cuts access itself, and does not wait for KRO, which removes a child
    only in a prune pass that runs when every apply of the root succeeds. It
-   deletes the owner group's RoleBinding `{project}-owners` in the
-   namespace, the writes impersonator's identity grant, the ClusterRole
+   deletes the RoleBindings that give people access in the namespace,
+   `{project}-owners`, `{project}-editors`, `{project}-owners-holos-api`,
+   `{project}-editors-holos-api` and `{project}-viewers-holos-api`, the writes impersonator's identity grant, the ClusterRole
    `project-root-{project}-writes-identity`, and the project agent's
    `HolosAgent`, whose workload KRO then deletes. Workloads keep running.
 3. Only then it reports `RELEASED`, with the delete time as `purge_time`.
@@ -273,7 +283,7 @@ Every 30 seconds the broker takes these steps again for each project it
 released, so an access object made again meanwhile is deleted again.
 
 A claim of the same project before the delete time clears the stamp from
-the root and makes no new root: KRO renders the owners' access again, and
+the root and makes no new root: KRO renders everyone's access again, and
 the broker writes and seeds a fresh project agent when the console asks for
 it. A claim after `DELETED` is a new claim, which makes a new root.
 

@@ -163,18 +163,32 @@ func (w *world) grantReleaseRights() {
 		rbacv1.PolicyRule{APIGroups: []string{""}, Resources: []string{"namespaces"}, Verbs: []string{"get"}})
 }
 
-// makeAccess makes what KRO renders for the owners of a root: their
-// RoleBinding, the writes identity grant, and a project agent.
+// accessBindings are the RoleBindings that give a project's people access
+// to its namespace, by role group.
+func accessBindings(project string) map[string]string {
+	return map[string]string{
+		project + "-owners":            "owner",
+		project + "-editors":           "editor",
+		project + "-owners-holos-api":  "owner",
+		project + "-editors-holos-api": "editor",
+		project + "-viewers-holos-api": "viewer",
+	}
+}
+
+// makeAccess makes what KRO renders for the people of a root: their
+// RoleBindings, the writes identity grant, and a project agent.
 func (w *world) makeAccess(project string) {
 	t, ctx := w.t, w.t.Context()
 	t.Helper()
 	rbac := w.adminCS.RbacV1()
-	if _, err := rbac.RoleBindings(project).Create(ctx, &rbacv1.RoleBinding{
-		ObjectMeta: metav1.ObjectMeta{Name: project + "-owners"},
-		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "admin"},
-		Subjects:   []rbacv1.Subject{{APIGroup: rbacv1.GroupName, Kind: "Group", Name: "/projects/" + project + "/roles/owner"}},
-	}, metav1.CreateOptions{}); err != nil {
-		t.Fatal(err)
+	for name, role := range accessBindings(project) {
+		if _, err := rbac.RoleBindings(project).Create(ctx, &rbacv1.RoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "admin"},
+			Subjects:   []rbacv1.Subject{{APIGroup: rbacv1.GroupName, Kind: "Group", Name: "/projects/" + project + "/roles/" + role}},
+		}, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if _, err := rbac.ClusterRoles().Create(ctx, &rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: "project-root-" + project + "-writes-identity"}}, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
@@ -189,13 +203,15 @@ func (w *world) makeAccess(project string) {
 	}
 }
 
-// wantAccessCut checks that the owners' RoleBinding, the writes identity
+// wantAccessCut checks that everyone's RoleBindings, the writes identity
 // grant and the project agent are gone.
 func (w *world) wantAccessCut(project string) {
 	t, ctx := w.t, w.t.Context()
 	t.Helper()
-	if _, err := w.adminCS.RbacV1().RoleBindings(project).Get(ctx, project+"-owners", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
-		t.Fatalf("the owners' RoleBinding: %v, want NotFound", err)
+	for name := range accessBindings(project) {
+		if _, err := w.adminCS.RbacV1().RoleBindings(project).Get(ctx, name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("the RoleBinding %s: %v, want NotFound", name, err)
+		}
 	}
 	if _, err := w.adminCS.RbacV1().ClusterRoles().Get(ctx, "project-root-"+project+"-writes-identity", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("the writes identity grant: %v, want NotFound", err)
