@@ -115,6 +115,16 @@ aggregates into `admin`. On Holos, KRO writes the agent's objects for the
 objects above, by kind and name, in the instance's namespace, and the
 RoleBinding to `admin` and the ServiceAccount `holos-agent` alone.
 
+## What it sends
+
+The agent's own code sends one message to the Holos console, the usage
+report: names, IDs, a version, a time and counts of previews. An allowlist
+in the image denies anything else, and the `publishRule` of the `HolosAgent`
+can narrow it further.
+[What the agent publishes](../README.md#what-the-agent-publishes) quotes the
+rule and says what it does not cover: Choria's own facts and events, and
+where the pod may connect.
+
 ## Network
 
 ### No connection in

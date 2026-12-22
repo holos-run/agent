@@ -49,8 +49,8 @@ spec:
       # How changes reach the site. The agent reports it as the fact
       # delivery_mode.
       deliveryMode: string | default=OverTheAir enum=OverTheAir,ChangeTicket
-      # A CEL expression over what the agent's own code publishes. Empty
-      # publishes all of it.
+      # A CEL expression that narrows what the agent's own code publishes.
+      # Empty narrows nothing. One that is not valid publishes nothing.
       publishRule: string | default="" maxLength=4096
       # The name of a ConfigMap in the namespace whose PEM certificates the
       # agent trusts beside the system's, such as a TLS proxy's CA: a DNS

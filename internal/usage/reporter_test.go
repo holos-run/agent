@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 
@@ -21,6 +22,7 @@ import (
 
 	consolev1 "github.com/holos-run/api/gen/holos/console/v1"
 
+	"github.com/holos-run/agent/internal/allowlist"
 	"github.com/holos-run/agent/internal/status"
 )
 
@@ -89,6 +91,10 @@ type fixture struct {
 var observed = time.Date(2026, 12, 18, 6, 0, 0, 123456789, time.UTC)
 
 func newFixture() *fixture {
+	gate, err := allowlist.New(Publisher(), "", nil)
+	if err != nil {
+		panic(err)
+	}
 	f := &fixture{
 		stacks: &fakeStacks{counts: Counts{Ready: 2, Progressing: 1, Sleeping: 3, Failed: 1}},
 		dir:    &fakeDirective{},
@@ -107,6 +113,7 @@ func newFixture() *fixture {
 		Stacks:     f.stacks,
 		Directives: f.dir,
 		Submitter:  f.sub,
+		Gate:       gate,
 		Conditions: f.cond,
 		Log:        logrus.NewEntry(log),
 		Now:        func() time.Time { return observed },
@@ -324,22 +331,60 @@ func TestDirectiveUnreadable(t *testing.T) {
 	}
 }
 
-// TestPublishAndSubmitFailures: a report the publish rule refuses is not
-// submitted, and a spool that fails says SubmitFailed.
-func TestPublishAndSubmitFailures(t *testing.T) {
+// TestSubmitFails: a spool that fails says SubmitFailed.
+func TestSubmitFails(t *testing.T) {
 	f := newFixture()
-	f.r.Publish = func(*consolev1.ReportUsageSnapshotRequest) (bool, error) { return false, nil }
-	f.r.Step(context.Background())
-	if len(f.sub.sent) != 0 {
-		t.Error("submitted a report the publish rule refused")
-	}
-	f.r.Publish = nil
 	f.sub.err = errors.New("spool is full")
 	f.r.Step(context.Background())
 	f.wantCondition(t, status.False, status.SubmitFailed)
 	if f.r.Reported() {
 		t.Error("Reported is true with nothing spooled")
 	}
+}
+
+// TestPublishRule: a report the allowlist denies is not submitted, and
+// Reporting says why. An invalid publishRule denies every report, a paused
+// one too. The agent goes on at its interval.
+func TestPublishRule(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		gate   *allowlist.Gate
+		mode   consolev1.Agent_ReportingMode
+		reason status.Reason
+		why    string
+	}{
+		{name: "denies", gate: newGate(t, "message.active_preview_count < 7"), reason: status.PublishDenied, why: "the publishRule does not allow it"},
+		{name: "not valid", gate: newGate(t, "message.nope"), reason: status.PublishRuleInvalid, why: "undefined field 'nope'"},
+		{name: "not valid while paused", gate: newGate(t, "message.nope"), mode: consolev1.Agent_REPORTING_MODE_PAUSE, reason: status.PublishRuleInvalid},
+		{name: "no gate", reason: status.PublishDenied},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture()
+			f.r.Gate = tc.gate
+			f.dir.value = directive(t, tc.mode, time.Minute)
+			if wait, stopped := f.r.Step(context.Background()); wait != time.Minute || stopped {
+				t.Errorf("Step = %s, %v; want 1m, not stopped", wait, stopped)
+			}
+			if len(f.sub.sent) != 0 || f.r.Reported() {
+				t.Errorf("sent %d reports", len(f.sub.sent))
+			}
+			f.wantCondition(t, status.False, tc.reason)
+			if !strings.Contains(f.cond.last.Message, tc.why) {
+				t.Errorf("message = %s, want %q", f.cond.last.Message, tc.why)
+			}
+		})
+	}
+
+	// A publishRule that allows some reports lets those through.
+	f := newFixture()
+	f.r.Gate = newGate(t, "message.active_preview_count < 7")
+	f.r.Step(context.Background())
+	f.stacks.counts = Counts{Ready: 1}
+	f.r.Step(context.Background())
+	if len(f.sub.sent) != 1 || f.last(t).GetActivePreviewCount() != 1 || f.r.Gate.Denied() != 1 {
+		t.Errorf("sent %d reports and denied %d, want 1 and 1", len(f.sub.sent), f.r.Gate.Denied())
+	}
+	f.wantCondition(t, status.True, status.Reported)
 }
 
 // TestIdentityFromConfig names the agent from the keys enrollment writes.

@@ -20,6 +20,7 @@ import (
 	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/dynamic"
 
+	"github.com/holos-run/agent/internal/allowlist"
 	"github.com/holos-run/agent/internal/status"
 	"github.com/holos-run/agent/internal/submit"
 )
@@ -33,8 +34,9 @@ type Options struct {
 	Dynamic    dynamic.Interface
 	Discovery  discovery.DiscoveryInterface
 	Conditions Conditions
-	// Publish decides whether a report is submitted. Nil is AllowAll.
-	Publish PublishFunc
+	// Gate submits the reports the outbound allowlist allows. Nil denies
+	// every report.
+	Gate *allowlist.Gate
 }
 
 // Plugin returns the usage reporter as a Choria agent provider, for
@@ -110,7 +112,7 @@ func (p *provider) reporter(fw inter.Framework, conn inter.AgentConnector, log *
 		Stacks:     &Stacks{Dynamic: p.opts.Dynamic, Discovery: p.opts.Discovery, Namespace: p.opts.Namespace},
 		Directives: &KVDirective{JetStream: js, Key: DirectiveKey(id.AgentID)},
 		Submitter:  &submit.Spool{Spool: spool, TTL: SubmissionTTL, Priority: submissionPriority},
-		Publish:    p.opts.Publish,
+		Gate:       p.opts.Gate,
 		Conditions: p.opts.Conditions,
 		Log:        log,
 	}, nil
