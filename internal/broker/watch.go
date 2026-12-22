@@ -24,8 +24,8 @@ import (
 const resync = 10 * time.Minute
 
 // Run watches the project roots and the claim policy until ctx ends. It
-// reports a placement whenever the state of its root changes, and the
-// claim policy whenever it changes; both at its start, too, since the
+// reports a placement whenever the state of its root changes, or who of its
+// people has no account yet, and the claim policy whenever it changes; both at its start, too, since the
 // watch begins by reading every object. Beside them it seeds the project
 // agents, when Seed is set, and holds the projects it released.
 func (h *Handlers) Run(ctx context.Context) {
@@ -120,7 +120,7 @@ func (h *Handlers) rootChanged(ctx context.Context, u *unstructured.Unstructured
 		return
 	}
 	state, reason, msg := rootState(u)
-	if err := h.report(u.GetName(), p, state, reason, placementMessage(p, state, msg), time.Time{}); err != nil {
+	if err := h.report(u.GetName(), p, state, reason, placementMessage(p, state, msg), time.Time{}, pendingMembers(u)); err != nil {
 		h.Log.Warnf("Could not report the placement of project %s: %v", u.GetName(), err)
 	}
 	if state == consolev1.Placement_STATE_READY && p.Agent.Written && !p.Agent.Enrolled {

@@ -83,8 +83,8 @@ type Handlers struct {
 	seedNow  chan struct{}
 
 	mu sync.Mutex
-	// sent is the last report sent of each project, by its state, reason
-	// and message, so a report is sent once for each change and again
+	// sent is the last report sent of each project, by its state, reason,
+	// message and pending members, so a report is sent once for each change and again
 	// after each start.
 	sent map[string]sentReport
 }
@@ -340,10 +340,11 @@ func (h *Handlers) createRoot(ctx context.Context, c delegation.Claims, record s
 	return answer(delegationv1.Answer_STATE_FAILED, delegationv1.Answer_REASON_CLUSTER_UNAVAILABLE, err.Error())
 }
 
-// HandleOwners applies a project's owner change to its root, as the
-// broker itself, in the order of the change's counter: one of a lower
-// counter than the root holds is refused, so a replayed older list never
-// brings a removed owner back.
+// HandleOwners applies a project's owner change, the full lists of its
+// owners, editors and viewers, to its root, as the broker itself, in the
+// order of the change's one counter: one of a lower counter than the root
+// holds is refused, so a replayed older list never brings a removed person
+// back.
 func (h *Handlers) HandleOwners(ctx context.Context, r Record) error {
 	project := strings.TrimPrefix(r.Key, OwnersPrefix)
 	var env delegationv1.Envelope
@@ -384,11 +385,11 @@ func (h *Handlers) HandleOwners(ctx context.Context, r Record) error {
 	if err != nil {
 		return fmt.Errorf("read the root of project %s: %w", project, err)
 	}
-	owners, rev, err := rootOwners(root)
+	members, rev, err := rootMembers(root)
 	if err != nil {
 		return err
 	}
-	apply, err := c.CheckOwnerChange(rev, owners)
+	apply, err := c.CheckOwnerChange(rev, members)
 	switch {
 	case errors.Is(err, delegation.ErrCounterStale):
 		return h.refuseRecord(c, delegationv1.Answer_REASON_COUNTER_STALE, err.Error())
@@ -399,31 +400,45 @@ func (h *Handlers) HandleOwners(ctx context.Context, r Record) error {
 	}
 
 	first := ""
-	if len(owners) > 0 {
-		first = owners[0]
+	if len(members.Owners) > 0 {
+		first = members.Owners[0]
 	}
 	patch, err := json.Marshal(map[string]any{
 		// The resourceVersion makes the patch fail, and the loop try again,
 		// if the root changed since the broker read its revision.
 		"metadata": map[string]any{"resourceVersion": root.GetResourceVersion()},
 		"spec": map[string]any{
-			"owners":         firstOwnerFirst(c.Owners, first),
-			"ownersRevision": c.OwnersGeneration,
+			OwnersField:         firstOwnerFirst(c.Owners, first),
+			EditorsField:        orNull(c.Editors),
+			ViewersField:        orNull(c.Viewers),
+			OwnersRevisionField: c.OwnersGeneration,
 		},
 	})
 	if err != nil {
 		return err
 	}
-	_, err = roots.Patch(ctx, project, types.MergePatchType, patch, metav1.PatchOptions{FieldManager: Name})
+	// Strict, so that a root definition from before the editors and viewers
+	// refuses a change that lists some, and the API server does not drop
+	// them in silence.
+	_, err = roots.Patch(ctx, project, types.MergePatchType, patch, metav1.PatchOptions{FieldManager: Name, FieldValidation: metav1.FieldValidationStrict})
 	switch {
 	case err == nil:
-	case apierrors.IsForbidden(err), apierrors.IsInvalid(err):
+	case apierrors.IsForbidden(err), apierrors.IsInvalid(err), apierrors.IsBadRequest(err):
 		return h.refuseRecord(c, delegationv1.Answer_REASON_ADMISSION_REFUSED, err.Error())
 	default:
 		return fmt.Errorf("change the owners of the root of project %s: %w", project, err)
 	}
-	h.Log.Infof("Applied owner change %d to the root of project %s: %s", c.OwnersGeneration, project, strings.Join(c.Owners, ", "))
+	h.Log.Infof("Applied owner change %d to the root of project %s: owners %q, editors %q, viewers %q", c.OwnersGeneration, project, c.Owners, c.Editors, c.Viewers)
 	return h.answer(c, delegationv1.Answer_STATE_APPLIED, 0, fmt.Sprintf("the root of project %s holds owner change %d", project, c.OwnersGeneration))
+}
+
+// orNull returns list, or, for an empty one, the null that removes the
+// field in a merge patch.
+func orNull(list []string) any {
+	if len(list) == 0 {
+		return nil
+	}
+	return list
 }
 
 // firstOwnerFirst returns owners, sorted, with first moved to the front
@@ -460,7 +475,7 @@ func (h *Handlers) reportHeld(ctx context.Context, project string, p Placement) 
 		return nil
 	}
 	if p.Refused != consolev1.Placement_REASON_UNSPECIFIED {
-		return h.report(project, p, consolev1.Placement_STATE_REFUSED, p.Refused, p.Message, time.Time{})
+		return h.report(project, p, consolev1.Placement_STATE_REFUSED, p.Refused, p.Message, time.Time{}, nil)
 	}
 	root, err := h.Dynamic.Resource(RootResourceVersion).Get(ctx, project, metav1.GetOptions{})
 	switch {
@@ -470,14 +485,19 @@ func (h *Handlers) reportHeld(ctx context.Context, project string, p Placement) 
 		return fmt.Errorf("read the root of project %s: %w", project, err)
 	}
 	state, reason, msg := rootState(root)
-	return h.report(project, p, state, reason, placementMessage(p, state, msg), time.Time{})
+	return h.report(project, p, state, reason, placementMessage(p, state, msg), time.Time{}, pendingMembers(root))
 }
 
 // report sends the placement's report unless it is the one sent last.
 // purge is the end of the hold of a RELEASED placement, and when a
-// DELETED one was deleted, and zero for every other state.
-func (h *Handlers) report(project string, p Placement, state consolev1.Placement_State, reason consolev1.Placement_Reason, msg string, purge time.Time) error {
-	key := fmt.Sprintf("%s/%s/%s/%d", state, reason, msg, purge.Unix())
+// DELETED one was deleted, and zero for every other state. pending are the
+// project's people with no account on the cluster yet, which only a READY
+// placement reports.
+func (h *Handlers) report(project string, p Placement, state consolev1.Placement_State, reason consolev1.Placement_Reason, msg string, purge time.Time, pending []string) error {
+	if state != consolev1.Placement_STATE_READY {
+		pending = nil
+	}
+	key := fmt.Sprintf("%s/%s/%s/%d/%q", state, reason, msg, purge.Unix(), pending)
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	last, ok := h.sent[project]
@@ -492,6 +512,7 @@ func (h *Handlers) report(project string, p Placement, state consolev1.Placement
 		State:               state,
 		Reason:              reason,
 		Message:             msg,
+		PendingMembers:      pending,
 	}
 	if !purge.IsZero() {
 		r.PurgeTime = timestamppb.New(purge)

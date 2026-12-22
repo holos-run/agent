@@ -32,6 +32,8 @@ import (
 	apiextensionsv1 "k8s.io/apiextensions-api/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -568,6 +570,123 @@ func TestHandlersAgainstAPIServer(t *testing.T) {
 		}
 	})
 
+	t.Run("an owner change carries the editors and viewers", func(t *testing.T) {
+		h, sub := w.handlers(true)
+		if err := h.HandlePlacement(ctx, w.claimRecord("shared", "ann@example.com", 1, nil)); err != nil {
+			t.Fatal(err)
+		}
+		apply := func(gen int64, m delegation.Members) *delegationv1.Answer {
+			t.Helper()
+			if err := h.HandleOwners(ctx, w.membersRecord("shared", gen, m, w.key)); err != nil {
+				t.Fatal(err)
+			}
+			a := sub.answers(t)
+			if len(a) == 0 {
+				t.Fatal("no answer")
+			}
+			return a[len(a)-1]
+		}
+		check := func(rev int64, want delegation.Members) {
+			t.Helper()
+			got, gotRev, err := rootMembers(w.root("shared"))
+			if err != nil || gotRev != rev || !slices.Equal(got.Owners, want.Owners) || !slices.Equal(got.Editors, want.Editors) || !slices.Equal(got.Viewers, want.Viewers) {
+				t.Fatalf("the root holds %v at %d (%v), want %v at %d", got, gotRev, err, want, rev)
+			}
+		}
+
+		one := delegation.Members{Owners: []string{"ann@example.com"}, Editors: []string{"bob@example.com", "carl@example.com"}, Viewers: []string{"dee@example.com"}}
+		if a := apply(1, one); a.GetState() != delegationv1.Answer_STATE_APPLIED {
+			t.Fatalf("answer %v", a)
+		}
+		check(1, one)
+
+		// The same counter with another list is no replay.
+		moved := one
+		moved.Viewers = []string{"eve@example.com"}
+		if a := apply(1, moved); a.GetReason() != delegationv1.Answer_REASON_COUNTER_STALE {
+			t.Fatalf("other viewers at the counter held were answered %v", a)
+		}
+		check(1, one)
+
+		// A person moves from one role to another, and an empty list
+		// removes its field.
+		two := delegation.Members{Owners: []string{"ann@example.com", "bob@example.com"}, Viewers: []string{"carl@example.com"}}
+		if a := apply(2, two); a.GetState() != delegationv1.Answer_STATE_APPLIED {
+			t.Fatalf("answer %v", a)
+		}
+		check(2, two)
+		if spec, _, _ := unstructured.NestedMap(w.root("shared").Object, "spec"); spec[EditorsField] != nil {
+			t.Fatalf("the root keeps editors %v", spec[EditorsField])
+		}
+
+		// An older change does not bring a removed editor back.
+		if a := apply(1, one); a.GetReason() != delegationv1.Answer_REASON_COUNTER_STALE {
+			t.Fatalf("an older change was answered %v", a)
+		}
+		check(2, two)
+	})
+
+	t.Run("a ready placement reports who has no account yet", func(t *testing.T) {
+		h, sub := w.handlers(true)
+		ready := map[string]any{"type": "Ready", "status": "True"}
+		status := func(pending ...any) {
+			t.Helper()
+			w.setRootStatus("shared", "ACTIVE", ready)
+			u := w.root("shared")
+			u.Object["status"].(map[string]any)[PendingMembersField] = pending
+			if _, err := w.adminDyn.Resource(RootResourceVersion).UpdateStatus(ctx, u, metav1.UpdateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			h.rootChanged(ctx, w.root("shared"))
+		}
+		status("carl@example.com", "bob@example.com")
+		r := wantReports(t, sub, "shared", 1, consolev1.Placement_STATE_READY, consolev1.Placement_REASON_UNSPECIFIED)
+		if got := r.GetPendingMembers(); !slices.Equal(got, []string{"bob@example.com", "carl@example.com"}) {
+			t.Fatalf("pending members %q", got)
+		}
+		n := len(sub.reports(t))
+		status("bob@example.com", "carl@example.com")
+		if got := len(sub.reports(t)); got != n {
+			t.Fatalf("the same people were reported again: %d reports, had %d", got, n)
+		}
+		status()
+		r = wantReports(t, sub, "shared", 1, consolev1.Placement_STATE_READY, consolev1.Placement_REASON_UNSPECIFIED)
+		if got := r.GetPendingMembers(); len(got) != 0 || len(sub.reports(t)) != n+1 {
+			t.Fatalf("pending members %q after everyone has an account", got)
+		}
+	})
+
+	t.Run("a root definition with no editors refuses a change that lists some", func(t *testing.T) {
+		h, sub := w.handlers(true)
+		w.setRootSchema(ownersOnlySchema())
+		defer w.setRootSchema(openSchema())
+		last := func(gen int64, m delegation.Members) *delegationv1.Answer {
+			t.Helper()
+			if err := h.HandleOwners(ctx, w.membersRecord("shared", gen, m, w.key)); err != nil {
+				t.Fatal(err)
+			}
+			a := sub.answers(t)
+			return a[len(a)-1]
+		}
+		eventually(t, "the older definition is served", func() bool {
+			u := w.root("shared")
+			_ = unstructured.SetNestedStringSlice(u.Object, []string{"x@example.com"}, "spec", EditorsField)
+			_, err := w.adminDyn.Resource(RootResourceVersion).Update(ctx, u, metav1.UpdateOptions{DryRun: []string{metav1.DryRunAll}, FieldValidation: metav1.FieldValidationStrict})
+			return err != nil
+		})
+		a := last(3, delegation.Members{Owners: []string{"ann@example.com"}, Editors: []string{"bob@example.com"}})
+		if a.GetState() != delegationv1.Answer_STATE_REFUSED || a.GetReason() != delegationv1.Answer_REASON_ADMISSION_REFUSED {
+			t.Fatalf("answer %v", a)
+		}
+		if _, rev, _ := rootMembers(w.root("shared")); rev != 2 {
+			t.Fatalf("the refused change set the revision to %d", rev)
+		}
+		// Owners alone still apply there.
+		if a := last(4, delegation.Members{Owners: []string{"ann@example.com"}}); a.GetState() != delegationv1.Answer_STATE_APPLIED {
+			t.Fatalf("answer %v", a)
+		}
+	})
+
 	t.Run("a release that does not verify is dropped", func(t *testing.T) {
 		h, sub := w.handlers(true)
 		b, err := protojson.Marshal(&consolev1.PlacementRecord{Record: &consolev1.PlacementRecord_Release{Release: &consolev1.ReleaseRecord{Record: "x"}}})
@@ -840,13 +959,21 @@ func (w *world) ownersRecord(project string, gen int64, owners []string) Record 
 }
 
 func (w *world) ownersRecordSigned(project string, gen int64, owners []string, key jose.JSONWebKey) Record {
+	w.t.Helper()
+	return w.membersRecord(project, gen, delegation.Members{Owners: owners}, key)
+}
+
+// membersRecord is the owner change of project with the lists of m.
+func (w *world) membersRecord(project string, gen int64, m delegation.Members, key jose.JSONWebKey) Record {
 	t := w.t
 	t.Helper()
 	c := delegation.Claims{
 		Issuer: testIssuer, Audience: testAudience,
 		Purpose:          delegation.PurposeOwnerChange,
 		ObjectRef:        delegation.ObjectRef{Project: project, Placement: testPlacement},
-		Owners:           delegation.SortOwners(owners),
+		Owners:           delegation.SortOwners(m.Owners),
+		Editors:          delegation.SortOwners(m.Editors),
+		Viewers:          delegation.SortOwners(m.Viewers),
 		OwnersGeneration: gen,
 	}
 	c.SetRequestID(newRequestID(t))
@@ -929,6 +1056,40 @@ func openSchema() *apiextensionsv1.CustomResourceValidation {
 		Type:       "object",
 		Properties: map[string]apiextensionsv1.JSONSchemaProps{"spec": open, "status": open},
 	}}
+}
+
+// ownersOnlySchema is the root's schema from before the editors and
+// viewers.
+func ownersOnlySchema() *apiextensionsv1.CustomResourceValidation {
+	str := apiextensionsv1.JSONSchemaProps{Type: "string"}
+	return &apiextensionsv1.CustomResourceValidation{OpenAPIV3Schema: &apiextensionsv1.JSONSchemaProps{
+		Type: "object",
+		Properties: map[string]apiextensionsv1.JSONSchemaProps{
+			"spec": {Type: "object", Properties: map[string]apiextensionsv1.JSONSchemaProps{
+				OwnersField:         {Type: "array", Items: &apiextensionsv1.JSONSchemaPropsOrArray{Schema: &str}},
+				OwnersRevisionField: {Type: "integer"},
+				ReleasedAtField:     str,
+				ReleasedByField:     str,
+				DeleteAtField:       str,
+			}},
+			"status": {Type: "object", XPreserveUnknownFields: ptr(true)},
+		},
+	}}
+}
+
+// setRootSchema changes the schema the API server serves roots by.
+func (w *world) setRootSchema(s *apiextensionsv1.CustomResourceValidation) {
+	w.t.Helper()
+	crd := rootCRD()
+	crd.Spec.Versions[0].Schema = s
+	b, err := json.Marshal(map[string]any{"spec": map[string]any{"versions": crd.Spec.Versions}})
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	crds := schema.GroupVersionResource{Group: "apiextensions.k8s.io", Version: "v1", Resource: "customresourcedefinitions"}
+	if _, err := w.adminDyn.Resource(crds).Patch(w.t.Context(), crd.Name, types.MergePatchType, b, metav1.PatchOptions{}); err != nil {
+		w.t.Fatal(err)
+	}
 }
 
 func newKey(t *testing.T, kid string) jose.JSONWebKey {

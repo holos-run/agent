@@ -35,13 +35,19 @@ const (
 
 // The access a root's namespace gives, which the broker cuts itself at a
 // release, by the names the distro's root definition gives them, for a
-// root of name %s: the owner group's RoleBinding in the namespace, and the
-// writes impersonator's identity ClusterRole of the project. KRO would
+// root of name %s: the RoleBindings in the namespace of the owner and
+// editor groups, and of the three groups to the Holos API's roles, where
+// the cluster has them; and the writes impersonator's identity ClusterRole
+// of the project. KRO would
 // remove them only in a prune pass that runs when every apply of the root
 // succeeds, which is not a thing to rest a security property on.
 const (
-	OwnerBindingFormat   = "%s-owners"
-	WritesIdentityFormat = "project-root-%s-writes-identity"
+	OwnerBindingFormat          = "%s-owners"
+	EditorBindingFormat         = "%s-editors"
+	OwnerHolosAPIBindingFormat  = "%s-owners-holos-api"
+	EditorHolosAPIBindingFormat = "%s-editors-holos-api"
+	ViewerHolosAPIBindingFormat = "%s-viewers-holos-api"
+	WritesIdentityFormat        = "project-root-%s-writes-identity"
 )
 
 // The intervals of the holds.
@@ -149,7 +155,7 @@ func (h *Handlers) holdRelease(ctx context.Context, project string, p Placement)
 	}
 	if !p.HoldsRoot() {
 		return h.report(project, p, consolev1.Placement_STATE_DELETED, consolev1.Placement_REASON_RELEASED_BY_USER,
-			fmt.Sprintf("the project is released, and the broker holds no namespace of it on the cluster since %s", p.DeletedAt.Format(releaseTimeFormat)), p.DeletedAt)
+			fmt.Sprintf("the project is released, and the broker holds no namespace of it on the cluster since %s", p.DeletedAt.Format(releaseTimeFormat)), p.DeletedAt, nil)
 	}
 	roots := h.Dynamic.Resource(RootResourceVersion)
 	root, err := roots.Get(ctx, project, metav1.GetOptions{})
@@ -168,8 +174,8 @@ func (h *Handlers) holdRelease(ctx context.Context, project string, p Placement)
 		return err
 	}
 	if err := h.report(project, p, consolev1.Placement_STATE_RELEASED, consolev1.Placement_REASON_RELEASED_BY_USER,
-		fmt.Sprintf("the owners' access to namespace %s is cut, its workloads keep running, and the broker deletes it at %s unless the project is claimed again first",
-			project, p.DeleteAt.Format(releaseTimeFormat)), p.DeleteAt); err != nil {
+		fmt.Sprintf("everyone's access to namespace %s is cut, its workloads keep running, and the broker deletes it at %s unless the project is claimed again first",
+			project, p.DeleteAt.Format(releaseTimeFormat)), p.DeleteAt, nil); err != nil {
 		return err
 	}
 	if h.now().Before(p.DeleteAt) {
@@ -266,7 +272,8 @@ func (h *Handlers) patchRelease(ctx context.Context, root *unstructured.Unstruct
 }
 
 // cutAccess deletes, as the broker itself, what gives people access to a
-// released project's namespace: the owner group's RoleBinding, the writes
+// released project's namespace: the RoleBindings of its owners, editors and
+// viewers, the writes
 // impersonator's identity grant of the project, and the project agent's
 // HolosAgent, which KRO's deletion of the agent's workload stops. Each one
 // that is gone already counts as deleted.
@@ -278,6 +285,10 @@ func (h *Handlers) cutAccess(ctx context.Context, project string) error {
 		name      string
 	}{
 		{"the owners' RoleBinding", roleBindingResource, project, fmt.Sprintf(OwnerBindingFormat, project)},
+		{"the editors' RoleBinding", roleBindingResource, project, fmt.Sprintf(EditorBindingFormat, project)},
+		{"the owners' RoleBinding of the Holos API", roleBindingResource, project, fmt.Sprintf(OwnerHolosAPIBindingFormat, project)},
+		{"the editors' RoleBinding of the Holos API", roleBindingResource, project, fmt.Sprintf(EditorHolosAPIBindingFormat, project)},
+		{"the viewers' RoleBinding of the Holos API", roleBindingResource, project, fmt.Sprintf(ViewerHolosAPIBindingFormat, project)},
 		{"the writes impersonator's identity grant", clusterRoleResource, "", fmt.Sprintf(WritesIdentityFormat, project)},
 		{"the project agent", AgentResourceVersion, project, AgentName},
 	} {
