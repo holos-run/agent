@@ -57,11 +57,13 @@ message.message in [
 )
 
 // ClaimPolicyRule allows a ClaimPolicy, which the console needs to show who
-// may claim, and to know which roles this broker gives people.
+// may claim, and to know which roles this broker gives people and whether it
+// takes a project's name and description.
 const ClaimPolicyRule = `subject == "holos.console.broker.claimpolicy" &&
 fields.all(f, f in [
   "allowed_domains", "allowed_emails", "max_projects_per_person",
-  "max_projects", "hold_duration", "report_time", "project_roles"
+  "max_projects", "hold_duration", "report_time", "project_roles",
+  "project_details"
 ]) &&
 message.allowed_domains.all(d, d.matches("^[a-z0-9.-]{1,253}$")) &&
 message.allowed_emails.all(m, size(m) <= 254 && m.matches("^[^@[:space:][:cntrl:]]+@[^@[:space:][:cntrl:]]+$"))`
@@ -131,6 +133,7 @@ func Samples() []Sample {
 			HoldDuration:         durationpb.New(DefaultHold),
 			ReportTime:           at,
 			ProjectRoles:         []consolev1.ProjectRole{consolev1.ProjectRole_PROJECT_ROLE_EDITOR, consolev1.ProjectRole_PROJECT_ROLE_VIEWER},
+			ProjectDetails:       true,
 		}},
 	}
 }

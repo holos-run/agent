@@ -226,13 +226,15 @@ message.message in [
 ```
 
 **The claim policy**, which the console shows on the cluster's page. It also
-says which roles the broker gives people.
+says which roles the broker gives people, and that it takes a project's name
+and description. It never holds either.
 
 ```
 subject == "holos.console.broker.claimpolicy" &&
 fields.all(f, f in [
   "allowed_domains", "allowed_emails", "max_projects_per_person",
-  "max_projects", "hold_duration", "report_time", "project_roles"
+  "max_projects", "hold_duration", "report_time", "project_roles",
+  "project_details"
 ]) &&
 message.allowed_domains.all(d, d.matches("^[a-z0-9.-]{1,253}$")) &&
 message.allowed_emails.all(m, size(m) <= 254 && m.matches("^[^@[:space:][:cntrl:]]+@[^@[:space:][:cntrl:]]+$"))
@@ -365,6 +367,15 @@ editors or viewers is refused, `ADMISSION_REFUSED`, on a cluster whose root
 definition has no such fields: update the distribution first. A change of a project with no root waits for
 the console to sign it again.
 
+An owner change also carries the project's name and description, and the
+console raises the same counter when either changes. The broker sets them as
+`spec.displayName` and `spec.description`, and the root definition writes them
+to the project's namespace, as the annotations `holos.run/display-name` and
+`holos.run/description`. They never hold back who may use the project: where
+the cluster refuses them, such as with a root definition that has no such
+fields, the broker applies the lists without them, says so in its log, and
+tries them again each time the console signs the change again.
+
 **Reports.** The broker watches the roots and reports each placement it
 holds whenever its root's state changes, and again at each start:
 `PENDING_BROKER`, `ROOT_NOT_READY`, while KRO makes what the root holds, or
@@ -376,7 +387,8 @@ platform's Keycloak yet, which the broker reads from the root's
 `status.pendingMembers`, and the broker reports again when the list changes.
 They do not hold the project back. It reports the `ClaimPolicy` on
 `holos.console.broker.claimpolicy` at its start and whenever it changes, with
-the project roles it gives people beside owner.
+the project roles it gives people beside owner, and `project_details`, since
+the console signs a name and description only for a broker that takes them.
 
 ## Adopting a namespace made by hand
 

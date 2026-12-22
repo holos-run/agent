@@ -694,6 +694,67 @@ func TestHandlersAgainstAPIServer(t *testing.T) {
 		}
 	})
 
+	t.Run("an owner change carries the name and description", func(t *testing.T) {
+		h, sub := w.handlers(true)
+		ann := delegation.Members{Owners: []string{"ann@example.com"}}
+		both := delegation.Members{Owners: []string{"ann@example.com"}, Viewers: []string{"bob@example.com"}}
+		apply := func(gen int64, m delegation.Members, name, desc string) {
+			t.Helper()
+			if err := h.HandleOwners(ctx, w.detailsRecord("shared", gen, m, name, desc, w.key)); err != nil {
+				t.Fatal(err)
+			}
+			a := sub.answers(t)
+			if a[len(a)-1].GetState() != delegationv1.Answer_STATE_APPLIED {
+				t.Fatalf("answer %v", a[len(a)-1])
+			}
+		}
+		check := func(rev int64, name, desc string) {
+			t.Helper()
+			u := w.root("shared")
+			_, gotRev, _ := rootMembers(u)
+			gotName, gotDesc, err := rootDetails(u)
+			if err != nil || gotRev != rev || gotName != name || gotDesc != desc {
+				t.Fatalf("the root holds %q and %q at %d (%v), want %q and %q at %d", gotName, gotDesc, gotRev, err, name, desc, rev)
+			}
+		}
+		served := func(want bool) {
+			t.Helper()
+			eventually(t, "the root definition is served", func() bool {
+				u := w.root("shared")
+				_ = unstructured.SetNestedField(u.Object, "x", "spec", DescriptionField)
+				_, err := w.adminDyn.Resource(RootResourceVersion).Update(ctx, u, metav1.UpdateOptions{DryRun: []string{metav1.DryRunAll}, FieldValidation: metav1.FieldValidationStrict})
+				return (err == nil) == want
+			})
+		}
+		served(true)
+		apply(10, ann, "Shared Things", "Line one.\nLine two.")
+		check(10, "Shared Things", "Line one.\nLine two.")
+
+		// An empty one removes its field.
+		apply(11, ann, "Shared Things", "")
+		check(11, "Shared Things", "")
+
+		// A record of the counter held that carries neither changes neither.
+		apply(11, ann, "", "")
+		check(11, "Shared Things", "")
+
+		// A definition with no such fields holds back no member, and the
+		// next signing after the distribution's update fills them in.
+		schema := ownersOnlySchema()
+		schema.OpenAPIV3Schema.Properties["spec"].Properties[ViewersField] = schema.OpenAPIV3Schema.Properties["spec"].Properties[OwnersField]
+		w.setRootSchema(schema)
+		served(false)
+		apply(12, both, "Shared", "For all.")
+		if m, rev, _ := rootMembers(w.root("shared")); rev != 12 || !slices.Equal(m.Viewers, both.Viewers) {
+			t.Fatalf("the root holds %v at %d", m, rev)
+		}
+		apply(12, both, "Shared", "For all.")
+		w.setRootSchema(openSchema())
+		served(true)
+		apply(12, both, "Shared", "For all.")
+		check(12, "Shared", "For all.")
+	})
+
 	t.Run("a release that does not verify is dropped", func(t *testing.T) {
 		h, sub := w.handlers(true)
 		b, err := protojson.Marshal(&consolev1.PlacementRecord{Record: &consolev1.PlacementRecord_Release{Release: &consolev1.ReleaseRecord{Record: "x"}}})
@@ -972,6 +1033,12 @@ func (w *world) ownersRecordSigned(project string, gen int64, owners []string, k
 
 // membersRecord is the owner change of project with the lists of m.
 func (w *world) membersRecord(project string, gen int64, m delegation.Members, key jose.JSONWebKey) Record {
+	w.t.Helper()
+	return w.detailsRecord(project, gen, m, "", "", key)
+}
+
+// detailsRecord is a membersRecord with the project's name and description.
+func (w *world) detailsRecord(project string, gen int64, m delegation.Members, name, desc string, key jose.JSONWebKey) Record {
 	t := w.t
 	t.Helper()
 	c := delegation.Claims{
@@ -982,6 +1049,8 @@ func (w *world) membersRecord(project string, gen int64, m delegation.Members, k
 		Editors:          delegation.SortOwners(m.Editors),
 		Viewers:          delegation.SortOwners(m.Viewers),
 		OwnersGeneration: gen,
+		DisplayName:      name,
+		Description:      desc,
 	}
 	c.SetRequestID(newRequestID(t))
 	c.SetIssueTime(time.Now())
