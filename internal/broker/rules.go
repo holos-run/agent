@@ -116,7 +116,7 @@ func Samples() []Sample {
 			RequestId: "0b6f1a52-5e1c-4c39-9d8e-0d4a8f3c2b71",
 			State:     delegationv1.Answer_STATE_REFUSED,
 			Reason:    delegationv1.Answer_REASON_ADMISSION_REFUSED,
-			Message:   wordsAgentRefused,
+			Message:   wordsObjectRefused,
 			Purpose:   delegationv1.Purpose_PURPOSE_CONTRACT_WRITE,
 			Object: &delegationv1.ObjectRef{
 				Project: "my-project", Placement: "dev-east", ApiGroup: AgentGroup, Kind: AgentKind, Name: AgentName,

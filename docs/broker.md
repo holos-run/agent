@@ -24,11 +24,9 @@ differs from it in three ways:
 
 This release enrolls the broker, replicates to the uplink and reads every
 record of its bucket. It acts on claims, releases and owner changes,
-seeds the project agent of each claim, and reports each placement it holds
-and the cluster's claim policy, as
-[Claims, owners and reports](#claims-owners-and-reports),
-[Releases and the hold](#releases-and-the-hold) and
-[Seeding the project agent](#seeding-the-project-agent) say, where the
+and reports each placement it holds and the cluster's claim policy, as
+[Claims, owners and reports](#claims-owners-and-reports) and
+[Releases and the hold](#releases-and-the-hold) say, where the
 cluster's values of them are set; the distribution's package sets them.
 `holos-broker.yaml` sets none, so a broker installed from it alone acts on
 no claim. It takes an [emergency update](#the-emergency-update) of its own
@@ -187,7 +185,6 @@ message.message in [
   "a namespace of the project's name exists on the cluster, and the cluster does not let the broker adopt it; the broker's log on the cluster says why",
   "a namespace of the project's name exists on the cluster, and the broker adopts it only with proof that you control it: make the ConfigMap holos-project-adoption in it, whose key placement holds the resource name of this placement, then confirm the hand over again",
   "a namespace of the project's name exists on the cluster, and its ConfigMap holos-project-adoption does not name this placement: delete the ConfigMap, make it again with the resource name of this placement in its key placement, then confirm the hand over again",
-  "the project agent has no provisioning token yet: the console refused one, such as while a token an owner created is active; the broker asks again later",
   "everyone's access to the project's namespace is cut, and its workloads keep running; the broker deletes the namespace at the purge time, unless the project is claimed again first",
   "the project is released, and the broker holds no namespace of it on the cluster"
 ]
@@ -218,10 +215,10 @@ message.message in [
   "the broker holds a newer change than the record's",
   "the project's root holds the owner change",
   "the cluster refused the owner change; the broker's log on the cluster says why",
-  "the broker writes no object but the project agent",
+  "the broker makes no object of the kind the record names",
   "the broker holds no live claim of the project on the cluster",
-  "the project agent is written",
-  "the cluster refused the project agent; the broker's log on the cluster says why"
+  "the object is written",
+  "the cluster refused the object; the broker's log on the cluster says why"
 ]
 ```
 
@@ -279,7 +276,7 @@ does not learn what it says:
 
 - without placement reports, a claim or a release stays waiting in the
   console, though the cluster did it;
-- without answers, a refused owner change or a refused agent shows no reason;
+- without answers, a refused owner change shows no reason;
 - without the claim policy, the cluster's page shows none, and the console
   signs no editors or viewers for the cluster.
 
@@ -294,9 +291,6 @@ To see the allowlist work:
 
 What the allowlist does not cover:
 
-- The request for a seed token, which the broker sends to the console over
-  HTTPS and signs. It holds the resource name of the placement, and nothing
-  else.
 - Choria's own messages. Choria sends the site's facts, among them the UID of
   `kube-system`, the broker's version and namespace, and the ID and state of
   an emergency update, and its own events, without passing through the
@@ -423,9 +417,7 @@ guards let KRO take over a namespace, and what is in it, only while it
 carries the label. When the cluster refuses the root, the broker takes the
 label off again.
 
-A project agent a person installed keeps its site identity: the `HolosAgent`
-the broker writes takes over the agent's objects, and the broker does not
-seed an agent that reports `Enrolled`. From then on the namespace is a
+A project agent a person installed stays as it is until a release. From then on the namespace is a
 root's like any other, and a release deletes it, with everything in it,
 after the hold.
 
@@ -449,8 +441,9 @@ the broker acts only on a root it made for a claim it acted on:
    deletes the RoleBindings that give people access in the namespace,
    `{project}-owners`, `{project}-editors`, `{project}-owners-holos-api`,
    `{project}-editors-holos-api` and `{project}-viewers-holos-api`, the writes impersonator's identity grant, the ClusterRole
-   `project-root-{project}-writes-identity`, and the project agent's
-   `HolosAgent`, whose workload KRO then deletes. Workloads keep running.
+   `project-root-{project}-writes-identity`, and the
+   `HolosAgent` of a project that still has one, whose workload KRO then
+   deletes. Workloads keep running.
 3. It waits until KRO marked the namespace `console.holos.run/released=true`,
    from the root's `releasedAt`. The distribution's admission policy then
    refuses every write of a person there, so nobody grants themselves
@@ -471,9 +464,7 @@ tries it again; the console shows it as releasing until then. A namespace
 of the project's name that is not the root's is never touched.
 
 A claim of the same project before the delete time clears the stamp from
-the root and makes no new root: KRO renders everyone's access again, and
-the broker writes and seeds a fresh project agent when the console asks for
-it. The RoleBindings people made by hand do not come back: an owner makes
+the root and makes no new root: KRO renders everyone's access again. The RoleBindings people made by hand do not come back: an owner makes
 them again. A claim after `DELETED` is a new claim, which makes a new root.
 
 A release of a project whose claim the broker refused, or of which it holds
@@ -490,52 +481,27 @@ can still read what that ServiceAccount may until the token expires or the
 namespace is deleted. A RoleBinding that names both such a ServiceAccount
 and a person is deleted, so give a workload a RoleBinding of its own.
 
-## Seeding the project agent
+## Objects a person asks for
 
-Every claim on a managed cluster gets a project agent. With each claim, the
-console asks the broker, as the person who claimed, for the project's
-`HolosAgent`: a `contract-write` delegation record of the `HolosAgent`
-`holos-agent` in the project's namespace, at
-`holos.console.delegations.{project}.console_holos_run.HolosAgent.holos-agent`.
-The broker writes no other object from a delegation record: a record for
-any other is answered `OBJECT_MISMATCH`.
+The console can ask the broker, as a person, to write one object in a
+project's namespace: a `contract-write` delegation record at
+`holos.console.delegations.{project}.{group}.{kind}.{name}`. The broker
+writes it once it holds a live claim of the project and the root is ready,
+so the namespace and the person's rights in it exist. It presents the
+record to the authenticator's writes Backend, which applies the object
+impersonating the person. Until the root is ready, the record waits and is
+tried again.
 
-The broker writes the `HolosAgent` once it holds a live claim of the
-project and the root is ready, so the namespace and the person's rights in
-it exist. It presents the record to the authenticator's writes Backend,
-which applies the object impersonating the person. Until the root is
-ready, the record waits and is tried again.
+This release writes no kind of object this way. It answers every such record
+`REFUSED`, `OBJECT_MISMATCH`.
 
-Then the broker seeds the agent's provisioning Secret. Every 30 seconds,
-and at once when a root becomes ready or an agent is written, it looks at
-each live claim whose `HolosAgent` it wrote:
+## The project agent
 
-1. It reads the agent's status ConfigMap `holos-agent-status`. Once the
-   agent reports `Enrolled`, the broker never seeds the namespace again for
-   that claim: an agent that finds an unused token enrolls again as a new
-   site.
-2. While the last token it minted lives, it waits: the agent may still
-   enroll with it.
-3. Otherwise it calls `PlacementService.MintSeedToken` over HTTPS at the
-   console, signing the request with its site key, the NATS user key in
-   `nats.nkey` of its configuration directory. It writes the token to the
-   Secret `holos-agent-provisioning` of the namespace itself, by
-   server-side apply, with the keys `token` and `token-id`.
-
-If the agent has not enrolled when the token expires, the broker mints
-another, after a wait of 1 minute that doubles with each try, up to 1 hour.
-A refusal of the console, such as while an owner's own token lives, is
-reported with the placement, `READY` with a sentence that says so, and asked
-again after the same wait. The console's words are in the broker's log. The broker never revokes a person's token.
-
-A new claim of the project, with a higher counter, starts the seeding
-afresh. The broker keeps the seeding of each claim in
-`holos-broker-placements` beside the claim.
-
-In each project namespace the broker needs create and patch on the Secret
-`holos-agent-provisioning`, and get on the ConfigMap `holos-agent-status`,
-by their names. The distro's package grants them per root. The broker also
-reaches the console on port 443.
+A claim adds no agent to a project. Up to v0.18.0 the broker wrote a
+`HolosAgent` for each claim and gave it a provisioning token. It does
+neither now, also when an older console asks for one, and a claim after a
+release brings none back. A project claimed earlier keeps the agent it has
+until the project is released, which deletes the `HolosAgent`.
 
 ## The emergency update
 
@@ -653,7 +619,6 @@ words of the platform engineer who installed the broker.
 | `HOLOS_BROKER_CONSOLE_ISSUER` | The console's issuer URL, such as `https://console.holos.build`, which signs the records. |
 | `HOLOS_BROKER_WRITES_BACKEND` | The base URL of the authenticator's Backend of delegated writes. |
 | `HOLOS_BROKER_FIRST_WRITE_BACKEND` | The base URL of the authenticator's first-write Backend, which creates a project's root as the person. |
-| `HOLOS_BROKER_CONSOLE_URL` | The console's base URL, where the broker mints seed tokens. Default the issuer URL. |
 | `HOLOS_BROKER_RELEASE_KEY` | The public key the broker trusts to sign its emergency update, ed25519 in its PKIX form in base64, in place of the Holos release key compiled in. For a test key. |
 | `HOLOS_BROKER_PUBLISH_RULE` | A CEL expression that narrows [what the broker sends](#what-the-broker-sends). Empty narrows nothing. |
 | `HOLOS_BROKER_CONSTRAINED_IMPERSONATION` | `false` where the cluster's API server has no constrained impersonation, so the broker creates a root as itself. Default `true`. |

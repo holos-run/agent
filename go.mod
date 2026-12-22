@@ -3,7 +3,6 @@ module github.com/holos-run/agent
 go 1.27.1
 
 require (
-	connectrpc.com/connect v1.21.1
 	filippo.io/edwards25519 v1.2.0
 	github.com/choria-io/go-choria v0.29.5-0.20260408134030-625be3107e9f
 	github.com/choria-io/machine-room v0.0.0-20260408134933-65c6cd5c51c6

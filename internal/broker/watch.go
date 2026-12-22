@@ -26,8 +26,8 @@ const resync = 10 * time.Minute
 // Run watches the project roots and the claim policy until ctx ends. It
 // reports a placement whenever the state of its root changes, or who of its
 // people has no account yet, and the claim policy whenever it changes; both at its start, too, since the
-// watch begins by reading every object. Beside them it seeds the project
-// agents, when Seed is set, and holds the projects it released.
+// watch begins by reading every object. Beside them it holds the
+// projects it released.
 func (h *Handlers) Run(ctx context.Context) {
 	roots := dynamicinformer.NewDynamicSharedInformerFactory(h.Dynamic, resync)
 	rootInformer := roots.ForResource(RootResourceVersion).Informer()
@@ -89,9 +89,6 @@ func (h *Handlers) Run(ctx context.Context) {
 
 	roots.Start(ctx.Done())
 	policies.Start(ctx.Done())
-	seeding := make(chan struct{})
-	go func() { defer close(seeding); h.runSeeding(ctx) }()
-	defer func() { <-seeding }()
 	holds := make(chan struct{})
 	go func() { defer close(holds); h.runHolds(ctx) }()
 	defer func() { <-holds }()
@@ -121,10 +118,7 @@ func (h *Handlers) rootChanged(ctx context.Context, u *unstructured.Unstructured
 	}
 	state, reason, msg, detail := rootState(u)
 	h.logFailing(u.GetName(), detail)
-	if err := h.report(u.GetName(), p, state, reason, placementMessage(p, state, msg), time.Time{}, pendingMembers(u)); err != nil {
+	if err := h.report(u.GetName(), p, state, reason, msg, time.Time{}, pendingMembers(u)); err != nil {
 		h.Log.Warnf("Could not report the placement of project %s: %v", u.GetName(), err)
-	}
-	if state == consolev1.Placement_STATE_READY && p.Agent.Written && !p.Agent.Enrolled {
-		h.seedSoon()
 	}
 }

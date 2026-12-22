@@ -94,9 +94,6 @@ const (
 	writesBackendEnv            = "HOLOS_BROKER_WRITES_BACKEND"
 	firstWriteBackendEnv        = "HOLOS_BROKER_FIRST_WRITE_BACKEND"
 	constrainedImpersonationEnv = "HOLOS_BROKER_CONSTRAINED_IMPERSONATION"
-	// consoleURLEnv is the console's base URL, where the broker mints the
-	// seed tokens of the project agents. The issuer URL if unset.
-	consoleURLEnv = "HOLOS_BROKER_CONSOLE_URL"
 
 	// releaseKeyEnv is the release public key the broker trusts to sign its
 	// emergency update, in place of broker.ReleaseKey, for a test key.
@@ -242,7 +239,7 @@ func run() error {
 		Gate:       gate,
 		Routes:     func(*broker.Reporter) []broker.Route { return own },
 	}
-	h, err := handlers(os.Getenv, client, dyn, sf.Namespace, configDir, log)
+	h, err := handlers(os.Getenv, client, dyn, sf.Namespace, log)
 	if err != nil {
 		return err
 	}
@@ -277,7 +274,7 @@ func run() error {
 // handlers returns the broker's handlers of claims and owner changes, or
 // nil when the cluster's values of them are not set, as in a manifest of
 // an earlier release.
-func handlers(getenv func(string) string, client kubernetes.Interface, dyn dynamic.Interface, namespace, configDir string, log *logrus.Entry) (*broker.Handlers, error) {
+func handlers(getenv func(string) string, client kubernetes.Interface, dyn dynamic.Interface, namespace string, log *logrus.Entry) (*broker.Handlers, error) {
 	audience, issuer := getenv(clusterEnv), getenv(issuerEnv)
 	writes, firstWrite := getenv(writesBackendEnv), getenv(firstWriteBackendEnv)
 	if audience == "" || issuer == "" || writes == "" || firstWrite == "" {
@@ -289,10 +286,6 @@ func handlers(getenv func(string) string, client kubernetes.Interface, dyn dynam
 		if constrained, err = strconv.ParseBool(v); err != nil {
 			return nil, fmt.Errorf("%s: %w", constrainedImpersonationEnv, err)
 		}
-	}
-	consoleURL := getenv(consoleURLEnv)
-	if consoleURL == "" {
-		consoleURL = issuer
 	}
 	// The default transport trusts the roots of SSL_CERT_DIR, where the
 	// pod mounts the cluster's private root, which signs the Backends'
@@ -307,8 +300,6 @@ func handlers(getenv func(string) string, client kubernetes.Interface, dyn dynam
 		Backends: delegated.Backends{Writes: writes, FirstWrite: firstWrite},
 		Kinds: []delegated.Kind{{
 			Group: broker.RootGroup, Version: broker.RootVersion, Kind: broker.RootKind, Resource: broker.RootResource,
-		}, {
-			Group: broker.AgentGroup, Version: broker.AgentVersion, Kind: broker.AgentKind, Resource: broker.AgentResource, Namespaced: true,
 		}},
 		HTTP: hc,
 		// The broker reads a root with its own account, so a first write
@@ -336,12 +327,6 @@ func handlers(getenv func(string) string, client kubernetes.Interface, dyn dynam
 		Namespace:                namespace,
 		Store:                    &broker.PlacementStore{Client: client, Namespace: namespace},
 		Log:                      log.WithField("component", "holos_broker"),
-		// The broker mints each seed token over HTTPS, with its site key,
-		// the NATS user key Machine Room keeps on its volume.
-		Seed: &broker.Seeding{
-			Minter: &broker.ConsoleMinter{URL: consoleURL, KeyFile: filepath.Join(configDir, layout.NKeyFile), HTTP: hc},
-			Client: client,
-		},
 	}, nil
 }
 
