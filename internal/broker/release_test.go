@@ -4,7 +4,9 @@
 package broker
 
 import (
+	"encoding/json"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -14,6 +16,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/holos-run/api/delegation"
 	delegationv1 "github.com/holos-run/api/gen/holos/console/delegation/v1"
@@ -36,9 +39,14 @@ func TestReleaseAgainstAPIServer(t *testing.T) {
 	if _, err := w.adminCS.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: project}}, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	w.nsRole(project, "holos-broker-seed", rbacv1.Subject{APIGroup: rbacv1.GroupName, Kind: "User", Name: brokerUser},
-		rbacv1.PolicyRule{APIGroups: []string{"rbac.authorization.k8s.io"}, Resources: []string{"rolebindings"}, Verbs: []string{"delete"}},
-		rbacv1.PolicyRule{APIGroups: []string{AgentGroup}, Resources: []string{AgentResource}, ResourceNames: []string{AgentName}, Verbs: []string{"delete"}})
+	// The seeding role, a ClusterRole each root binds to the broker in its
+	// namespace, which a release must not take from the broker.
+	if _, err := w.adminCS.RbacV1().ClusterRoles().Create(ctx, &rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: "holos-broker-seed"}, Rules: []rbacv1.PolicyRule{
+		{APIGroups: []string{"rbac.authorization.k8s.io"}, Resources: []string{"rolebindings"}, Verbs: []string{"list", "delete"}},
+		{APIGroups: []string{AgentGroup}, Resources: []string{AgentResource}, ResourceNames: []string{AgentName}, Verbs: []string{"delete"}},
+	}}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
 
 	now := &clock{t: time.Now().UTC().Truncate(time.Second)}
 	h, sub := w.handlers(true)
@@ -47,7 +55,22 @@ func TestReleaseAgainstAPIServer(t *testing.T) {
 	if err := h.HandlePlacement(ctx, w.claimRecord(project, "ann@example.com", 1, nil)); err != nil {
 		t.Fatal(err)
 	}
+	w.makeGranted(project)
 	w.makeAccess(project)
+
+	// A namespace KRO has not marked as released holds the report back:
+	// nothing says RELEASED while people could still grant themselves
+	// access. The platform's own access is cut already.
+	h.LockWait = time.Millisecond
+	w.mark(project, map[string]string{RootLabel: project, ReleasedLabel: "false"})
+	if err := h.HandlePlacement(ctx, w.releaseRecord(project, "bob@example.com", 2)); err == nil || !strings.Contains(err.Error(), "is not marked") {
+		t.Fatalf("a release in a namespace not marked: %v, want it to fail", err)
+	}
+	w.wantAccessCut(project)
+	if r := sub.reports(t); r[len(r)-1].GetState() == consolev1.Placement_STATE_RELEASED {
+		t.Fatal("RELEASED reported before the namespace was marked")
+	}
+	w.mark(project, map[string]string{ReleasedLabel: "true"})
 
 	// The release stamps the root, cuts access and reports RELEASED with
 	// the end of the hold.
@@ -58,6 +81,7 @@ func TestReleaseAgainstAPIServer(t *testing.T) {
 	deleteAt := now.Now().Add(time.Hour)
 	w.wantStamp(project, now.Now(), "bob@example.com", deleteAt)
 	w.wantAccessCut(project)
+	w.wantGrantedCut(project)
 	r := wantReports(t, sub, project, 2, consolev1.Placement_STATE_RELEASED, consolev1.Placement_REASON_RELEASED_BY_USER)
 	if !r.GetPurgeTime().AsTime().Equal(deleteAt) {
 		t.Fatalf("RELEASED with purge time %v, want %v", r.GetPurgeTime().AsTime(), deleteAt)
@@ -135,6 +159,21 @@ func TestReleaseAgainstAPIServer(t *testing.T) {
 	if _, ok, _ := h.Store.Get(ctx, project); ok {
 		t.Fatal("the deleted placement was kept past DeletedKept")
 	}
+
+	t.Run("a namespace that is not the root's keeps its RoleBindings", func(t *testing.T) {
+		if _, err := w.adminCS.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "foreign"}}, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		w.makeGranted("foreign")
+		if err := h.cutGranted(ctx, "foreign"); err != nil {
+			t.Fatal(err)
+		}
+		for name := range granted("foreign") {
+			if _, err := w.adminCS.RbacV1().RoleBindings("foreign").Get(ctx, name, metav1.GetOptions{}); err != nil {
+				t.Errorf("the RoleBinding %s of a namespace that is not the root's: %v", name, err)
+			}
+		}
+	})
 
 	t.Run("a release of a refused claim touches no root", func(t *testing.T) {
 		h, sub := w.handlers(true)
@@ -218,6 +257,80 @@ func (w *world) wantAccessCut(project string) {
 	}
 	if w.agentExists(project) {
 		t.Fatal("the project agent outlived the release")
+	}
+}
+
+// mark sets labels of a namespace, as KRO does from the root.
+func (w *world) mark(name string, labels map[string]string) {
+	w.t.Helper()
+	b, err := json.Marshal(map[string]any{"metadata": map[string]any{"labels": labels}})
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	if _, err := w.adminCS.CoreV1().Namespaces().Patch(w.t.Context(), name, types.MergePatchType, b, metav1.PatchOptions{}); err != nil {
+		w.t.Fatal(err)
+	}
+}
+
+// granted are RoleBindings of a project's namespace beside the ones that
+// give its roles access, by name, and whether a release deletes each.
+func granted(project string) map[string]struct {
+	role     string
+	subjects []rbacv1.Subject
+	cut      bool
+} {
+	user := func(name string) rbacv1.Subject {
+		return rbacv1.Subject{APIGroup: rbacv1.GroupName, Kind: "User", Name: name}
+	}
+	group := func(name string) rbacv1.Subject {
+		return rbacv1.Subject{APIGroup: rbacv1.GroupName, Kind: "Group", Name: name}
+	}
+	account := func(ns, name string) rbacv1.Subject {
+		return rbacv1.Subject{Kind: "ServiceAccount", Namespace: ns, Name: name}
+	}
+	type binding = struct {
+		role     string
+		subjects []rbacv1.Subject
+		cut      bool
+	}
+	return map[string]binding{
+		"by-hand":                     {"admin", []rbacv1.Subject{user("oidc:joe@example.com")}, true},
+		"by-hand-group":               {"view", []rbacv1.Subject{group("oidc:/projects/other/roles/owner")}, true},
+		"everyone":                    {"view", []rbacv1.Subject{group("system:serviceaccounts")}, true},
+		"other-project":               {"edit", []rbacv1.Subject{account("other", "ci")}, true},
+		"workload-and-human":          {"view", []rbacv1.Subject{account(project, "web"), user("oidc:joe@example.com")}, true},
+		"workload":                    {"view", []rbacv1.Subject{account(project, "web")}, false},
+		"workloads":                   {"view", []rbacv1.Subject{group("system:serviceaccounts:" + project)}, false},
+		"workload-as-user":            {"view", []rbacv1.Subject{user("system:serviceaccount:" + project + ":web")}, false},
+		"nobody":                      {"view", nil, false},
+		project + "-delegated-writes": {"delegated-writes-contracts", []rbacv1.Subject{account("authenticator", "delegated-writes")}, false},
+		project + "-seed":             {"holos-broker-seed", []rbacv1.Subject{user(brokerUser)}, false},
+	}
+}
+
+func (w *world) makeGranted(project string) {
+	w.t.Helper()
+	for name, b := range granted(project) {
+		if _, err := w.adminCS.RbacV1().RoleBindings(project).Create(w.t.Context(), &rbacv1.RoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: b.role},
+			Subjects:   b.subjects,
+		}, metav1.CreateOptions{}); err != nil {
+			w.t.Fatal(err)
+		}
+	}
+}
+
+// wantGrantedCut checks that a release deleted the RoleBindings that give
+// people access and left the ones of the namespace's workloads and of the
+// platform.
+func (w *world) wantGrantedCut(project string) {
+	w.t.Helper()
+	for name, b := range granted(project) {
+		_, err := w.adminCS.RbacV1().RoleBindings(project).Get(w.t.Context(), name, metav1.GetOptions{})
+		if b.cut && !apierrors.IsNotFound(err) || !b.cut && err != nil {
+			w.t.Errorf("the RoleBinding %s after a release: %v, want deleted %v", name, err, b.cut)
+		}
 	}
 }
 

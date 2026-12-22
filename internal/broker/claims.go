@@ -78,6 +78,9 @@ type Handlers struct {
 	// HoldInterval is how often the broker looks at the projects it
 	// released; DefaultHoldInterval if not positive.
 	HoldInterval time.Duration
+	// LockWait is how long a release waits for its namespace to be marked
+	// as released; DefaultLockWait if not positive.
+	LockWait time.Duration
 
 	seedOnce sync.Once
 	seedNow  chan struct{}
