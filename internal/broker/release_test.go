@@ -127,6 +127,9 @@ func TestReleaseAgainstAPIServer(t *testing.T) {
 	}
 
 	// Released again; the hold ends, and the broker deletes the root.
+	if w.agentExists(project) {
+		t.Fatal("a claim after a release brought the project agent back")
+	}
 	w.makeAccess(project)
 	now.Add(time.Minute)
 	if err := h.HandlePlacement(ctx, w.releaseRecord(project, "ann@example.com", 4)); err != nil {

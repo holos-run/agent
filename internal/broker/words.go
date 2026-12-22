@@ -41,9 +41,6 @@ const (
 	wordsAdoptNoProof  = "a namespace of the project's name exists on the cluster, and the broker adopts it only with proof that you control it: make the ConfigMap holos-project-adoption in it, whose key placement holds the resource name of this placement, then confirm the hand over again"
 	wordsAdoptOther    = "a namespace of the project's name exists on the cluster, and its ConfigMap holos-project-adoption does not name this placement: delete the ConfigMap, make it again with the resource name of this placement in its key placement, then confirm the hand over again"
 
-	// The project agent of a ready project.
-	wordsSeedRefused = "the project agent has no provisioning token yet: the console refused one, such as while a token an owner created is active; the broker asks again later"
-
 	// A release.
 	wordsReleased = "everyone's access to the project's namespace is cut, and its workloads keep running; the broker deletes the namespace at the purge time, unless the project is claimed again first"
 	wordsDeleted  = "the project is released, and the broker holds no namespace of it on the cluster"
@@ -59,10 +56,10 @@ const (
 	wordsStale          = "the broker holds a newer change than the record's"
 	wordsOwnersHeld     = "the project's root holds the owner change"
 	wordsOwnersRefused  = "the cluster refused the owner change; the broker's log on the cluster says why"
-	wordsAgentAlone     = "the broker writes no object but the project agent"
+	wordsOtherKind      = "the broker makes no object of the kind the record names"
 	wordsNoClaim        = "the broker holds no live claim of the project on the cluster"
-	wordsAgentWritten   = "the project agent is written"
-	wordsAgentRefused   = "the cluster refused the project agent; the broker's log on the cluster says why"
+	wordsObjectWritten  = "the object is written"
+	wordsObjectRefused  = "the cluster refused the object; the broker's log on the cluster says why"
 )
 
 // placementWords and answerWords are every message a PlacementReport and an
@@ -73,13 +70,12 @@ var (
 		wordsPolicyMissing, wordsPolicyAddress, wordsPolicyDomain, wordsPolicyCapPerson, wordsPolicyCapCluster,
 		wordsRootReserved, wordsRootRefused,
 		wordsAdoptDeleting, wordsAdoptArgoCD, wordsAdoptKRO, wordsAdoptRefused, wordsAdoptNoProof, wordsAdoptOther,
-		wordsSeedRefused,
 		wordsReleased, wordsDeleted,
 	}
 	answerWords = []string{
 		wordsDropped, wordsOtherKey, wordsOtherPlacement, wordsFirstWrite, wordsInstance, wordsStale,
 		wordsOwnersHeld, wordsOwnersRefused,
-		wordsAgentAlone, wordsNoClaim, wordsAgentWritten, wordsAgentRefused,
+		wordsOtherKind, wordsNoClaim, wordsObjectWritten, wordsObjectRefused,
 	}
 )
 

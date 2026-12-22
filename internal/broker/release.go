@@ -61,6 +61,21 @@ const (
 	ReleasedLabel = "console.holos.run/released"
 )
 
+// The project agent an earlier broker wrote for a claim: the distro's
+// HolosAgent, one per namespace and named holos-agent. No claim gets one any
+// more. The broker deletes the one a project still has when it releases the
+// project.
+const (
+	AgentGroup    = "console.holos.run"
+	AgentVersion  = "v1alpha1"
+	AgentKind     = "HolosAgent"
+	AgentResource = "holosagents"
+	AgentName     = "holos-agent"
+)
+
+// AgentResourceVersion is the HolosAgent's resource.
+var AgentResourceVersion = schema.GroupVersionResource{Group: AgentGroup, Version: AgentVersion, Resource: AgentResource}
+
 // The ClusterRoles the platform binds to its own accounts in a root's
 // namespace, the writes impersonator's and the broker's, which no person
 // may bind: RBAC lets them grant only what they hold.
@@ -441,8 +456,8 @@ func (h *Handlers) waitLocked(ctx context.Context, project string) (bool, error)
 }
 
 // revive clears the release of a project the broker released and has not
-// deleted, for a claim of it: KRO renders the owners' access again, and
-// the broker seeds a fresh agent once the console asks for it. It returns
+// deleted, for a claim of it: KRO renders the owners' access again. A
+// project agent the release deleted does not come back. It returns
 // false when the root is gone, so the claim makes it again.
 func (h *Handlers) revive(ctx context.Context, project string) (bool, error) {
 	root, err := h.Dynamic.Resource(RootResourceVersion).Get(ctx, project, metav1.GetOptions{})

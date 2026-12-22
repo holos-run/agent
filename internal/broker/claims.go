@@ -20,6 +20,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
 
@@ -72,18 +73,16 @@ type Handlers struct {
 	Log      *logrus.Entry
 	// Now returns the time. time.Now if nil.
 	Now func() time.Time
-	// Seed seeds the project agents. With none, the broker writes the
-	// HolosAgent of a claim and seeds no token.
-	Seed *Seeding
+	// Contracts are the kinds of object the broker writes in a project's
+	// namespace from a delegation record, as the person it names. The
+	// broker refuses a record for any other kind.
+	Contracts []schema.GroupKind
 	// HoldInterval is how often the broker looks at the projects it
 	// released; DefaultHoldInterval if not positive.
 	HoldInterval time.Duration
 	// LockWait is how long a release waits for its namespace to be marked
 	// as released; DefaultLockWait if not positive.
 	LockWait time.Duration
-
-	seedOnce sync.Once
-	seedNow  chan struct{}
 
 	mu sync.Mutex
 	// sent is the last report sent of each project, by its state, reason,
@@ -102,8 +101,7 @@ type sentReport struct {
 }
 
 // Routes returns the routes of the records the handlers act on: claims
-// and releases, owner changes, and the delegation record of each claim's
-// project agent.
+// and releases, owner changes, and delegation records.
 func (h *Handlers) Routes() []Route {
 	return []Route{
 		{Prefix: PlacementPrefix, Handler: HandlerFunc(h.HandlePlacement)},
@@ -555,7 +553,7 @@ func (h *Handlers) reportHeld(ctx context.Context, project string, p Placement) 
 	}
 	state, reason, msg, detail := rootState(root)
 	h.logFailing(project, detail)
-	return h.report(project, p, state, reason, placementMessage(p, state, msg), time.Time{}, pendingMembers(root))
+	return h.report(project, p, state, reason, msg, time.Time{}, pendingMembers(root))
 }
 
 // reportRefusal logs why the broker refuses the claim p, and reports it.
