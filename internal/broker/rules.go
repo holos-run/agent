@@ -46,8 +46,11 @@ message.message in [
 fields.all(f, f in [
   "request_id", "state", "reason", "message", "purpose", "object",
   "object.project", "object.placement", "object.api_group", "object.kind",
-  "object.name", "owners_generation", "answer_time", "placement_generation"
+  "object.name", "owners_generation", "answer_time", "placement_generation",
+  "enabled_capabilities"
 ]) &&
+message.enabled_capabilities.size() <= 200 &&
+message.enabled_capabilities.all(c, c.matches("^[a-z0-9-]{1,63}$")) &&
 message.request_id.matches("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$") &&
 message.object.project.matches("^[a-z0-9-]{0,63}$") &&
 message.object.placement.matches("^[a-z0-9-]{0,63}$") &&
@@ -61,12 +64,12 @@ message.message in [
 
 // ClaimPolicyRule allows a ClaimPolicy, which the console needs to show who
 // may claim, and to know which roles this broker gives people and whether it
-// takes a project's name and description.
+// takes a project's name and description, and what its owners enabled.
 const ClaimPolicyRule = `subject == "holos.console.broker.claimpolicy" &&
 fields.all(f, f in [
   "allowed_domains", "allowed_emails", "max_projects_per_person",
   "max_projects", "hold_duration", "report_time", "project_roles",
-  "project_details"
+  "project_details", "project_capabilities"
 ]) &&
 message.allowed_domains.all(d, d.matches("^[a-z0-9.-]{1,253}$")) &&
 message.allowed_emails.all(m, size(m) <= 254 && m.matches("^[^@[:space:][:cntrl:]]+@[^@[:space:][:cntrl:]]+$"))`
@@ -183,6 +186,7 @@ func Samples() []Sample {
 			OwnersGeneration:    1,
 			AnswerTime:          at,
 			PlacementGeneration: 2,
+			EnabledCapabilities: []string{"static-sites"},
 		}},
 		{delegation.ClaimPolicySubject, &consolev1.ClaimPolicy{
 			AllowedDomains:       []string{"example.com"},
@@ -193,6 +197,7 @@ func Samples() []Sample {
 			ReportTime:           at,
 			ProjectRoles:         []consolev1.ProjectRole{consolev1.ProjectRole_PROJECT_ROLE_EDITOR, consolev1.ProjectRole_PROJECT_ROLE_VIEWER},
 			ProjectDetails:       true,
+			ProjectCapabilities:  true,
 		}},
 		{delegation.CapabilitiesSubject, &consolev1.CapabilityReport{
 			SetNumber: at.GetSeconds(),

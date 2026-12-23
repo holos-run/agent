@@ -52,6 +52,12 @@ const (
 	DescriptionField = "description"
 )
 
+// EnabledCapabilitiesField is the spec field of a root that lists the
+// capabilities the project's owners enabled on the cluster, which the broker
+// writes from an owner change too. KRO copies it to the annotation
+// EnabledCapabilitiesAnnotation of the project's namespace.
+const EnabledCapabilitiesField = "enabledCapabilities"
+
 // The states KRO writes to an instance's status.state, and the condition it
 // is ready by.
 const (
@@ -97,6 +103,17 @@ func rootDetails(u *unstructured.Unstructured) (name, desc string, err error) {
 		}
 	}
 	return name, desc, nil
+}
+
+// rootCapabilities returns the capabilities that a root lists as enabled by the
+// project's owners, sorted.
+func rootCapabilities(u *unstructured.Unstructured) ([]string, error) {
+	list, _, err := unstructured.NestedStringSlice(u.Object, "spec", EnabledCapabilitiesField)
+	if err != nil {
+		return nil, fmt.Errorf("spec.%s of %s %s: %w", EnabledCapabilitiesField, RootKind, u.GetName(), err)
+	}
+	slices.Sort(list)
+	return slices.Compact(list), nil
 }
 
 // pendingMembers returns the people of the root with no account in the

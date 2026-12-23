@@ -129,7 +129,8 @@ var (
 // DefaultCatalogPoll.
 //
 // It sends no message of a condition, no instructions, and of the entries
-// of a list that name no project the broker manages their number alone.
+// of a list that name neither a project the broker manages nor one it reports as
+// claimed in git their number alone.
 type Catalog struct {
 	Dynamic   dynamic.Interface
 	Discovery discovery.DiscoveryInterface
@@ -141,6 +142,9 @@ type Catalog struct {
 	Connector *consolev1.ClusterConnector
 	// Store has the projects the broker manages. Nil is none.
 	Store *PlacementStore
+	// GitProjects returns the projects claimed in git, as GitProjectsFile
+	// does. Nil is none.
+	GitProjects func() (*consolev1.GitProjectsReport, error)
 	// File keeps the number of the last set. It is on the broker's volume,
 	// so it lasts as long as the broker's enrollment.
 	File       string
@@ -260,21 +264,42 @@ func (c *Catalog) read(ctx context.Context) ([]*consolev1.CapabilityReport, watc
 	if err != nil {
 		return nil, nil, fmt.Errorf("list the capabilities of namespace %s: %w", c.Namespace, err)
 	}
-	manages := func(string) bool { return false }
-	if c.Store != nil {
-		held, err := c.Store.All(readCtx)
-		if err != nil {
-			return nil, nil, err
-		}
-		manages = func(id string) bool { return held[id].Live() }
+	known, err := c.known(readCtx)
+	if err != nil {
+		return nil, nil, err
 	}
-	set := c.set(list.Items, manages)
+	set := c.set(list.Items, func(id string) bool { return known[id] })
 	w, err := objects.Watch(ctx, metav1.ListOptions{ResourceVersion: list.GetResourceVersion()})
 	if err != nil {
 		c.Log.Warnf("Not watching the capabilities of namespace %s, reading them again in %s: %v", c.Namespace, cmp.Or(c.Poll, DefaultCatalogPoll), err)
 		return set, nil, nil
 	}
 	return set, w, nil
+}
+
+// known returns the projects of the cluster that the console knows: the ones
+// the broker manages, and the ones it reports as claimed in git.
+func (c *Catalog) known(ctx context.Context) (map[string]bool, error) {
+	known := map[string]bool{}
+	if c.Store != nil {
+		held, err := c.Store.All(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for id, p := range held {
+			known[id] = p.Live()
+		}
+	}
+	if c.GitProjects != nil {
+		// A file that it cannot read makes them unknown and holds nothing
+		// back: GitProjectsReported says why.
+		if r, err := c.GitProjects(); err == nil {
+			for _, p := range r.GetProjects() {
+				known[p.GetProjectId()] = true
+			}
+		}
+	}
+	return known, nil
 }
 
 // served reports whether the cluster serves the Capability kind.
@@ -330,8 +355,8 @@ var accesses = map[string]consolev1.Capability_Access{
 }
 
 // reportedCapability returns what the broker says of the object. A field it
-// cannot read counts as not set. manages says whether the broker manages a
-// project.
+// cannot read counts as not set. manages says whether the console knows a
+// project of the cluster.
 func reportedCapability(u *unstructured.Unstructured, manages func(string) bool) *consolev1.CapabilityReport_ReportedCapability {
 	text := func(field string, most int) string {
 		v, _, _ := unstructured.NestedString(u.Object, "spec", field)

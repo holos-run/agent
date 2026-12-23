@@ -274,6 +274,7 @@ func run() error {
 	}
 	catalog.File = filepath.Join(configDir, layout.CatalogFile)
 	catalog.Conditions = conditions
+	catalog.GitProjects = broker.GitProjectsFile(os.Getenv(gitProjectsEnv))
 	catalog.UplinkDown = func() bool { return conditions.Get(status.UplinkConnected).Status == status.False }
 	report := func(ctx context.Context, r *broker.Reporter) {
 		go (&broker.GitProjects{
@@ -376,6 +377,7 @@ func handlers(getenv func(string) string, client kubernetes.Interface, dyn dynam
 		Dynamic:                  dyn,
 		Namespace:                namespace,
 		SitesNamespace:           getenv(sitesNamespaceEnv),
+		GitProjects:              broker.GitProjectsFile(getenv(gitProjectsEnv)),
 		Store:                    &broker.PlacementStore{Client: client, Namespace: namespace, Changed: make(chan struct{}, 1)},
 		Log:                      log.WithField("component", "holos_broker"),
 	}, nil

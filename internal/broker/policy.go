@@ -149,5 +149,7 @@ func (p ClaimPolicy) Proto() *consolev1.ClaimPolicy {
 		// The console signs a project's name and description for a broker
 		// that says so alone, since an older one refuses the claims.
 		ProjectDetails: true,
+		// The same holds for the capabilities its owners enabled.
+		ProjectCapabilities: true,
 	}
 }

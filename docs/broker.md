@@ -199,8 +199,11 @@ subject == "holos.console.delegation.answer" &&
 fields.all(f, f in [
   "request_id", "state", "reason", "message", "purpose", "object",
   "object.project", "object.placement", "object.api_group", "object.kind",
-  "object.name", "owners_generation", "answer_time", "placement_generation"
+  "object.name", "owners_generation", "answer_time", "placement_generation",
+  "enabled_capabilities"
 ]) &&
+message.enabled_capabilities.size() <= 200 &&
+message.enabled_capabilities.all(c, c.matches("^[a-z0-9-]{1,63}$")) &&
 message.request_id.matches("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$") &&
 message.object.project.matches("^[a-z0-9-]{0,63}$") &&
 message.object.placement.matches("^[a-z0-9-]{0,63}$") &&
@@ -217,6 +220,9 @@ message.message in [
   "the broker holds a newer change than the record's",
   "the project's root holds the owner change",
   "the cluster refused the owner change; the broker's log on the cluster says why",
+  "the project's namespace holds what its owners enabled",
+  "the project is claimed in Git, and the namespace of its name on the cluster is not the project's",
+  "Git does not name the person as an owner of the project",
   "the broker makes no object of the kind the record names",
   "the broker holds no live claim of the project on the cluster",
   "the object is written",
@@ -226,14 +232,14 @@ message.message in [
 
 **The claim policy**, which the console shows on the cluster's page. It also
 says which roles the broker gives people, and that it takes a project's name
-and description. It never holds either.
+and description, and what its owners enabled. It never holds any of them.
 
 ```
 subject == "holos.console.broker.claimpolicy" &&
 fields.all(f, f in [
   "allowed_domains", "allowed_emails", "max_projects_per_person",
   "max_projects", "hold_duration", "report_time", "project_roles",
-  "project_details"
+  "project_details", "project_capabilities"
 ]) &&
 message.allowed_domains.all(d, d.matches("^[a-z0-9.-]{1,253}$")) &&
 message.allowed_emails.all(m, size(m) <= 254 && m.matches("^[^@[:space:][:cntrl:]]+@[^@[:space:][:cntrl:]]+$"))
@@ -337,7 +343,7 @@ does not learn what it says:
   console, though the cluster did it;
 - without answers, a refused owner change shows no reason;
 - without the claim policy, the cluster's page shows none, and the console
-  signs no editors or viewers for the cluster;
+  signs no editors or viewers for the cluster, nor what the owners enabled;
 - without the capabilities, the console keeps the last set it has, and after
   two hours says that the cluster is silent. It takes a set only when it is
   whole, so when your rule denies one capability the broker sends none;
@@ -435,6 +441,27 @@ the cluster refuses them, such as with a root definition that has no such
 fields, the broker applies the lists without them, says so in its log, and
 tries them again each time the console signs the change again.
 
+**What the owners enabled.** An owner of a project enables a capability in the
+console, or turns it off again, and the console raises the same counter. The
+change carries the whole list for this cluster, so a capability that is gone
+from it is off. The broker sets it as `spec.enabledCapabilities`, and the root
+definition writes it to the project's namespace, as the annotation
+`holos.run/enabled-capabilities`, with a comma between two. The Holos API and
+the admission rules read it there. The list never makes a capability available
+to a project: only your platform team does that. It holds back nobody's access
+either, as with the name. The answer to an owner change has the list that the
+root holds, so the console shows a choice as made only once it is there.
+
+**A project claimed in git** has no root and no claim. Of an owner change of
+one, the broker takes the enabled capabilities alone, and leaves its people and
+its name to git. It writes the list to the same annotation of the project's
+namespace, and the counter to `console.holos.run/enabled-capabilities-revision`
+beside it. It takes a new choice only from a person whom the file of
+[the projects claimed in git](#the-projects-claimed-in-git) names as an owner,
+and answers `NOT_AN_OWNER` for any other, whatever the console signed. A choice
+stays when the person who made it is an owner no more. The broker does nothing
+for a project that the file does not name, or while you withhold the projects.
+
 **Reports.** The broker watches the roots and reports each placement it
 holds whenever its root's state changes, and again at each start:
 `PENDING_BROKER`, `ROOT_NOT_READY`, while KRO makes what the root holds, or
@@ -446,8 +473,9 @@ platform's Keycloak yet, which the broker reads from the root's
 `status.pendingMembers`, and the broker reports again when the list changes.
 They do not hold the project back. It reports the `ClaimPolicy` on
 `holos.console.broker.claimpolicy` at its start and whenever it changes, with
-the project roles it gives people beside owner, and `project_details`, since
-the console signs a name and description only for a broker that takes them.
+the project roles it gives people beside owner, `project_details` and
+`project_capabilities`, since the console signs a name and description, and what
+the owners enabled, only for a broker that takes them.
 
 ## What the cluster offers
 
@@ -469,10 +497,10 @@ the last one on its volume, in `catalog.json`. The console orders the sets by
 it.
 
 **The projects.** For a `Limited` capability the broker reports which projects
-of the console it is available to, and for one that is off by default, which
-the platform team enabled it for. These are the entries of the object's lists
-whose claim the broker acted on and that are not released. Of the others, such
-as a project claimed in git, it reports the number.
+that the console knows it is available to, and for one that is off by default,
+which the platform team enabled it for. These are the entries of the object's
+lists whose claim the broker acted on and that are not released, and the ones
+that it reports as claimed in git. Of the others it reports the number.
 
 **No catalog.** A cluster that does not serve the kind does not run the Holos
 API. The broker reports that, looks again each minute, and does its other work.
