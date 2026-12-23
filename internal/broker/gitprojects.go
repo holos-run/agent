@@ -149,6 +149,19 @@ type gitProjectsFile struct {
 	} `json:"projects"`
 }
 
+// GitProjectsFile returns a function that reads the projects claimed in git
+// from the file source, as the broker reports them: none when the platform team
+// withholds them, or when source is empty. What the console was not told of is
+// not a project to the broker either.
+func GitProjectsFile(source string) func() (*consolev1.GitProjectsReport, error) {
+	return func() (*consolev1.GitProjectsReport, error) {
+		if source == "" {
+			return &consolev1.GitProjectsReport{}, nil
+		}
+		return (&GitProjects{Source: source}).read()
+	}
+}
+
 // read returns the report as the file has it now, with no number and no time.
 func (g *GitProjects) read() (*consolev1.GitProjectsReport, error) {
 	b, err := os.ReadFile(g.Source)

@@ -56,6 +56,9 @@ const (
 	wordsStale          = "the broker holds a newer change than the record's"
 	wordsOwnersHeld     = "the project's root holds the owner change"
 	wordsOwnersRefused  = "the cluster refused the owner change; the broker's log on the cluster says why"
+	wordsChoicesHeld    = "the project's namespace holds what its owners enabled"
+	wordsGitNamespace   = "the project is claimed in Git, and the namespace of its name on the cluster is not the project's"
+	wordsNotGitOwner    = "Git does not name the person as an owner of the project"
 	wordsOtherKind      = "the broker makes no object of the kind the record names"
 	wordsNoClaim        = "the broker holds no live claim of the project on the cluster"
 	wordsObjectWritten  = "the object is written"
@@ -75,6 +78,7 @@ var (
 	answerWords = []string{
 		wordsDropped, wordsOtherKey, wordsOtherPlacement, wordsFirstWrite, wordsInstance, wordsStale,
 		wordsOwnersHeld, wordsOwnersRefused,
+		wordsChoicesHeld, wordsGitNamespace, wordsNotGitOwner,
 		wordsOtherKind, wordsNoClaim, wordsObjectWritten, wordsObjectRefused,
 	}
 )

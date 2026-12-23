@@ -70,6 +70,9 @@ type Handlers struct {
 	// of the certificates of the projects' static sites are. Empty where
 	// the cluster has no static sites.
 	SitesNamespace string
+	// GitProjects returns the projects claimed in git, as GitProjectsFile
+	// does. Nil is none.
+	GitProjects func() (*consolev1.GitProjectsReport, error)
 	// Store holds what the broker holds of each placement.
 	Store *PlacementStore
 	// Reporter sends the reports and answers.
@@ -380,8 +383,7 @@ func (h *Handlers) HandleOwners(ctx context.Context, r Record) error {
 		return err
 	}
 	if !ok || !held.Live() {
-		h.Log.Infof("Not applying owner change %d of project %s: the broker holds no claim of it on the cluster", c.OwnersGeneration, project)
-		return nil
+		return h.gitOwnerChange(ctx, c)
 	}
 	roots := h.Dynamic.Resource(RootResourceVersion)
 	root, err := roots.Get(ctx, project, metav1.GetOptions{})
@@ -398,6 +400,10 @@ func (h *Handlers) HandleOwners(ctx context.Context, r Record) error {
 	if err != nil {
 		return err
 	}
+	enabled, err := rootCapabilities(root)
+	if err != nil {
+		return err
+	}
 	apply, err := c.CheckOwnerChange(rev, members)
 	switch {
 	case errors.Is(err, delegation.ErrCounterStale):
@@ -405,10 +411,13 @@ func (h *Handlers) HandleOwners(ctx context.Context, r Record) error {
 	case err != nil:
 		return err
 	case !apply:
-		if err := h.fillDetails(ctx, c, root); err != nil {
+		if root, err = h.fillDetails(ctx, c, root); err != nil {
 			return err
 		}
-		return h.answer(c, delegationv1.Answer_STATE_APPLIED, 0, wordsOwnersHeld)
+		if enabled, err = h.fillCapabilities(ctx, c, root, enabled); err != nil {
+			return err
+		}
+		return h.applied(c, wordsOwnersHeld, enabled)
 	}
 
 	first := ""
@@ -422,15 +431,27 @@ func (h *Handlers) HandleOwners(ctx context.Context, r Record) error {
 		OwnersRevisionField: c.OwnersGeneration,
 		DisplayNameField:    textOrNull(c.DisplayName),
 		DescriptionField:    textOrNull(c.Description),
+
+		EnabledCapabilitiesField: orNull(c.EnabledCapabilities),
 	}
-	err = h.patchRoot(ctx, root, spec)
+	kept := c.EnabledCapabilities
+	_, err = h.patchRoot(ctx, root, spec)
+	if refusedByCluster(err) && len(c.EnabledCapabilities) != 0 {
+		// Nor for what the owners enabled.
+		detail := err
+		delete(spec, EnabledCapabilitiesField)
+		kept = enabled
+		if _, err = h.patchRoot(ctx, root, spec); err == nil {
+			h.Log.Warnf("The cluster refused the capabilities %q that the owners of project %s enabled, so its root keeps the ones it had: %v", c.EnabledCapabilities, project, detail)
+		}
+	}
 	if refusedByCluster(err) && (c.DisplayName != "" || c.Description != "") {
 		// Who may use the project never waits for its name or description,
 		// such as on a root definition from before them.
 		detail := err
 		delete(spec, DisplayNameField)
 		delete(spec, DescriptionField)
-		if err = h.patchRoot(ctx, root, spec); err == nil {
+		if _, err = h.patchRoot(ctx, root, spec); err == nil {
 			h.Log.Warnf("The cluster refused the name and description of project %s, so its root keeps the ones it had: %v", project, detail)
 		}
 	}
@@ -441,8 +462,8 @@ func (h *Handlers) HandleOwners(ctx context.Context, r Record) error {
 	default:
 		return fmt.Errorf("change the owners of the root of project %s: %w", project, err)
 	}
-	h.Log.Infof("Applied owner change %d to the root of project %s: owners %q, editors %q, viewers %q", c.OwnersGeneration, project, c.Owners, c.Editors, c.Viewers)
-	return h.answer(c, delegationv1.Answer_STATE_APPLIED, 0, wordsOwnersHeld)
+	h.Log.Infof("Applied owner change %d to the root of project %s: owners %q, editors %q, viewers %q, enabled capabilities %q", c.OwnersGeneration, project, c.Owners, c.Editors, c.Viewers, kept)
+	return h.applied(c, wordsOwnersHeld, kept)
 }
 
 // fillDetails sets the project's name and description on a root that holds
@@ -451,47 +472,70 @@ func (h *Handlers) HandleOwners(ctx context.Context, r Record) error {
 // counter with each change of either, so at one counter there is one name and
 // one description. A record that carries neither fills nothing: the console
 // signs such a one for a broker that did not take them yet. A refusal by the
-// cluster holds nothing back, and is logged alone.
-func (h *Handlers) fillDetails(ctx context.Context, c delegation.Claims, root *unstructured.Unstructured) error {
+// cluster holds nothing back, and is logged alone. It returns the root as the
+// cluster has it then.
+func (h *Handlers) fillDetails(ctx context.Context, c delegation.Claims, root *unstructured.Unstructured) (*unstructured.Unstructured, error) {
 	if c.DisplayName == "" && c.Description == "" {
-		return nil
+		return root, nil
 	}
 	name, desc, err := rootDetails(root)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if name == c.DisplayName && desc == c.Description {
-		return nil
+		return root, nil
 	}
-	err = h.patchRoot(ctx, root, map[string]any{
+	patched, err := h.patchRoot(ctx, root, map[string]any{
 		DisplayNameField: textOrNull(c.DisplayName),
 		DescriptionField: textOrNull(c.Description),
 	})
 	if refusedByCluster(err) {
 		h.Log.Warnf("The cluster refused the name and description of project %s: %v", c.Project, err)
-		return nil
+		return root, nil
 	}
 	if err != nil {
-		return fmt.Errorf("set the name and description of the root of project %s: %w", c.Project, err)
+		return nil, fmt.Errorf("set the name and description of the root of project %s: %w", c.Project, err)
 	}
 	h.Log.Infof("Set the name and description of the root of project %s", c.Project)
-	return nil
+	return patched, nil
+}
+
+// fillCapabilities sets the capabilities of the owner change c on a root that
+// holds the change already and lists others, enabled, such as one whose
+// definition had no field for them when the change applied. It returns the ones
+// the root lists then. The console raises the counter with each choice, so at
+// one counter there is one list, and an empty one is that list too. A refusal
+// by the cluster holds nothing back, and is logged alone.
+func (h *Handlers) fillCapabilities(ctx context.Context, c delegation.Claims, root *unstructured.Unstructured, enabled []string) ([]string, error) {
+	if slices.Equal(enabled, c.EnabledCapabilities) {
+		return enabled, nil
+	}
+	_, err := h.patchRoot(ctx, root, map[string]any{EnabledCapabilitiesField: orNull(c.EnabledCapabilities)})
+	if refusedByCluster(err) {
+		h.Log.Warnf("The cluster refused the capabilities %q that the owners of project %s enabled: %v", c.EnabledCapabilities, c.Project, err)
+		return enabled, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("set the enabled capabilities of the root of project %s: %w", c.Project, err)
+	}
+	h.Log.Infof("Set the enabled capabilities of the root of project %s: %q", c.Project, c.EnabledCapabilities)
+	return c.EnabledCapabilities, nil
 }
 
 // patchRoot merges spec into the root's. The resourceVersion makes the patch
 // fail, and the loop try again, if the root changed since the broker read it.
 // The patch is strict, so that a root definition from before a field refuses
-// it, and the API server does not drop it in silence.
-func (h *Handlers) patchRoot(ctx context.Context, root *unstructured.Unstructured, spec map[string]any) error {
+// it, and the API server does not drop it in silence. It returns the root as
+// patched.
+func (h *Handlers) patchRoot(ctx context.Context, root *unstructured.Unstructured, spec map[string]any) (*unstructured.Unstructured, error) {
 	patch, err := json.Marshal(map[string]any{
 		"metadata": map[string]any{"resourceVersion": root.GetResourceVersion()},
 		"spec":     spec,
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	_, err = h.Dynamic.Resource(RootResourceVersion).Patch(ctx, root.GetName(), types.MergePatchType, patch, metav1.PatchOptions{FieldManager: Name, FieldValidation: metav1.FieldValidationStrict})
-	return err
+	return h.Dynamic.Resource(RootResourceVersion).Patch(ctx, root.GetName(), types.MergePatchType, patch, metav1.PatchOptions{FieldManager: Name, FieldValidation: metav1.FieldValidationStrict})
 }
 
 // refusedByCluster reports whether the API server or its admission refused a
@@ -664,7 +708,19 @@ func (h *Handlers) refuseRecord(c delegation.Claims, reason delegationv1.Answer_
 
 // answer answers a verified record.
 func (h *Handlers) answer(c delegation.Claims, state delegationv1.Answer_State, reason delegationv1.Answer_Reason, msg string) error {
-	return h.Reporter.Answer(&delegationv1.Answer{
+	return h.Reporter.Answer(answerTo(c, state, reason, msg))
+}
+
+// applied answers an owner change that is on the cluster, with the
+// capabilities that the cluster holds as enabled by the project's owners.
+func (h *Handlers) applied(c delegation.Claims, msg string, enabled []string) error {
+	a := answerTo(c, delegationv1.Answer_STATE_APPLIED, 0, msg)
+	a.EnabledCapabilities = enabled
+	return h.Reporter.Answer(a)
+}
+
+func answerTo(c delegation.Claims, state delegationv1.Answer_State, reason delegationv1.Answer_Reason, msg string) *delegationv1.Answer {
+	return &delegationv1.Answer{
 		RequestId:           c.RequestID,
 		State:               state,
 		Reason:              reason,
@@ -673,7 +729,7 @@ func (h *Handlers) answer(c delegation.Claims, state delegationv1.Answer_State, 
 		Object:              c.ObjectRef.Proto(),
 		OwnersGeneration:    c.OwnersGeneration,
 		PlacementGeneration: c.PlacementGeneration,
-	})
+	}
 }
 
 func (h *Handlers) now() time.Time {

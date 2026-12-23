@@ -755,6 +755,9 @@ func TestHandlersAgainstAPIServer(t *testing.T) {
 		check(12, "Shared", "For all.")
 	})
 
+	t.Run("an owner change carries what the owners enabled", w.testRootChoices)
+	t.Run("a project claimed in git holds what its owners enabled", w.testGitChoices)
+
 	t.Run("a release that does not verify is dropped", func(t *testing.T) {
 		h, sub := w.handlers(true)
 		b, err := protojson.Marshal(&consolev1.PlacementRecord{Record: &consolev1.PlacementRecord_Release{Release: &consolev1.ReleaseRecord{Record: "x"}}})
@@ -1039,26 +1042,30 @@ func (w *world) membersRecord(project string, gen int64, m delegation.Members, k
 
 // detailsRecord is a membersRecord with the project's name and description.
 func (w *world) detailsRecord(project string, gen int64, m delegation.Members, name, desc string, key jose.JSONWebKey) Record {
-	t := w.t
-	t.Helper()
-	c := delegation.Claims{
-		Issuer: testIssuer, Audience: testAudience,
-		Purpose:          delegation.PurposeOwnerChange,
-		ObjectRef:        delegation.ObjectRef{Project: project, Placement: testPlacement},
-		Owners:           delegation.SortOwners(m.Owners),
-		Editors:          delegation.SortOwners(m.Editors),
-		Viewers:          delegation.SortOwners(m.Viewers),
+	return w.ownerChange(delegation.Claims{
+		ObjectRef:        delegation.ObjectRef{Project: project},
+		Owners:           m.Owners,
+		Editors:          m.Editors,
+		Viewers:          m.Viewers,
 		OwnersGeneration: gen,
 		DisplayName:      name,
 		Description:      desc,
-	}
+	}, key)
+}
+
+// ownerChange is the owner change of c, whose lists it sorts.
+func (w *world) ownerChange(c delegation.Claims, key jose.JSONWebKey) Record {
+	t := w.t
+	t.Helper()
+	c.Issuer, c.Audience, c.Purpose, c.Placement = testIssuer, testAudience, delegation.PurposeOwnerChange, testPlacement
+	c.Owners, c.Editors, c.Viewers = delegation.SortOwners(c.Owners), delegation.SortOwners(c.Editors), delegation.SortOwners(c.Viewers)
 	c.SetRequestID(newRequestID(t))
 	c.SetIssueTime(time.Now())
 	b, err := protojson.Marshal(&delegationv1.Envelope{Record: sign(t, c, key)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return Record{Key: OwnersPrefix + project, Value: b, Revision: 1}
+	return Record{Key: OwnersPrefix + c.Project, Value: b, Revision: 1}
 }
 
 // firstWriteOf returns the first-write record a claim's placement record
