@@ -15,10 +15,15 @@ import (
 	delegationv1 "github.com/holos-run/api/gen/holos/console/delegation/v1"
 )
 
+// formLogKeptFor is how long the console keeps a change that ended, and waits
+// for a late answer to it.
+const formLogKeptFor = 24 * time.Hour
+
 // FormLog keeps how each change of a form ended, by the ID of its request,
-// until its record expires. The bucket is read again from its first record at
-// each start, and a change that ended must not be made again then: somebody may
-// have undone it since. It holds nothing that a person filled in. It is safe for
+// for formLogKeptFor. The bucket is read again from its first record at each
+// start, and a change that ended must not be made again then: somebody may have
+// undone it since. One whose answer did not reach the console is answered again,
+// also after its record expired. It holds nothing that a person filled in. It is safe for
 // concurrent use.
 type FormLog struct {
 	// File keeps the log on the broker's volume. With none, the log is in

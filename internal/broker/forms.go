@@ -59,7 +59,15 @@ type Forms struct {
 	Kubernetes func(record string) (dynamic.Interface, error)
 	// Sites is the Holos API, which shares a static site.
 	Sites apiv1connect.StaticSiteServiceClient
+	// MemberWait is how long after its issue a change waits for the claim or the
+	// owner change that lets the person make it, which the broker reads beside
+	// it, before it is refused.
+	MemberWait time.Duration
 }
+
+// errNotYet marks a refusal that a claim or an owner change, on its way to the
+// broker, can lift.
+var errNotYet = errors.New("the broker may not have the person's access yet")
 
 // NewForms returns Forms that writes through the Backend at the base URL
 // backend, and that shares static sites through the Holos API at the base URL
@@ -67,6 +75,7 @@ type Forms struct {
 // Capability objects that c reads.
 func NewForms(backend, holosAPI string, hc *http.Client, d discovery.DiscoveryInterface, c *Catalog) *Forms {
 	return &Forms{
+		MemberWait: 30 * time.Second,
 		Discovery:  d,
 		Capability: c.formsOf,
 		Kubernetes: func(record string) (dynamic.Interface, error) {
@@ -145,6 +154,16 @@ func (h *Handlers) HandleForm(ctx context.Context, r Record) error {
 	if errors.Is(err, delegation.ErrBadSignature) && unverifiedLive(rec.GetRecord(), h.now()) {
 		return fmt.Errorf("the change of a form at %s: %w", r.Key, err)
 	}
+	if errors.Is(err, delegation.ErrExpired) {
+		// Its answer may be the one that got lost. The log has only the IDs of
+		// records that verified.
+		if id := unverifiedRequestID(rec.GetRecord()); id != "" {
+			if e, ok, _ := h.FormLog.get(id); ok {
+				return h.Reporter.Answer(&delegationv1.Answer{RequestId: id, State: e.State, Reason: e.Reason, Message: e.Words,
+					Purpose: delegationv1.Purpose_PURPOSE_FORM_WRITE})
+			}
+		}
+	}
 	if err != nil {
 		return h.drop(rec.GetRecord(), delegation.PurposeFormWrite, err, "the change of a form at "+r.Key)
 	}
@@ -155,7 +174,7 @@ func (h *Handlers) HandleForm(ctx context.Context, r Record) error {
 	}
 	// end keeps how the change ended and answers it.
 	end := func(state delegationv1.Answer_State, reason delegationv1.Answer_Reason, words string) error {
-		e := formEnd{State: state, Reason: reason, Words: words, Expires: h.now().Add(delegation.Lifetime + time.Minute)}
+		e := formEnd{State: state, Reason: reason, Words: words, Expires: h.now().Add(formLogKeptFor)}
 		if err := h.FormLog.put(c.RequestID, e, h.now()); err != nil {
 			h.Log.Warnf("Could not keep how the change %s ended, which a restart in the next minutes makes again: %v", c.RequestID, err)
 		}
@@ -180,6 +199,8 @@ func (h *Handlers) HandleForm(ctx context.Context, r Record) error {
 	}
 	var ref *formRefusal
 	switch {
+	case errors.Is(err, errNotYet) && h.now().Sub(c.IssueTime()) < h.Forms.MemberWait:
+		return fmt.Errorf("the change of %s %s of project %s by a form: %w", c.Kind, c.Name, c.Project, err)
 	case errors.As(err, &ref):
 		h.Log.Warnf("Refused the %s record %s of project %s: %s: %s", c.Purpose, c.RequestID, c.Project, ref.reason, ref.detail)
 		return end(delegationv1.Answer_STATE_REFUSED, ref.reason, ref.words)
@@ -216,8 +237,8 @@ func (h *Handlers) checkMember(ctx context.Context, c delegation.Claims) error {
 		allowed = append(allowed, m.Editors...)
 	}
 	if !slices.ContainsFunc(allowed, func(e string) bool { return strings.EqualFold(e, c.Email) }) {
-		return &formRefusal{delegationv1.Answer_REASON_NOT_A_MEMBER, wordsNotAMember,
-			fmt.Sprintf("the cluster does not have %s in the group %s", c.Email, c.Groups[0])}
+		return errors.Join(errNotYet, &formRefusal{delegationv1.Answer_REASON_NOT_A_MEMBER, wordsNotAMember,
+			fmt.Sprintf("the cluster does not have %s in the group %s", c.Email, c.Groups[0])})
 	}
 	return nil
 }
@@ -258,8 +279,8 @@ func (h *Handlers) membersOf(ctx context.Context, project string) (delegation.Me
 			}
 		}
 	}
-	return delegation.Members{}, &formRefusal{delegationv1.Answer_REASON_FORBIDDEN, wordsNoClaim,
-		fmt.Sprintf("the broker holds no live claim of project %s on the cluster, and git claims none that it reports", project)}
+	return delegation.Members{}, errors.Join(errNotYet, &formRefusal{delegationv1.Answer_REASON_FORBIDDEN, wordsNoClaim,
+		fmt.Sprintf("the broker holds no live claim of project %s on the cluster, and git claims none that it reports", project)})
 }
 
 // apply makes the change as the person the record names. The error is a

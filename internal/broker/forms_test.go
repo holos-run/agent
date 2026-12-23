@@ -175,6 +175,10 @@ func TestForms(t *testing.T) {
 		map[schema.GroupVersionResource]string{CapabilityResource: "CapabilityList"}, formCapability())
 	h.Forms = NewForms(backend.URL, api.URL+"/", backend.Client(), w.adminCS.Discovery(),
 		&Catalog{Dynamic: offered, Namespace: DefaultHolosAPINamespace, Log: h.Log})
+	if h.Forms.MemberWait <= 0 {
+		t.Error("a change does not wait for the owner change that lets the person make it")
+	}
+	h.Forms.MemberWait = 0
 
 	if err := h.HandlePlacement(ctx, w.claimRecord(project, "ann@example.com", 1, nil)); err != nil {
 		t.Fatal(err)
@@ -337,6 +341,10 @@ func TestForms(t *testing.T) {
 		if slices.Contains(people(t, "one"), "late@example.com") {
 			t.Error("a record that was read again added a person whom somebody removed")
 		}
+		// Its answer may have got lost, and the record expired since.
+		h.Now = func() time.Time { return time.Now().Add(time.Hour) }
+		saved(t, add)
+		h.Now = nil
 		// Nor is one that the person was told was refused.
 		share := site("ed@example.com", delegation.RoleEditor, addTo("share", "docs", "spec.viewers", "late@example.org"))
 		sites.err = apiError(connect.CodeFailedPrecondition, "TOO_MANY_VIEWERS")
@@ -344,6 +352,13 @@ func TestForms(t *testing.T) {
 		sites.err = nil
 		restart()
 		refused(t, share, delegationv1.Answer_REASON_LIST_FULL)
+	})
+	t.Run("the broker does not have the owner change yet", func(t *testing.T) {
+		h.Forms.MemberWait = time.Minute
+		defer func() { h.Forms.MemberWait = 0 }()
+		if err := h.HandleForm(ctx, widget("new@example.com", delegation.RoleEditor, addTo("edit", "one", "spec.people", "n@example.com"))); err == nil {
+			t.Error("a change was given up before the owner change that lets the person make it could come")
+		}
 	})
 	t.Run("the broker does not have the console's key yet", func(t *testing.T) {
 		keys := h.Keys

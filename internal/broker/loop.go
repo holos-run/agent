@@ -49,6 +49,9 @@ const (
 	// up to DefaultMaxRetryInterval.
 	DefaultRetryInterval    = 5 * time.Second
 	DefaultMaxRetryInterval = 5 * time.Minute
+	// ApartMaxRetryInterval is the longest wait of a route that is Apart, whose
+	// records live for minutes.
+	ApartMaxRetryInterval = 30 * time.Second
 )
 
 // Record is the value of one key of the bucket.
@@ -169,7 +172,7 @@ func (l *Loop) Run(ctx context.Context) {
 	for _, r := range l.Routes {
 		if r.Apart && l.apart == "" {
 			own := &Loop{JetStream: l.JetStream, Routes: []Route{r}, Log: l.Log, Now: l.Now, apart: r.Prefix,
-				PollInterval: l.PollInterval, RetryInterval: l.RetryInterval, MaxRetryInterval: l.MaxRetryInterval}
+				PollInterval: l.PollInterval, RetryInterval: l.RetryInterval, MaxRetryInterval: min(positive(l.MaxRetryInterval, DefaultMaxRetryInterval), ApartMaxRetryInterval)}
 			wg.Go(func() { own.Run(ctx) })
 		}
 	}
