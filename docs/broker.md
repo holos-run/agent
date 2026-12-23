@@ -29,7 +29,8 @@ and reports each placement it holds and the cluster's claim policy, as
 [Releases and the hold](#releases-and-the-hold) say, where the
 cluster's values of them are set; the distribution's package sets them.
 `holos-broker.yaml` sets none, so a broker installed from it alone acts on
-no claim. It takes an [emergency update](#the-emergency-update) of its own
+no claim. It reports [what the cluster offers](#what-the-cluster-offers)
+with or without them. It takes an [emergency update](#the-emergency-update) of its own
 image where the platform grants it the right. Every other record goes to
 the handler of unknown kinds, which says so in the broker's log and in its
 condition `Records`.
@@ -145,11 +146,12 @@ has the rules they pass.
 ## What the broker sends
 
 Everything the broker's own code sends to the console over the uplink passes
-an allowlist first, which denies what no rule allows. There are three
+an allowlist first, which denies what no rule allows. There are four
 messages and one rule for each, a [CEL](https://cel.dev) expression, which is
 compiled into the image, so the image's signature is the rule's too.
 
-No rule has room for text of the cluster. A name, an ID, an address or a
+No rule has room for text of the cluster but one: what your platform team
+wrote to describe a capability. A name, an ID, an address or a
 domain has a fixed form, and `message`, the one field with words, holds one
 of the sentences the rule lists, or nothing. What an admission policy, KRO or
 the API server says goes to the broker's log, and what KRO says is in the
@@ -237,6 +239,40 @@ message.allowed_domains.all(d, d.matches("^[a-z0-9.-]{1,253}$")) &&
 message.allowed_emails.all(m, size(m) <= 254 && m.matches("^[^@[:space:][:cntrl:]]+@[^@[:space:][:cntrl:]]+$"))
 ```
 
+**A capability** the cluster offers, one message for each. The name, the
+description, the category and the contact are the text your platform team
+committed to git. The reason of a condition is one word. No field holds the
+condition's message, the capability's instructions, or an entry of a list of
+projects that names no project of the console: of those the message has the
+number alone.
+
+```
+subject == "holos.console.broker.capabilities" &&
+fields.all(f, f in [
+  "set_number", "set_size", "catalog", "report_time",
+  "connector", "connector.uri", "connector.cloud_reachable",
+  "capability", "capability.capability_id", "capability.display_name",
+  "capability.description", "capability.category", "capability.contact",
+  "capability.access", "capability.enabled_by_default",
+  "capability.use_method", "capability.ready", "capability.ready_reason",
+  "capability.enforced", "capability.enforced_reason",
+  "capability.available_projects",
+  "capability.unknown_available_project_count",
+  "capability.enabled_projects", "capability.unknown_enabled_project_count"
+]) &&
+message.connector.uri.matches("^(https://[a-z0-9.-]{1,253}(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?)?$") &&
+message.connector.uri.size() <= 512 &&
+message.capability.capability_id.matches("^[a-z0-9-]{0,63}$") &&
+message.capability.display_name.size() <= 63 &&
+message.capability.description.size() <= 1024 &&
+message.capability.category.size() <= 63 &&
+message.capability.contact.size() <= 253 &&
+message.capability.ready_reason.matches("^[A-Za-z0-9_,:]{0,128}$") &&
+message.capability.enforced_reason.matches("^[A-Za-z0-9_,:]{0,128}$") &&
+message.capability.available_projects.all(p, p.matches("^[a-z0-9-]{1,63}$")) &&
+message.capability.enabled_projects.all(p, p.matches("^[a-z0-9-]{1,63}$"))
+```
+
 ### A rule of your own
 
 `HOLOS_BROKER_PUBLISH_RULE` is the platform's `publishRule`; the
@@ -247,7 +283,7 @@ expression that evaluates to a bool, over the same three variables:
 
 | Variable | Type | Meaning |
 |---|---|---|
-| `subject` | string | Which message it is: `holos.console.broker.placement`, `holos.console.delegation.answer` or `holos.console.broker.claimpolicy`. |
+| `subject` | string | Which message it is: `holos.console.broker.placement`, `holos.console.delegation.answer`, `holos.console.broker.claimpolicy` or `holos.console.broker.capabilities`. |
 | `message` | the message | Its fields have their protobuf names, such as `message.placement`. A field the message's type does not have is an error, which denies the message, so test `subject` first. |
 | `fields` | list of strings | The paths of the fields the message sets, such as `object.kind`. |
 
@@ -278,7 +314,10 @@ does not learn what it says:
   console, though the cluster did it;
 - without answers, a refused owner change shows no reason;
 - without the claim policy, the cluster's page shows none, and the console
-  signs no editors or viewers for the cluster.
+  signs no editors or viewers for the cluster;
+- without the capabilities, the console keeps the last set it has, and after
+  two hours says that the cluster is silent. It takes a set only when it is
+  whole, so when your rule denies one capability the broker sends none.
 
 To see the allowlist work:
 
@@ -383,6 +422,47 @@ They do not hold the project back. It reports the `ClaimPolicy` on
 `holos.console.broker.claimpolicy` at its start and whenever it changes, with
 the project roles it gives people beside owner, and `project_details`, since
 the console signs a name and description only for a broker that takes them.
+
+## What the cluster offers
+
+The platform team registers what the cluster offers its projects as
+`Capability` objects of the Holos API, in git. The broker reads them in the
+namespace of the Holos API, and in no other, and reports them to the console,
+so that people and their Claude can find them.
+
+**A set.** The broker sends all of them as one set, a `CapabilityReport` for
+each capability on `holos.console.broker.capabilities`: at its start, on a change, and once an hour. A change goes out within seconds, or
+30 seconds after the last set. While changes follow each other without a
+quiet minute, the broker waits longer each time, to at most five minutes. The set also changes when the broker starts or stops to manage a
+project that a capability names. The console takes a set once every message
+of it arrived. A set has at most 200 capabilities, the first ones by name.
+
+**Its number.** Each set has a number, which is the time in seconds since the
+epoch, or one more than the last number where that is higher. The broker keeps
+the last one on its volume, in `catalog.json`. The console orders the sets by
+it.
+
+**The projects.** For a `Limited` capability the broker reports which projects
+of the console it is available to, and for one that is off by default, which
+the platform team enabled it for. These are the entries of the object's lists
+whose claim the broker acted on and that are not released. Of the others, such
+as a project claimed in git, it reports the number.
+
+**No catalog.** A cluster that does not serve the kind does not run the Holos
+API. The broker reports that, looks again each minute, and does its other work.
+
+**The connector.** Each message names the cluster's own connector, the MCP
+endpoint of the Holos API, from `HOLOS_BROKER_CONNECTOR_URL`. The console keeps
+the first address, and a Cluster Admin confirms another one.
+
+The broker sends no set while the uplink is down, and sends one within about a
+minute of its return, so old sets do not wait in line before the reports of
+claims. In the broker's spool a set waits for at most two hours, apart from the
+reports of claims and at a lower priority.
+
+The broker needs get, list and watch on `capabilities.api.holos.run` in the
+namespace of the Holos API. The distribution's package grants them.
+`holos-broker.yaml` does not, since that namespace may not exist.
 
 ## Adopting a namespace made by hand
 
@@ -575,7 +655,7 @@ procedure, with who may sign.
 The broker writes its conditions to the ConfigMap `holos-broker-status`, as
 `status.json`, as the project agent writes its own. They are `Enrolled`,
 `UplinkConnected` and `IdentityValid`, with the agent's reasons, `Records`,
-`ImagePinned` and `Publishing`. `Records` is:
+`ImagePinned`, `Publishing` and `CapabilitiesReported`. `Records` is:
 
 | Status | Reason | Meaning |
 |---|---|---|
@@ -605,6 +685,16 @@ The broker writes its conditions to the ConfigMap `holos-broker-status`, as
 | `False` | `PublishDenied` | It denied one, and the broker did not send it. The message says whether your `publishRule` did, or no rule of the release allows it. |
 | `False` | `PublishRuleInvalid` | The `publishRule` is not a CEL expression that evaluates to a bool, so the broker sends nothing. The message has the error. |
 
+`CapabilitiesReported` is:
+
+| Status | Reason | Meaning |
+|---|---|---|
+| `Unknown` | `Starting` | The broker has not read the capabilities yet. It does so once it is enrolled. |
+| `True` | `Reported` | The broker sent [what the cluster offers](#what-the-cluster-offers). The message has the number of capabilities. |
+| `True` | `NoHolosAPI` | The cluster does not run the Holos API, and the broker reported that. |
+| `False` | `CapabilitiesUnreadable` | The broker cannot read the capabilities, such as with no right to them. It tries again each minute. |
+| `False` | `CapabilitiesNotSent` | The broker could not send the set, the allowlist denied a message of it, or the uplink is down. |
+
 `Enrolled` is `Unknown`, `ClusterIdentityUnknown`, while the broker cannot
 read the namespace `kube-system`. Each message ends with its remedy, in the
 words of the platform engineer who installed the broker.
@@ -621,6 +711,9 @@ words of the platform engineer who installed the broker.
 | `HOLOS_BROKER_FIRST_WRITE_BACKEND` | The base URL of the authenticator's first-write Backend, which creates a project's root as the person. |
 | `HOLOS_BROKER_RELEASE_KEY` | The public key the broker trusts to sign its emergency update, ed25519 in its PKIX form in base64, in place of the Holos release key compiled in. For a test key. |
 | `HOLOS_BROKER_PUBLISH_RULE` | A CEL expression that narrows [what the broker sends](#what-the-broker-sends). Empty narrows nothing. |
+| `HOLOS_BROKER_CONNECTOR_URL` | The address of the cluster's own connector, such as `https://holos-api.dev-east.example.com/mcp`: https, a DNS name in lower case, an optional port and an optional path. Empty is none. The broker does not start with an address in another form. |
+| `HOLOS_BROKER_CONNECTOR_CLOUD_REACHABLE` | `true` where Claude's cloud can reach that address. Default `false`. |
+| `HOLOS_BROKER_HOLOS_API_NAMESPACE` | The namespace of the Holos API, whose `Capability` objects the broker reports. Default `holos-api`. |
 | `HOLOS_BROKER_CONSTRAINED_IMPERSONATION` | `false` where the cluster's API server has no constrained impersonation, so the broker creates a root as itself. Default `true`. |
 | `KUBECONFIG` | Read only outside a pod: the kubeconfig to reach the API with. In a pod the broker uses its ServiceAccount. |
 | `SSL_CERT_DIR` | Set only with a CA: `/etc/ssl/certs:/etc/holos-broker/ca`, the system's certificates and the CA ConfigMap's. |

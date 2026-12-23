@@ -62,6 +62,7 @@ func InitialConditions() []status.Condition {
 		{Type: Records, Status: status.Unknown, Reason: status.Starting, Message: "the broker has not read its bucket yet"},
 		{Type: ImagePinned, Status: status.Unknown, Reason: status.Starting, Message: "the broker has not compared its image with git's pin yet"},
 		{Type: Publishing, Status: status.Unknown, Reason: status.Starting, Message: "the broker has not read its publishRule yet"},
+		{Type: Reported, Status: status.Unknown, Reason: status.Starting, Message: "the broker has not read what the cluster offers its projects yet"},
 	}
 }
 
@@ -109,6 +110,10 @@ func brokerRemedies() map[status.Reason]string {
 		Allowed:                         "",
 		status.PublishRuleInvalid:       "fix the broker's publishRule, HOLOS_BROKER_PUBLISH_RULE: it must be a CEL expression that evaluates to a bool; try it with holos-broker check-rule; until then the console learns of no claim or release the broker acts on",
 		status.PublishDenied:            "if the broker's publishRule denied it and should not, change it, and try it with holos-broker check-rule; if no rule of this release allows it, read the broker's log and tell Holos: " + logs,
+		CatalogReported:                 "",
+		NoHolosAPI:                      "",
+		CapabilitiesUnreadable:          "let the broker's ServiceAccount get, list and watch capabilities.api.holos.run in the namespace of the Holos API, as the broker's package of the distribution does; if it may already, or the condition names something else, read the broker's log: " + logs,
+		CapabilitiesNotSent:             "read the conditions UplinkConnected and Publishing and the broker's log: " + logs + "; until then the console keeps the last set, and calls the broker silent after two hours",
 		Pinned:                          "",
 		EmergencyUpdateOff:              "",
 		EmergencyUpdateDeclined:         "update the broker's pin in git to the release the update names, or later",

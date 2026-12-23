@@ -27,8 +27,8 @@ const (
 const checkRuleUsage = `Usage: holos-broker check-rule EXPRESSION
 
 Compiles EXPRESSION as the broker's publishRule and evaluates it on a sample
-of each message the broker sends: a placement report, an answer and the claim
-policy. It connects to nothing.
+of each message the broker sends: a placement report, an answer, the claim
+policy and a capability. It connects to nothing.
 
 It exits 0 if the broker would send all of them, 1 if it would not send one,
 and 2 if EXPRESSION is not valid or the command failed.

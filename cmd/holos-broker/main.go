@@ -24,6 +24,9 @@
 // product list checks each product against a key nobody holds, as the
 // project agent's does, so none runs.
 //
+// Beside that it reports what the cluster offers its projects, the
+// Capability objects of the Holos API: see broker.Catalog.
+//
 // What the broker's own code sends to the console passes the outbound
 // allowlist first: the rules of package broker, and the platform's own
 // publishRule, from HOLOS_BROKER_PUBLISH_RULE.
@@ -36,6 +39,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"crypto/ed25519"
 	"fmt"
@@ -102,6 +106,15 @@ const (
 	// publishRuleEnv is the platform's own rule of what the broker sends to
 	// the console, a CEL expression that narrows the broker's rules.
 	publishRuleEnv = "HOLOS_BROKER_PUBLISH_RULE"
+
+	// connectorEnv is the address of the cluster's own connector, the Holos
+	// API's MCP endpoint, and connectorReachableEnv whether Claude's cloud
+	// can reach it, true or false. The broker reports both to the console
+	// with the cluster's capabilities, which it reads from the namespace
+	// holosAPINamespaceEnv.
+	connectorEnv          = "HOLOS_BROKER_CONNECTOR_URL"
+	connectorReachableEnv = "HOLOS_BROKER_CONNECTOR_CLOUD_REACHABLE"
+	holosAPINamespaceEnv  = "HOLOS_BROKER_HOLOS_API_NAMESPACE"
 
 	// pollIntervalEnv sets how often the broker reads its provisioning
 	// Secret and the kube-system namespace, for the tests. It is not
@@ -243,6 +256,21 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	// What the cluster offers is reported with or without the values of the
+	// handlers.
+	catalog, err := newCatalog(os.Getenv, client, dyn, log)
+	if err != nil {
+		return err
+	}
+	catalog.File = filepath.Join(configDir, layout.CatalogFile)
+	catalog.Conditions = conditions
+	catalog.UplinkDown = func() bool { return conditions.Get(status.UplinkConnected).Status == status.False }
+	report := func(ctx context.Context, r *broker.Reporter) {
+		c := *catalog
+		c.Reporter = r
+		c.Run(ctx)
+	}
+	bopts.Start = report
 	if h == nil {
 		log.Warnf("Acting on no claim: set %s, %s, %s and %s to act on claims and owner changes", clusterEnv, issuerEnv, writesBackendEnv, firstWriteBackendEnv)
 	} else {
@@ -250,7 +278,11 @@ func run() error {
 			h.Reporter = r
 			return append(h.Routes(), own...)
 		}
-		bopts.Start = func(ctx context.Context, _ *broker.Reporter) { h.Run(ctx) }
+		catalog.Store = h.Store
+		bopts.Start = func(ctx context.Context, r *broker.Reporter) {
+			go report(ctx, r)
+			h.Run(ctx)
+		}
 	}
 	opts.Plugins["holos_broker"] = broker.Plugin(bopts)
 	app, err := machineroom.New(opts)
@@ -325,8 +357,31 @@ func handlers(getenv func(string) string, client kubernetes.Interface, dyn dynam
 		ConstrainedImpersonation: constrained,
 		Dynamic:                  dyn,
 		Namespace:                namespace,
-		Store:                    &broker.PlacementStore{Client: client, Namespace: namespace},
+		Store:                    &broker.PlacementStore{Client: client, Namespace: namespace, Changed: make(chan struct{}, 1)},
 		Log:                      log.WithField("component", "holos_broker"),
+	}, nil
+}
+
+// newCatalog returns the report of what the cluster offers its projects, with
+// the cluster's values of it.
+func newCatalog(getenv func(string) string, client kubernetes.Interface, dyn dynamic.Interface, log *logrus.Entry) (*broker.Catalog, error) {
+	reachable := false
+	if v := getenv(connectorReachableEnv); v != "" {
+		var err error
+		if reachable, err = strconv.ParseBool(v); err != nil {
+			return nil, fmt.Errorf("%s: %w", connectorReachableEnv, err)
+		}
+	}
+	connector, err := broker.NewConnector(getenv(connectorEnv), reachable)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", connectorEnv, err)
+	}
+	return &broker.Catalog{
+		Dynamic:   dyn,
+		Discovery: client.Discovery(),
+		Namespace: cmp.Or(getenv(holosAPINamespaceEnv), broker.DefaultHolosAPINamespace),
+		Connector: connector,
+		Log:       log.WithField("component", "holos_capabilities"),
 	}, nil
 }
 

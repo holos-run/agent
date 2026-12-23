@@ -289,7 +289,7 @@ func TestStartsAndWaitsForSecret(t *testing.T) {
 	for _, c := range s.Conditions {
 		types = append(types, c.Type)
 	}
-	if want := []status.ConditionType{status.Enrolled, status.UplinkConnected, status.IdentityValid, broker.Records, broker.ImagePinned, broker.Publishing}; fmt.Sprint(types) != fmt.Sprint(want) {
+	if want := []status.ConditionType{status.Enrolled, status.UplinkConnected, status.IdentityValid, broker.Records, broker.ImagePinned, broker.Publishing, broker.Reported}; fmt.Sprint(types) != fmt.Sprint(want) {
 		t.Errorf("conditions %v, want %v", types, want)
 	}
 	if strings.Contains(fmt.Sprint(s), "holos-agent") {

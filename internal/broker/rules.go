@@ -22,7 +22,9 @@ import (
 // The rules of what the broker publishes, one for each message, with the
 // fields named here and no other. Each string is a name or an ID of a fixed
 // form, an email address or a domain, or, for a message, one of the
-// sentences of words.go, so none can carry text of the cluster.
+// sentences of words.go, so none can carry text of the cluster. The one
+// exception is what the platform team wrote to describe a capability, which
+// CapabilityRule holds to its lengths.
 // docs/broker.md quotes them, and TestDocQuotesTheRules keeps the two the
 // same.
 var (
@@ -68,6 +70,36 @@ fields.all(f, f in [
 message.allowed_domains.all(d, d.matches("^[a-z0-9.-]{1,253}$")) &&
 message.allowed_emails.all(m, size(m) <= 254 && m.matches("^[^@[:space:][:cntrl:]]+@[^@[:space:][:cntrl:]]+$"))`
 
+// CapabilityRule allows a CapabilityReport. Its text is what the platform team
+// wrote of a capability for the organization's people. The reason of a
+// condition is one word, and there is no field for the condition's message,
+// for the instructions or for an entry of a list that names no project of
+// the console.
+const CapabilityRule = `subject == "holos.console.broker.capabilities" &&
+fields.all(f, f in [
+  "set_number", "set_size", "catalog", "report_time",
+  "connector", "connector.uri", "connector.cloud_reachable",
+  "capability", "capability.capability_id", "capability.display_name",
+  "capability.description", "capability.category", "capability.contact",
+  "capability.access", "capability.enabled_by_default",
+  "capability.use_method", "capability.ready", "capability.ready_reason",
+  "capability.enforced", "capability.enforced_reason",
+  "capability.available_projects",
+  "capability.unknown_available_project_count",
+  "capability.enabled_projects", "capability.unknown_enabled_project_count"
+]) &&
+message.connector.uri.matches("^(https://[a-z0-9.-]{1,253}(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?)?$") &&
+message.connector.uri.size() <= 512 &&
+message.capability.capability_id.matches("^[a-z0-9-]{0,63}$") &&
+message.capability.display_name.size() <= 63 &&
+message.capability.description.size() <= 1024 &&
+message.capability.category.size() <= 63 &&
+message.capability.contact.size() <= 253 &&
+message.capability.ready_reason.matches("^[A-Za-z0-9_,:]{0,128}$") &&
+message.capability.enforced_reason.matches("^[A-Za-z0-9_,:]{0,128}$") &&
+message.capability.available_projects.all(p, p.matches("^[a-z0-9-]{1,63}$")) &&
+message.capability.enabled_projects.all(p, p.matches("^[a-z0-9-]{1,63}$"))`
+
 // quoteWords returns the sentences as the entries of a CEL list, the empty
 // one first, one on each line.
 func quoteWords(words []string) string {
@@ -82,11 +114,12 @@ func quoteWords(words []string) string {
 func Publisher() allowlist.Publisher {
 	return allowlist.Publisher{
 		Name:     "holos_broker",
-		Messages: []proto.Message{&consolev1.PlacementReport{}, &delegationv1.Answer{}, &consolev1.ClaimPolicy{}},
+		Messages: []proto.Message{&consolev1.PlacementReport{}, &delegationv1.Answer{}, &consolev1.ClaimPolicy{}, &consolev1.CapabilityReport{}},
 		Rules: []allowlist.Rule{
 			{Name: "placement-report", Expression: PlacementRule},
 			{Name: "answer", Expression: AnswerRule},
 			{Name: "claim-policy", Expression: ClaimPolicyRule},
+			{Name: "capability-report", Expression: CapabilityRule},
 		},
 	}
 }
@@ -134,6 +167,31 @@ func Samples() []Sample {
 			ReportTime:           at,
 			ProjectRoles:         []consolev1.ProjectRole{consolev1.ProjectRole_PROJECT_ROLE_EDITOR, consolev1.ProjectRole_PROJECT_ROLE_VIEWER},
 			ProjectDetails:       true,
+		}},
+		{delegation.CapabilitiesSubject, &consolev1.CapabilityReport{
+			SetNumber: at.GetSeconds(),
+			SetSize:   1,
+			Catalog:   consolev1.CapabilityReport_CATALOG_SERVED,
+			Capability: &consolev1.CapabilityReport_ReportedCapability{
+				CapabilityId:                 "static-sites",
+				DisplayName:                  "Static sites",
+				Description:                  "Publish a folder of files as a site.",
+				Category:                     "publishing",
+				Contact:                      "the platform team",
+				Access:                       consolev1.Capability_ACCESS_LIMITED,
+				EnabledByDefault:             true,
+				UseMethod:                    consolev1.Capability_USE_METHOD_CONNECTOR,
+				Ready:                        true,
+				ReadyReason:                  "Ready",
+				Enforced:                     true,
+				EnforcedReason:               "Enforced",
+				AvailableProjects:            []string{"my-project"},
+				UnknownAvailableProjectCount: 1,
+				EnabledProjects:              []string{"my-project"},
+				UnknownEnabledProjectCount:   1,
+			},
+			Connector:  &consolev1.ClusterConnector{Uri: "https://holos-api.example.com/mcp", CloudReachable: true},
+			ReportTime: at,
 		}},
 	}
 }
