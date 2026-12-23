@@ -41,6 +41,14 @@ const (
 	snapshotPriority = 3
 )
 
+// The submissions of what each project made are for each project the same: a
+// newer one replaces it. They have a priority of their own, since there can be
+// as many as the cluster has projects.
+const (
+	ObjectsTTL      = 2 * time.Hour
+	objectsPriority = 4
+)
+
 // Submitter hands a message to Machine Room's submission spool.
 // submit.Spool is one.
 type Submitter interface {
@@ -54,8 +62,8 @@ type Submitter interface {
 // Each submission's ID, the Nats-Msg-Id the streams remove duplicates by, is
 // made from what the report says, not when: a handler that acts on a
 // replayed record and reports the same outcome again sends a duplicate the
-// streams drop. A set of capabilities and a report of the projects claimed in
-// git are the exceptions: their IDs come from their number, so that an equal
+// streams drop. A set of capabilities, a report of the projects claimed in
+// git and one of what a project made are the exceptions: their IDs come from their number, so that an equal
 // one an hour later is not dropped.
 //
 // Everything passes the outbound allowlist first. A message it denies is
@@ -68,6 +76,8 @@ type Reporter struct {
 	// Snapshots submits the sets of capabilities and the projects claimed in
 	// git.
 	Snapshots Submitter
+	// Objects submits what each project made.
+	Objects Submitter
 	// Gate submits the messages the outbound allowlist allows. Nil denies
 	// every message.
 	Gate *allowlist.Gate
@@ -167,6 +177,14 @@ func (r *Reporter) ReportCapabilities(set []*consolev1.CapabilityReport) error {
 // set of capabilities, and it returns the allowlist's error too.
 func (r *Reporter) ReportGitProjects(m *consolev1.GitProjectsReport) error {
 	return r.publish(r.Snapshots, delegation.GitProjectsSubject, "gitprojects/"+strconv.FormatInt(m.GetReportNumber(), 10), m)
+}
+
+// ReportProjectObjects sends what one project made on
+// delegation.ProjectObjectsSubject. Its ID is made from the project and the
+// number, and it returns the allowlist's error too.
+func (r *Reporter) ReportProjectObjects(m *consolev1.ProjectObjectsReport) error {
+	id := "objects/" + m.GetProjectId() + "/" + strconv.FormatInt(m.GetReportNumber(), 10)
+	return r.publish(r.Objects, delegation.ProjectObjectsSubject, id, m)
 }
 
 func (r *Reporter) submit(subject, id string, m proto.Message) error {

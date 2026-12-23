@@ -26,7 +26,8 @@
 //
 // Beside that it reports what the cluster offers its projects, the
 // Capability objects of the Holos API: see broker.Catalog. And it reports the
-// projects the platform team claimed in git: see broker.GitProjects.
+// projects the platform team claimed in git, see broker.GitProjects, and what
+// each project made with the capabilities, see broker.Objects.
 //
 // What the broker's own code sends to the console passes the outbound
 // allowlist first: the rules of package broker, and the platform's own
@@ -285,8 +286,20 @@ func run() error {
 			UplinkDown: catalog.UplinkDown,
 			Log:        log.WithField("component", "holos_git_projects"),
 		}).Run(ctx)
+		objects := &broker.Objects{
+			Dynamic:     catalog.Dynamic,
+			Discovery:   catalog.Discovery,
+			Store:       catalog.Store,
+			GitProjects: catalog.GitProjects,
+			File:        filepath.Join(configDir, layout.ProjectObjectsFile),
+			Conditions:  conditions,
+			Reporter:    r,
+			UplinkDown:  catalog.UplinkDown,
+			Log:         log.WithField("component", "holos_project_objects"),
+		}
+		go objects.Run(ctx)
 		c := *catalog
-		c.Reporter = r
+		c.Reporter, c.OnRead = r, objects.Offer
 		c.Run(ctx)
 	}
 	bopts.Start = report

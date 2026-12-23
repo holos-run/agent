@@ -151,6 +151,9 @@ type Catalog struct {
 	File       string
 	Conditions Conditions
 	Reporter   *Reporter
+	// OnRead, if not nil, gets each set the Catalog reads, with no number and
+	// no time, also one it does not send.
+	OnRead func([]*consolev1.CapabilityReport)
 	// UplinkDown reports whether the uplink to the console is known to be
 	// down. The Catalog sends nothing then. Nil is never.
 	UplinkDown func() bool
@@ -181,6 +184,9 @@ func (c *Catalog) Run(ctx context.Context) {
 	for ctx.Err() == nil {
 		watchCtx, stop := context.WithCancel(ctx)
 		set, w, err := c.read(watchCtx)
+		if err == nil && c.OnRead != nil {
+			c.OnRead(set)
+		}
 		switch {
 		case ctx.Err() != nil:
 		case err != nil:
@@ -458,10 +464,11 @@ func (c *Catalog) send(set []*consolev1.CapabilityReport) error {
 	return c.Reporter.ReportCapabilities(messages)
 }
 
-// catalogFile is what the broker keeps of the sets it sent, and in a file of
-// its own, of the reports of the projects claimed in git.
+// catalogFile is what the broker keeps of the sets it sent, and in files of
+// their own, of the reports of the projects claimed in git and of what the
+// projects made.
 type catalogFile struct {
-	// SetNumber is the number of the last set.
+	// SetNumber is the number of the last set or report.
 	SetNumber int64 `json:"setNumber"`
 }
 
@@ -478,28 +485,49 @@ func (c *Catalog) nextNumber() (int64, error) {
 // or more ahead does not count: a clock that was far ahead made it, and the
 // console refuses the number after it.
 func nextNumber(file, what string, now time.Time, log *logrus.Entry) (int64, error) {
+	last := lastNumber(file, what, log)
+	n := numberAfter(last, now)
+	if n <= last {
+		log.Warnf("The last report of the %s had the number %d, a day or more ahead of this clock: numbering by the clock again. If the clock is wrong now, the console ignores the reports until it is right", what, last)
+	}
+	return n, keepNumber(file, n)
+}
+
+// lastNumber returns the number that file keeps, or 0 when it has none.
+func lastNumber(file, what string, log *logrus.Entry) int64 {
 	var f catalogFile
 	b, err := os.ReadFile(file)
 	if err == nil {
 		err = json.Unmarshal(b, &f)
 	}
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		log.Warnf("Numbering the %s by the clock alone: read %s: %v", what, file, err)
-		f = catalogFile{}
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			log.Warnf("Numbering the %s by the clock alone: read %s: %v", what, file, err)
+		}
+		return 0
 	}
-	n := now.Unix()
-	if f.SetNumber < now.Add(maxSetAhead).Unix() {
-		n = max(n, f.SetNumber+1)
-	} else {
-		log.Warnf("The last report of the %s had the number %d, a day or more ahead of this clock: numbering by the clock again. If the clock is wrong now, the console ignores the reports until it is right", what, f.SetNumber)
+	return f.SetNumber
+}
+
+// numberAfter returns the number of the report after the one of number last.
+// It is not above last only when last is a day or more ahead of now.
+func numberAfter(last int64, now time.Time) int64 {
+	if last < now.Add(maxSetAhead).Unix() {
+		return max(now.Unix(), last+1)
 	}
-	if b, err = json.Marshal(catalogFile{SetNumber: n}); err != nil {
-		return 0, err
+	return now.Unix()
+}
+
+// keepNumber writes the number of a report to file.
+func keepNumber(file string, n int64) error {
+	b, err := json.Marshal(catalogFile{SetNumber: n})
+	if err != nil {
+		return err
 	}
 	if err := writeFile(file, append(b, '\n')); err != nil {
-		return 0, fmt.Errorf("keep the number of the report: %w", err)
+		return fmt.Errorf("keep the number of the report: %w", err)
 	}
-	return n, nil
+	return nil
 }
 
 // sameSet reports whether two sets, with no number and no time, say the same.

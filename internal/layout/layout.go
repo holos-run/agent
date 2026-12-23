@@ -43,6 +43,9 @@ const (
 	// GitProjectsFile is what a broker keeps of the projects claimed in git
 	// it reported: the number of the last report.
 	GitProjectsFile = "git-projects.json"
+	// ProjectObjectsFile is what a broker keeps of what the projects made: the
+	// highest number of a report.
+	ProjectObjectsFile = "project-objects.json"
 	// StateFile is the agent's own record of enrollment.
 	StateFile = "enrollment.json"
 	// RenewalFile is the renewal token the console wrote for the site, which
