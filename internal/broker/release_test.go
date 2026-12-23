@@ -51,6 +51,8 @@ func TestReleaseAgainstAPIServer(t *testing.T) {
 	now := &clock{t: time.Now().UTC().Truncate(time.Second)}
 	h, sub := w.handlers(true)
 	h.Now = now.Now
+	h.SitesNamespace = sitesNS
+	w.makeSitesSecrets(project, "other")
 
 	if err := h.HandlePlacement(ctx, w.claimRecord(project, "ann@example.com", 1, nil)); err != nil {
 		t.Fatal(err)
@@ -145,8 +147,25 @@ func TestReleaseAgainstAPIServer(t *testing.T) {
 	if r := sub.reports(t); r[len(r)-1].GetState() == consolev1.Placement_STATE_DELETED {
 		t.Fatal("DELETED reported while the namespace exists")
 	}
+	if !w.sitesSecretExists(project) {
+		t.Fatal("the certificate's Secret was deleted while the namespace exists")
+	}
 	w.removeNamespace(project)
+
+	// A project whose certificate's Secret the broker may not delete is not
+	// deleted yet.
 	h.HoldAll(ctx)
+	if r := sub.reports(t); r[len(r)-1].GetState() == consolev1.Placement_STATE_DELETED {
+		t.Fatal("DELETED reported while the certificate's Secret is there")
+	}
+	w.grantSitesSecrets()
+	h.HoldAll(ctx)
+	if w.sitesSecretExists(project) {
+		t.Fatal("the certificate's Secret outlived the project")
+	}
+	if !w.sitesSecretExists("other") {
+		t.Fatal("the Secret of another project's certificate was deleted")
+	}
 	r = wantReports(t, sub, project, 4, consolev1.Placement_STATE_DELETED, consolev1.Placement_REASON_RELEASED_BY_USER)
 	if !r.GetPurgeTime().AsTime().Equal(now.Now()) {
 		t.Fatalf("DELETED with purge time %v, want %v", r.GetPurgeTime().AsTime(), now.Now())
@@ -162,6 +181,35 @@ func TestReleaseAgainstAPIServer(t *testing.T) {
 	if _, ok, _ := h.Store.Get(ctx, project); ok {
 		t.Fatal("the deleted placement was kept past DeletedKept")
 	}
+
+	t.Run("a claim right after the root is gone deletes the old certificate's Secret", func(t *testing.T) {
+		const project = "again"
+		h, _ := w.handlers(true)
+		h.SitesNamespace = sitesNS
+		w.makeSitesSecrets(project)
+		if err := h.Store.Put(ctx, project, Placement{Placement: testPlacement, Generation: 2, Purpose: delegation.PurposeRelease, Root: true, ReleasedAt: time.Now(), DeleteAt: time.Now()}); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.HandlePlacement(ctx, w.claimRecord(project, "ann@example.com", 3, nil)); err != nil {
+			t.Fatal(err)
+		}
+		if !w.rootExists(project) {
+			t.Fatal("the claim made no root")
+		}
+		if w.sitesSecretExists(project) {
+			t.Fatal("the new project got the old one's certificate")
+		}
+	})
+
+	t.Run("a cluster without static sites deletes no Secret", func(t *testing.T) {
+		h, _ := w.handlers(true)
+		if err := h.deleteSitesSecret(ctx, "other"); err != nil {
+			t.Fatal(err)
+		}
+		if !w.sitesSecretExists("other") {
+			t.Fatal("the broker deleted a Secret with no namespace set")
+		}
+	})
 
 	t.Run("a namespace that is not the root's keeps its RoleBindings", func(t *testing.T) {
 		if _, err := w.adminCS.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "foreign"}}, metav1.CreateOptions{}); err != nil {
@@ -203,6 +251,58 @@ func (w *world) grantReleaseRights() {
 	w.clusterRole("project-root-broker-release", rbacv1.Subject{APIGroup: rbacv1.GroupName, Kind: "User", Name: brokerUser},
 		rbacv1.PolicyRule{APIGroups: []string{"rbac.authorization.k8s.io"}, Resources: []string{"clusterroles"}, Verbs: []string{"delete"}},
 		rbacv1.PolicyRule{APIGroups: []string{""}, Resources: []string{"namespaces"}, Verbs: []string{"get"}})
+}
+
+// sitesNS is the ingress gateway's namespace, which holds the Secrets of the
+// certificates of the projects' static sites.
+const sitesNS = "ingress"
+
+// makeSitesSecrets makes the Secret that cert-manager makes for the
+// certificate of each project's static sites.
+func (w *world) makeSitesSecrets(projects ...string) {
+	t, ctx := w.t, w.t.Context()
+	t.Helper()
+	if _, err := w.adminCS.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: sitesNS}}, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
+		t.Fatal(err)
+	}
+	for _, project := range projects {
+		if _, err := w.adminCS.CoreV1().Secrets(sitesNS).Create(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "sites-project-" + project + "-tls"}}, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// grantSitesSecrets lets the broker delete Secrets in the ingress gateway's
+// namespace, and not read them, as the distro does.
+func (w *world) grantSitesSecrets() {
+	t, ctx := w.t, w.t.Context()
+	t.Helper()
+	rbac := w.adminCS.RbacV1()
+	const name = "holos-broker-sites"
+	if _, err := rbac.Roles(sitesNS).Create(ctx, &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: name}, Rules: []rbacv1.PolicyRule{
+		{APIGroups: []string{""}, Resources: []string{"secrets"}, Verbs: []string{"delete"}},
+	}}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rbac.RoleBindings(sitesNS).Create(ctx, &rbacv1.RoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: name},
+		Subjects:   []rbacv1.Subject{{APIGroup: rbacv1.GroupName, Kind: "User", Name: brokerUser}},
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the right to delete the certificates' Secrets", func() bool {
+		return apierrors.IsNotFound(w.dyn.Resource(secretResource).Namespace(sitesNS).Delete(ctx, "none", metav1.DeleteOptions{}))
+	})
+}
+
+func (w *world) sitesSecretExists(project string) bool {
+	w.t.Helper()
+	_, err := w.adminCS.CoreV1().Secrets(sitesNS).Get(w.t.Context(), "sites-project-"+project+"-tls", metav1.GetOptions{})
+	if err != nil && !apierrors.IsNotFound(err) {
+		w.t.Fatal(err)
+	}
+	return err == nil
 }
 
 // accessBindings are the RoleBindings that give a project's people access

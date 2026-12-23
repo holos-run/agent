@@ -46,6 +46,14 @@ func TestHandlers(t *testing.T) {
 		t.Fatalf("constrained impersonation off: %v, %v", h, err)
 	}
 
+	if h.SitesNamespace != "" {
+		t.Fatalf("a sites namespace %q, where none is set", h.SitesNamespace)
+	}
+	h, err = handlers(with(map[string]string{sitesNamespaceEnv: "istio-ingress"}), fake.NewClientset(), dyn, "holos-broker", log)
+	if err != nil || h.SitesNamespace != "istio-ingress" {
+		t.Fatalf("a sites namespace: %+v, %v", h, err)
+	}
+
 	for _, k := range []string{clusterEnv, issuerEnv, writesBackendEnv, firstWriteBackendEnv} {
 		h, err := handlers(with(map[string]string{k: ""}), fake.NewClientset(), dyn, "holos-broker", log)
 		if err != nil || h != nil {
