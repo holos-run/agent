@@ -247,7 +247,8 @@ message.allowed_emails.all(m, size(m) <= 254 && m.matches("^[^@[:space:][:cntrl:
 
 **A capability** the cluster offers, one message for each. The name, the
 description, the category and the contact are the text your platform team
-committed to git. The reason of a condition is one word. No field holds the
+committed to git, and so are the labels and the help texts of its lists and
+forms, which name fields and hold no value of an object. The reason of a condition is one word. No field holds the
 condition's message, the capability's instructions, or an entry of a list of
 projects that names no project of the console: of those the message has the
 number alone.
@@ -264,7 +265,20 @@ fields.all(f, f in [
   "capability.enforced", "capability.enforced_reason",
   "capability.available_projects",
   "capability.unknown_available_project_count",
-  "capability.enabled_projects", "capability.unknown_enabled_project_count"
+  "capability.enabled_projects", "capability.unknown_enabled_project_count",
+  "capability.lists", "capability.lists.group", "capability.lists.resource",
+  "capability.lists.columns", "capability.lists.columns.label",
+  "capability.lists.columns.path", "capability.lists.columns.link_path",
+  "capability.lists.columns.format",
+  "capability.forms", "capability.forms.form_id", "capability.forms.title",
+  "capability.forms.group", "capability.forms.resource",
+  "capability.forms.action", "capability.forms.fields",
+  "capability.forms.fields.label", "capability.forms.fields.help_text",
+  "capability.forms.fields.input", "capability.forms.fields.path",
+  "capability.forms.fields.choices",
+  "capability.forms.fields.choices.string_value",
+  "capability.forms.fields.choices.integer_value",
+  "capability.forms.fields.choices.label"
 ]) &&
 message.connector.uri.matches("^(https://[a-z0-9.-]{1,253}(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?)?$") &&
 message.connector.uri.size() <= 512 &&
@@ -276,7 +290,33 @@ message.capability.contact.size() <= 253 &&
 message.capability.ready_reason.matches("^[A-Za-z0-9_,:]{0,128}$") &&
 message.capability.enforced_reason.matches("^[A-Za-z0-9_,:]{0,128}$") &&
 message.capability.available_projects.all(p, p.matches("^[a-z0-9-]{1,63}$")) &&
-message.capability.enabled_projects.all(p, p.matches("^[a-z0-9-]{1,63}$"))
+message.capability.enabled_projects.all(p, p.matches("^[a-z0-9-]{1,63}$")) &&
+message.capability.lists.size() <= 16 &&
+message.capability.lists.all(l,
+  l.group.matches("^[a-z0-9.-]{1,253}$") &&
+  l.resource.matches("^[a-z0-9-]{1,63}$") &&
+  l.columns.size() <= 12 &&
+  l.columns.all(c,
+    c.label.size() <= 63 &&
+    c.path.matches("^(metadata|spec|status)[.][A-Za-z0-9._-]{1,246}$") &&
+    c.link_path.matches("^((spec|status)[.][A-Za-z0-9._-]{1,246})?$")
+  )
+) &&
+message.capability.forms.size() <= 16 &&
+message.capability.forms.all(f,
+  f.form_id.matches("^[a-z0-9-]{1,63}$") &&
+  f.title.size() <= 63 &&
+  f.group.matches("^[a-z0-9.-]{1,253}$") &&
+  f.resource.matches("^[a-z0-9-]{1,63}$") &&
+  f.fields.size() <= 16 &&
+  f.fields.all(d,
+    d.label.size() <= 63 &&
+    d.help_text.size() <= 512 &&
+    d.path.matches("^(metadata|spec)[.][A-Za-z0-9._-]{1,248}$") &&
+    d.choices.size() <= 32 &&
+    d.choices.all(c, c.string_value.size() <= 253 && c.label.size() <= 63)
+  )
+)
 ```
 
 **The projects claimed in git**, all of them in one message, with their members'
@@ -501,6 +541,15 @@ that the console knows it is available to, and for one that is off by default,
 which the platform team enabled it for. These are the entries of the object's
 lists whose claim the broker acted on and that are not released, and the ones
 that it reports as claimed in git. Of the others it reports the number.
+
+**The lists and the forms.** A `Capability` can say how the console shows what
+a project made with it, in `spec.lists`, and how a person makes or changes such
+an object, in `spec.forms`. The broker reports both as they are in git: labels,
+help texts, and the names of kinds and fields. It reads no object for this, so
+no value of one leaves the cluster. It leaves out one that breaks a rule of the
+contract, and says so in its log. When the lists and the forms of a capability
+are more than 64 KiB together, it reports neither, and its condition
+`CapabilitiesReported` names the capability.
 
 **No catalog.** A cluster that does not serve the kind does not run the Holos
 API. The broker reports that, looks again each minute, and does its other work.

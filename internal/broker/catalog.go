@@ -27,6 +27,7 @@ import (
 	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/dynamic"
 
+	"github.com/holos-run/api/catalog"
 	consolev1 "github.com/holos-run/api/gen/holos/console/v1"
 
 	"github.com/holos-run/agent/internal/allowlist"
@@ -159,6 +160,10 @@ type Catalog struct {
 	Interval, Poll, Settle, Spacing time.Duration
 	// Now returns the time. time.Now if nil.
 	Now func() time.Time
+
+	// withheld has the capabilities of the last read whose lists and forms
+	// are too large to report.
+	withheld []string
 }
 
 // Run reports until ctx ends.
@@ -317,6 +322,7 @@ func (c *Catalog) served() (bool, error) {
 
 // set returns the messages of the objects, by name.
 func (c *Catalog) set(objects []unstructured.Unstructured, manages func(string) bool) []*consolev1.CapabilityReport {
+	c.withheld = nil
 	objects = slices.DeleteFunc(slices.Clone(objects), func(u unstructured.Unstructured) bool {
 		// The console refuses the message of such a name, and with it the
 		// whole set. The CRD refuses the name too.
@@ -336,10 +342,12 @@ func (c *Catalog) set(objects []unstructured.Unstructured, manages func(string) 
 	}
 	set := make([]*consolev1.CapabilityReport, 0, len(objects))
 	for _, u := range objects {
+		r := reportedCapability(&u, manages)
+		r.Lists, r.Forms = c.views(&u)
 		set = append(set, &consolev1.CapabilityReport{
 			SetSize:    int32(len(objects)),
 			Catalog:    consolev1.CapabilityReport_CATALOG_SERVED,
-			Capability: reportedCapability(&u, manages),
+			Capability: r,
 			Connector:  c.Connector,
 		})
 	}
@@ -354,8 +362,8 @@ var accesses = map[string]consolev1.Capability_Access{
 	"Withdrawn": consolev1.Capability_ACCESS_WITHDRAWN,
 }
 
-// reportedCapability returns what the broker says of the object. A field it
-// cannot read counts as not set. manages says whether the console knows a
+// reportedCapability returns what the broker says of the object, but for its
+// lists and forms, which views returns. A field it cannot read counts as not set. manages says whether the console knows a
 // project of the cluster.
 func reportedCapability(u *unstructured.Unstructured, manages func(string) bool) *consolev1.CapabilityReport_ReportedCapability {
 	text := func(field string, most int) string {
@@ -509,7 +517,11 @@ func (c *Catalog) outcome(set []*consolev1.CapabilityReport, err error) {
 		c.condition(status.True, NoHolosAPI, "the cluster does not serve the Holos API's kind Capability, and the broker reported that it has no catalog")
 		return
 	}
-	c.condition(status.True, CatalogReported, fmt.Sprintf("the broker reported what the cluster offers its projects: %d capabilities, of namespace %s", set[0].GetSetSize(), c.Namespace))
+	msg := fmt.Sprintf("the broker reported what the cluster offers its projects: %d capabilities, of namespace %s", set[0].GetSetSize(), c.Namespace)
+	if n := len(c.withheld); n > 0 {
+		msg += fmt.Sprintf("; it left out the lists and the forms of %d of them, the first %s, which are more than %d KiB together", n, c.withheld[0], catalog.MaxViewBytes>>10)
+	}
+	c.condition(status.True, CatalogReported, msg)
 }
 
 func (c *Catalog) condition(s status.ConditionStatus, r status.Reason, msg string) {

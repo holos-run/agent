@@ -77,7 +77,8 @@ message.allowed_emails.all(m, size(m) <= 254 && m.matches("^[^@[:space:][:cntrl:
 // CapabilityRule allows a CapabilityReport. Its text is what the platform team
 // wrote of a capability for the organization's people. The reason of a
 // condition is one word, and there is no field for the condition's message,
-// for the instructions or for an entry of a list that names no project of
+// for the instructions, for a value of an object that its lists and forms name,
+// or for an entry of a list that names no project of
 // the console.
 const CapabilityRule = `subject == "holos.console.broker.capabilities" &&
 fields.all(f, f in [
@@ -90,7 +91,20 @@ fields.all(f, f in [
   "capability.enforced", "capability.enforced_reason",
   "capability.available_projects",
   "capability.unknown_available_project_count",
-  "capability.enabled_projects", "capability.unknown_enabled_project_count"
+  "capability.enabled_projects", "capability.unknown_enabled_project_count",
+  "capability.lists", "capability.lists.group", "capability.lists.resource",
+  "capability.lists.columns", "capability.lists.columns.label",
+  "capability.lists.columns.path", "capability.lists.columns.link_path",
+  "capability.lists.columns.format",
+  "capability.forms", "capability.forms.form_id", "capability.forms.title",
+  "capability.forms.group", "capability.forms.resource",
+  "capability.forms.action", "capability.forms.fields",
+  "capability.forms.fields.label", "capability.forms.fields.help_text",
+  "capability.forms.fields.input", "capability.forms.fields.path",
+  "capability.forms.fields.choices",
+  "capability.forms.fields.choices.string_value",
+  "capability.forms.fields.choices.integer_value",
+  "capability.forms.fields.choices.label"
 ]) &&
 message.connector.uri.matches("^(https://[a-z0-9.-]{1,253}(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?)?$") &&
 message.connector.uri.size() <= 512 &&
@@ -102,7 +116,37 @@ message.capability.contact.size() <= 253 &&
 message.capability.ready_reason.matches("^[A-Za-z0-9_,:]{0,128}$") &&
 message.capability.enforced_reason.matches("^[A-Za-z0-9_,:]{0,128}$") &&
 message.capability.available_projects.all(p, p.matches("^[a-z0-9-]{1,63}$")) &&
-message.capability.enabled_projects.all(p, p.matches("^[a-z0-9-]{1,63}$"))`
+message.capability.enabled_projects.all(p, p.matches("^[a-z0-9-]{1,63}$")) &&
+message.capability.lists.size() <= 16 &&
+message.capability.lists.all(l,
+  l.group.matches("^[a-z0-9.-]{1,253}$") &&
+  l.resource.matches("^[a-z0-9-]{1,63}$") &&
+  l.columns.size() <= 12 &&
+  l.columns.all(c,
+    c.label.size() <= 63 &&
+    c.path.matches("^(metadata|spec|status)[.][A-Za-z0-9._-]{1,246}$") &&
+    c.link_path.matches("^((spec|status)[.][A-Za-z0-9._-]{1,246})?$")
+  )
+) &&
+message.capability.forms.size() <= 16 &&
+message.capability.forms.all(f,
+  f.form_id.matches("^[a-z0-9-]{1,63}$") &&
+  f.title.size() <= 63 &&
+  f.group.matches("^[a-z0-9.-]{1,253}$") &&
+  f.resource.matches("^[a-z0-9-]{1,63}$") &&
+  f.fields.size() <= 16 &&
+  f.fields.all(d,
+    d.label.size() <= 63 &&
+    d.help_text.size() <= 512 &&
+    d.path.matches("^(metadata|spec)[.][A-Za-z0-9._-]{1,248}$") &&
+    d.choices.size() <= 32 &&
+    d.choices.all(c, c.string_value.size() <= 253 && c.label.size() <= 63)
+  )
+)`
+
+// capabilityCost is the most that CapabilityRule may cost: enough for the
+// largest capability, with its lists and forms of catalog.MaxViewBytes.
+const capabilityCost = 5_000_000
 
 // GitProjectsRule allows a GitProjectsReport. Its text is what the platform
 // team wrote in git, and its members are the ones git names.
@@ -147,7 +191,7 @@ func Publisher() allowlist.Publisher {
 			{Name: "placement-report", Expression: PlacementRule},
 			{Name: "answer", Expression: AnswerRule},
 			{Name: "claim-policy", Expression: ClaimPolicyRule},
-			{Name: "capability-report", Expression: CapabilityRule},
+			{Name: "capability-report", Expression: CapabilityRule, CostLimit: capabilityCost},
 			{Name: "git-projects-report", Expression: GitProjectsRule, CostLimit: gitProjectsCost},
 		},
 	}
@@ -220,6 +264,23 @@ func Samples() []Sample {
 				UnknownAvailableProjectCount: 1,
 				EnabledProjects:              []string{"my-project"},
 				UnknownEnabledProjectCount:   1,
+				Lists: []*consolev1.Capability_ObjectList{{
+					Group: "api.example.com", Resource: "sites",
+					Columns: []*consolev1.Capability_ObjectList_Column{
+						{Label: "Site", Path: "metadata.name", LinkPath: "status.uri", Format: consolev1.Capability_ObjectList_FORMAT_TEXT},
+					},
+				}},
+				Forms: []*consolev1.Capability_Form{{
+					FormId: "publish", Title: "Publish a site", Group: "api.example.com", Resource: "sites",
+					Action: consolev1.Capability_Form_ACTION_CREATE,
+					Fields: []*consolev1.Capability_Form_Field{
+						{Label: "Name", HelpText: "It is part of the address.", Input: consolev1.Capability_Form_INPUT_TEXT, Path: "metadata.name"},
+						{Label: "Copies", Input: consolev1.Capability_Form_INPUT_CHOICE, Path: "spec.replicas", Choices: []*consolev1.Capability_Form_Choice{
+							{Value: &consolev1.Capability_Form_Choice_IntegerValue{IntegerValue: 1}, Label: "One"},
+							{Value: &consolev1.Capability_Form_Choice_StringValue{StringValue: "auto"}, Label: "As needed"},
+						}},
+					},
+				}},
 			},
 			Connector:  &consolev1.ClusterConnector{Uri: "https://holos-api.example.com/mcp", CloudReachable: true},
 			ReportTime: at,
