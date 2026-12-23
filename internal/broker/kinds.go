@@ -22,6 +22,9 @@ const (
 	// KindDelegation is a delegation record for one object,
 	// holos.console.delegations.{project}.{api_group}.{kind}.{name}.
 	KindDelegation = "delegation"
+	// KindForm is a change that a person filled in in a form,
+	// holos.console.forms.{project}.{digest}.
+	KindForm = "form"
 	// KindEmergencyUpdate is the emergency update directive,
 	// holos.console.broker.update.
 	KindEmergencyUpdate = "emergency-update"
@@ -37,6 +40,7 @@ const (
 	PlacementPrefix  = delegation.PlacementKeyPrefix + "."
 	OwnersPrefix     = delegation.OwnersKeyPrefix + "."
 	DelegationPrefix = delegation.KeyPrefix + "."
+	FormPrefix       = delegation.FormChangeKeyPrefix + "."
 	// EmergencyUpdateKey is a key, not a prefix: a route of it matches
 	// the one key, and any key that starts with it.
 	EmergencyUpdateKey = delegation.EmergencyUpdateKey
@@ -53,6 +57,8 @@ func KindOf(key string) string {
 		return KindOwners
 	case strings.HasPrefix(key, DelegationPrefix):
 		return KindDelegation
+	case strings.HasPrefix(key, FormPrefix):
+		return KindForm
 	case key == EmergencyUpdateKey:
 		return KindEmergencyUpdate
 	case key == RenewalKey:

@@ -352,7 +352,7 @@ func (o *Objects) touch() {
 
 // open begins to read a kind. It sets why it cannot in k.
 func (o *Objects) open(ctx context.Context, gr schema.GroupResource, k *madeKind) {
-	version, err := o.version(gr)
+	version, err := servedVersion(o.Discovery, gr)
 	if err != nil {
 		o.fail(k, err)
 		return
@@ -390,9 +390,13 @@ func (o *Objects) open(ctx context.Context, gr schema.GroupResource, k *madeKind
 	go informer.RunWithContext(ctx)
 }
 
-// version returns the version of a namespaced kind that the cluster prefers.
-func (o *Objects) version(gr schema.GroupResource) (string, error) {
-	groups, err := o.Discovery.ServerGroups()
+// errNotServed is the error of a kind that the cluster does not serve to a
+// project.
+var errNotServed = errors.New("the cluster does not serve it")
+
+// servedVersion returns the version of a namespaced kind that the cluster prefers.
+func servedVersion(d discovery.DiscoveryInterface, gr schema.GroupResource) (string, error) {
+	groups, err := d.ServerGroups()
 	if err != nil {
 		return "", fmt.Errorf("read what the cluster serves: %w", err)
 	}
@@ -402,7 +406,7 @@ func (o *Objects) version(gr schema.GroupResource) (string, error) {
 		}
 		versions := append([]metav1.GroupVersionForDiscovery{g.PreferredVersion}, g.Versions...)
 		for _, v := range versions {
-			list, err := o.Discovery.ServerResourcesForGroupVersion(v.GroupVersion)
+			list, err := d.ServerResourcesForGroupVersion(v.GroupVersion)
 			if err != nil {
 				return "", fmt.Errorf("read what the cluster serves of %s: %w", v.GroupVersion, err)
 			}
@@ -411,13 +415,13 @@ func (o *Objects) version(gr schema.GroupResource) (string, error) {
 					continue
 				}
 				if !r.Namespaced {
-					return "", errors.New("its objects are in no namespace, so they belong to no project")
+					return "", fmt.Errorf("%w: its objects are in no namespace, so they belong to no project", errNotServed)
 				}
 				return v.Version, nil
 			}
 		}
 	}
-	return "", errors.New("the cluster does not serve it")
+	return "", errNotServed
 }
 
 // close stops the reads of the kind.
