@@ -61,6 +61,8 @@ func (h *Handlers) Run(ctx context.Context) {
 			return
 		}
 		m := p.Proto()
+		// The console sends a form's change to such a broker alone.
+		m.FormChanges = h.Forms != nil
 		if last != nil && proto.Equal(m, last) {
 			return
 		}

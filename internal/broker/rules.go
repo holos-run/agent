@@ -56,7 +56,7 @@ message.request_id.matches("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-
 message.object.project.matches("^[a-z0-9-]{0,63}$") &&
 message.object.placement.matches("^[a-z0-9-]{0,63}$") &&
 message.object.api_group.matches("^[a-z0-9.-]{0,253}$") &&
-message.object.kind.matches("^[A-Za-z0-9]{0,63}$") &&
+message.object.kind.matches("^[A-Za-z0-9-]{0,63}$") &&
 message.object.name.matches("^[a-z0-9.-]{0,253}$") &&
 message.message in [
 ` + quoteWords(answerWords) + `
@@ -65,12 +65,13 @@ message.message in [
 
 // ClaimPolicyRule allows a ClaimPolicy, which the console needs to show who
 // may claim, and to know which roles this broker gives people and whether it
-// takes a project's name and description, and what its owners enabled.
+// takes a project's name and description, what its owners enabled, and the
+// changes of forms.
 const ClaimPolicyRule = `subject == "holos.console.broker.claimpolicy" &&
 fields.all(f, f in [
   "allowed_domains", "allowed_emails", "max_projects_per_person",
   "max_projects", "hold_duration", "report_time", "project_roles",
-  "project_details", "project_capabilities"
+  "project_details", "project_capabilities", "form_changes"
 ]) &&
 message.allowed_domains.all(d, d.matches("^[a-z0-9.-]{1,253}$")) &&
 message.allowed_emails.all(m, size(m) <= 254 && m.matches("^[^@[:space:][:cntrl:]]+@[^@[:space:][:cntrl:]]+$"))`
@@ -282,6 +283,7 @@ func Samples() []Sample {
 			ProjectRoles:         []consolev1.ProjectRole{consolev1.ProjectRole_PROJECT_ROLE_EDITOR, consolev1.ProjectRole_PROJECT_ROLE_VIEWER},
 			ProjectDetails:       true,
 			ProjectCapabilities:  true,
+			FormChanges:          true,
 		}},
 		{delegation.CapabilitiesSubject, &consolev1.CapabilityReport{
 			SetNumber: at.GetSeconds(),

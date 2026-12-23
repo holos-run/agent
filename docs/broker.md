@@ -122,6 +122,7 @@ and Machine Room copies them down:
 | `holos.console.placements.{project}` | `placement`: a claim or a release |
 | `holos.console.owners.{project}` | `owners`: an owner change |
 | `holos.console.delegations.{project}.{api_group}.{kind}.{name}` | `delegation`: a delegated write |
+| `holos.console.forms.{project}.{digest}` | `form`: a change that a person filled in in a form |
 | `holos.console.broker.update` | `emergency-update`: the emergency update directive |
 | `holos.console.broker.renewal` | `renewal`: a token to renew the broker's own identity |
 
@@ -209,7 +210,7 @@ message.request_id.matches("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-
 message.object.project.matches("^[a-z0-9-]{0,63}$") &&
 message.object.placement.matches("^[a-z0-9-]{0,63}$") &&
 message.object.api_group.matches("^[a-z0-9.-]{0,253}$") &&
-message.object.kind.matches("^[A-Za-z0-9]{0,63}$") &&
+message.object.kind.matches("^[A-Za-z0-9-]{0,63}$") &&
 message.object.name.matches("^[a-z0-9.-]{0,253}$") &&
 message.message in [
   "",
@@ -227,20 +228,30 @@ message.message in [
   "the broker makes no object of the kind the record names",
   "the broker holds no live claim of the project on the cluster",
   "the object is written",
-  "the cluster refused the object; the broker's log on the cluster says why"
+  "the cluster refused the object; the broker's log on the cluster says why",
+  "the change is saved",
+  "the cluster does not have the person as an owner or an editor of the project",
+  "the cluster has no such form, or the form does not allow the change",
+  "the project may not use the capability now",
+  "the object is not on the cluster",
+  "an object of the name exists on the cluster",
+  "the list is full",
+  "the cluster does not take a value of the change; the broker's log on the cluster says why",
+  "the cluster refused the change; the broker's log on the cluster says why"
 ]
 ```
 
 **The claim policy**, which the console shows on the cluster's page. It also
 says which roles the broker gives people, and that it takes a project's name
-and description, and what its owners enabled. It never holds any of them.
+and description, what its owners enabled, and the changes of forms. It never
+holds any of them.
 
 ```
 subject == "holos.console.broker.claimpolicy" &&
 fields.all(f, f in [
   "allowed_domains", "allowed_emails", "max_projects_per_person",
   "max_projects", "hold_duration", "report_time", "project_roles",
-  "project_details", "project_capabilities"
+  "project_details", "project_capabilities", "form_changes"
 ]) &&
 message.allowed_domains.all(d, d.matches("^[a-z0-9.-]{1,253}$")) &&
 message.allowed_emails.all(m, size(m) <= 254 && m.matches("^[^@[:space:][:cntrl:]]+@[^@[:space:][:cntrl:]]+$"))
@@ -798,6 +809,50 @@ tried again.
 This release writes no kind of object this way. It answers every such record
 `REFUSED`, `OBJECT_MISMATCH`.
 
+## The changes of forms
+
+A capability can offer forms, which the console shows on a project's page. An
+owner or an editor of the project fills one in, and the console signs a
+`form-write` delegation record for that person and that one object. It writes the
+record with the change, a `FormChangeRecord`, at
+`holos.console.forms.{project}.{digest}`. The console signs a change once. The
+broker tries a change that fails again until its record expires, after 10
+minutes.
+
+The broker checks for itself, and answers each refusal with its reason:
+
+- The project is on the cluster: the broker holds a live claim of it with a
+  ready root, or reports it as claimed in git.
+- The person is an owner or an editor of the project here, in the role that the
+  record's group gives them: on the `ProjectRoot`, or in the file of the projects
+  claimed in git. A person who was removed is refused at once.
+- The cluster's own `Capability` object has the form, and the form allows the
+  change: its fields, the type of each value and its choices. The console can ask
+  for nothing that the platform team did not offer in a form.
+
+Then it makes the change as the person, and the audit log of the API server
+names them. The broker has no right of its own to change these objects.
+
+- **A static site.** `api.holos.run/staticsites` with an entry of `spec.viewers`:
+  the broker calls `AddStaticSiteViewer` or `RemoveStaticSiteViewer` of the Holos
+  API, with the person's record as the bearer token. Admission lets only the
+  Holos API write its kinds, and its checks hold here too. A form of any other
+  field or kind of `api.holos.run` is refused.
+- **Any other kind.** The broker presents the record to the authenticator's
+  Backend for forms, `HOLOS_BROKER_FORMS_BACKEND`. A form that makes an object
+  creates it, with the annotation `console.holos.run/request-id`, and never
+  replaces one. A form that changes an object sets the fields it names and leaves
+  every other.
+
+To share, a change names one person to add or to remove, and never the whole
+list. The broker reads the object, changes the one entry, and writes it with the
+version that it read, so two people who share at the same time both keep their
+change.
+
+The broker takes changes of forms where both `HOLOS_BROKER_FORMS_BACKEND` and
+`HOLOS_BROKER_HOLOS_API_URL` are set, and says so in the claim policy it reports
+(`form_changes`). The console sends none to another broker.
+
 ## The project agent
 
 A claim adds no agent to a project. Up to v0.18.0 the broker wrote a
@@ -954,6 +1009,8 @@ words of the platform engineer who installed the broker.
 | `HOLOS_BROKER_CONSOLE_ISSUER` | The console's issuer URL, such as `https://console.holos.build`, which signs the records. |
 | `HOLOS_BROKER_WRITES_BACKEND` | The base URL of the authenticator's Backend of delegated writes. |
 | `HOLOS_BROKER_FIRST_WRITE_BACKEND` | The base URL of the authenticator's first-write Backend, which creates a project's root as the person. |
+| `HOLOS_BROKER_FORMS_BACKEND` | The base URL of the authenticator's Backend for [the changes of forms](#the-changes-of-forms), https. Empty where the cluster takes none. It goes with `HOLOS_BROKER_HOLOS_API_URL`, and the broker does not start with one of the two. |
+| `HOLOS_BROKER_HOLOS_API_URL` | The base URL of the Holos API, https, which shares a static site for a form. |
 | `HOLOS_BROKER_RELEASE_KEY` | The public key the broker trusts to sign its emergency update, ed25519 in its PKIX form in base64, in place of the Holos release key compiled in. For a test key. |
 | `HOLOS_BROKER_PUBLISH_RULE` | A CEL expression that narrows [what the broker sends](#what-the-broker-sends). Empty narrows nothing. |
 | `HOLOS_BROKER_CONNECTOR_URL` | The address of the cluster's own connector, such as `https://holos-api.dev-east.example.com/mcp`: https, a DNS name in lower case, an optional port and an optional path. Empty is none. The broker does not start with an address in another form. |

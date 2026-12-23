@@ -73,6 +73,12 @@ type Handlers struct {
 	// GitProjects returns the projects claimed in git, as GitProjectsFile
 	// does. Nil is none.
 	GitProjects func() (*consolev1.GitProjectsReport, error)
+	// Forms makes the changes that people fill in in the console's forms. Nil
+	// where the broker's package gives it no Backend for them, and the broker
+	// then takes none.
+	Forms *Forms
+	// FormLog keeps how the changes of forms ended.
+	FormLog FormLog
 	// Store holds what the broker holds of each placement.
 	Store *PlacementStore
 	// Reporter sends the reports and answers.
@@ -108,12 +114,14 @@ type sentReport struct {
 }
 
 // Routes returns the routes of the records the handlers act on: claims
-// and releases, owner changes, and delegation records.
+// and releases, owner changes, delegation records and the changes of forms.
 func (h *Handlers) Routes() []Route {
 	return []Route{
 		{Prefix: PlacementPrefix, Handler: HandlerFunc(h.HandlePlacement)},
 		{Prefix: OwnersPrefix, Handler: HandlerFunc(h.HandleOwners)},
 		{Prefix: DelegationPrefix, Handler: HandlerFunc(h.HandleDelegation)},
+		// A person waits for each, and it asks two servers of the cluster.
+		{Prefix: FormPrefix, Handler: HandlerFunc(h.HandleForm), Apart: true},
 	}
 }
 
@@ -744,19 +752,22 @@ func (h *Handlers) now() time.Time {
 // unverified record is believed, and an id that is not a request id is
 // none.
 func unverifiedRequestID(record string) string {
-	parts := strings.Split(record, ".")
-	if len(parts) != 3 {
-		return ""
-	}
-	b, err := base64.RawURLEncoding.DecodeString(parts[1])
-	if err != nil {
-		return ""
-	}
 	var c struct {
 		RequestID string `json:"holos_request_id"`
 	}
-	if json.Unmarshal(b, &c) != nil || delegation.ValidRequestID(c.RequestID) != nil {
+	if !unverifiedPayload(record, &c) || delegation.ValidRequestID(c.RequestID) != nil {
 		return ""
 	}
 	return c.RequestID
+}
+
+// unverifiedPayload reads a record's payload into out without verifying it, and
+// reports whether it could.
+func unverifiedPayload(record string, out any) bool {
+	parts := strings.Split(record, ".")
+	if len(parts) != 3 {
+		return false
+	}
+	b, err := base64.RawURLEncoding.DecodeString(parts[1])
+	return err == nil && json.Unmarshal(b, out) == nil
 }

@@ -63,6 +63,17 @@ const (
 	wordsNoClaim        = "the broker holds no live claim of the project on the cluster"
 	wordsObjectWritten  = "the object is written"
 	wordsObjectRefused  = "the cluster refused the object; the broker's log on the cluster says why"
+
+	// A change of a form.
+	wordsFormSaved      = "the change is saved"
+	wordsNotAMember     = "the cluster does not have the person as an owner or an editor of the project"
+	wordsFormNotOffered = "the cluster has no such form, or the form does not allow the change"
+	wordsNotUsable      = "the project may not use the capability now"
+	wordsObjectNotFound = "the object is not on the cluster"
+	wordsObjectExists   = "an object of the name exists on the cluster"
+	wordsListFull       = "the list is full"
+	wordsFormValue      = "the cluster does not take a value of the change; the broker's log on the cluster says why"
+	wordsFormRefused    = "the cluster refused the change; the broker's log on the cluster says why"
 )
 
 // placementWords and answerWords are every message a PlacementReport and an
@@ -80,6 +91,8 @@ var (
 		wordsOwnersHeld, wordsOwnersRefused,
 		wordsChoicesHeld, wordsGitNamespace, wordsNotGitOwner,
 		wordsOtherKind, wordsNoClaim, wordsObjectWritten, wordsObjectRefused,
+		wordsFormSaved, wordsNotAMember, wordsFormNotOffered, wordsNotUsable, wordsObjectNotFound, wordsObjectExists,
+		wordsListFull, wordsFormValue, wordsFormRefused,
 	}
 )
 

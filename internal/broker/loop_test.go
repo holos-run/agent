@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -517,5 +518,37 @@ func TestLoopRewatchDoesNotRetryAGoneRecord(t *testing.T) {
 	<-done
 	if goneHandled > 0 {
 		t.Errorf("a record missing from the bucket was handed to its handler %d time(s) on the re-watch", goneHandled)
+	}
+}
+
+// TestLoopApart: a route that is Apart waits without holding up the others, and
+// its failures are not in the condition Records.
+func TestLoopApart(t *testing.T) {
+	f := newFixture(t)
+	f.bucket(t)
+	f.put(t, FormPrefix+"checkout.slow", "1")
+	release, started := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	forms := HandlerFunc(func(context.Context, Record) error {
+		if calls.Add(1) == 1 {
+			close(started)
+			<-release
+		}
+		return errors.New("away")
+	})
+	placements := &recorder{}
+	f.run(t, Route{Prefix: PlacementPrefix, Handler: placements}, Route{Prefix: FormPrefix, Handler: forms, Apart: true})
+	<-started
+	f.put(t, PlacementPrefix+"checkout", "claim-1")
+	eventually(t, "the claim while the form waits", func() bool { return len(placements.records()) == 1 })
+	close(release)
+	eventually(t, "the form tried again", func() bool { return calls.Load() >= 3 })
+	f.waitReason(t, Handled)
+	f.conds.mu.Lock()
+	defer f.conds.mu.Unlock()
+	for _, c := range f.conds.all {
+		if c.Reason == HandlerFailed || c.Reason == UnknownRecordKind {
+			t.Errorf("Records = %+v", c)
+		}
 	}
 }

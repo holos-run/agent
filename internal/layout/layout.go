@@ -46,6 +46,9 @@ const (
 	// ProjectObjectsFile is what a broker keeps of what the projects made: the
 	// highest number of a report.
 	ProjectObjectsFile = "project-objects.json"
+	// FormChangesFile is what a broker keeps of the changes of the console's
+	// forms that ended, until their records expire.
+	FormChangesFile = "form-changes.json"
 	// StateFile is the agent's own record of enrollment.
 	StateFile = "enrollment.json"
 	// RenewalFile is the renewal token the console wrote for the site, which

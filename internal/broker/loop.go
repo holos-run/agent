@@ -26,6 +26,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nats-io/nats.go/jetstream"
@@ -89,6 +90,10 @@ var ErrUnknownKind = errors.New("no handler for the record's kind")
 type Route struct {
 	Prefix  string
 	Handler Handler
+	// Apart gives the records of the route a loop of their own, so that a
+	// handler that waits holds up no other record. Its failures are in the log,
+	// and not in the condition Records.
+	Apart bool
 }
 
 // Conditions are where the loop sets the condition Records.
@@ -124,6 +129,9 @@ type Loop struct {
 	// goroutine touches it.
 	keys     map[string]*keyState
 	caughtUp bool
+	// apart is set on the loop of a route that is Apart: its prefix, the only
+	// one that the loop reads.
+	apart string
 }
 
 // outcome is what became of a key's newest record.
@@ -156,6 +164,15 @@ var errWatchEnded = errors.New("the watch of the bucket ended")
 // Machine Room has not made it, and watches it again, from its first
 // record, if the watch ends.
 func (l *Loop) Run(ctx context.Context) {
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	for _, r := range l.Routes {
+		if r.Apart && l.apart == "" {
+			own := &Loop{JetStream: l.JetStream, Routes: []Route{r}, Log: l.Log, Now: l.Now, apart: r.Prefix,
+				PollInterval: l.PollInterval, RetryInterval: l.RetryInterval, MaxRetryInterval: l.MaxRetryInterval}
+			wg.Go(func() { own.Run(ctx) })
+		}
+	}
 	for {
 		kv, err := l.open(ctx)
 		if err != nil {
@@ -202,7 +219,7 @@ func (l *Loop) watch(ctx context.Context, kv jetstream.KeyValue) error {
 	// itself: stopping deletes the watch's consumer, which the site's
 	// server may not do, so the request would wait for its timeout. The
 	// site's broker removes the idle consumer on its own.
-	w, err := kv.WatchAll(ctx)
+	w, err := kv.Watch(ctx, l.apart+">")
 	if err != nil {
 		return fmt.Errorf("watch the bucket %s: %w", ConfigBucket, err)
 	}
@@ -254,6 +271,9 @@ func (l *Loop) watch(ctx context.Context, kv jetstream.KeyValue) error {
 // receive acts on one entry of the watch.
 func (l *Loop) receive(ctx context.Context, e jetstream.KeyValueEntry) {
 	key := e.Key()
+	if r := l.route(key); r != nil && r.Apart && l.apart == "" {
+		return
+	}
 	switch e.Operation() {
 	case jetstream.KeyValueDelete, jetstream.KeyValuePurge:
 		l.forget(key)
@@ -313,6 +333,17 @@ func (l *Loop) handle(ctx context.Context, rec Record) {
 // handler returns the handler of the route whose prefix is the longest
 // that matches key, or Unknown.
 func (l *Loop) handler(key string) Handler {
+	if r := l.route(key); r != nil {
+		return r.Handler
+	}
+	if l.Unknown != nil {
+		return l.Unknown
+	}
+	return HandlerFunc(ReportUnknown)
+}
+
+// route returns the route whose prefix is the longest that matches key, or nil.
+func (l *Loop) route(key string) *Route {
 	var best *Route
 	for i := range l.Routes {
 		r := &l.Routes[i]
@@ -320,13 +351,7 @@ func (l *Loop) handler(key string) Handler {
 			best = r
 		}
 	}
-	if best != nil {
-		return best.Handler
-	}
-	if l.Unknown != nil {
-		return l.Unknown
-	}
-	return HandlerFunc(ReportUnknown)
+	return best
 }
 
 // retryDue handles again each record whose handler failed and whose wait
@@ -392,6 +417,9 @@ func (l *Loop) report() {
 }
 
 func (l *Loop) setCondition(c status.Condition) {
+	if l.apart != "" {
+		return
+	}
 	if l.Conditions != nil {
 		l.Conditions.Set(c)
 		return

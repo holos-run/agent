@@ -47,6 +47,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -100,6 +101,12 @@ const (
 	writesBackendEnv            = "HOLOS_BROKER_WRITES_BACKEND"
 	firstWriteBackendEnv        = "HOLOS_BROKER_FIRST_WRITE_BACKEND"
 	constrainedImpersonationEnv = "HOLOS_BROKER_CONSTRAINED_IMPERSONATION"
+
+	// The base URLs of the authenticator's Backend for the forms of the
+	// console, and of the Holos API, which shares a static site for a form.
+	// The broker takes the changes of forms where both are set.
+	formsBackendEnv = "HOLOS_BROKER_FORMS_BACKEND"
+	holosAPIURLEnv  = "HOLOS_BROKER_HOLOS_API_URL"
 
 	// releaseKeyEnv is the release public key the broker trusts to sign its
 	// emergency update, in place of broker.ReleaseKey, for a test key.
@@ -311,6 +318,10 @@ func run() error {
 			return append(h.Routes(), own...)
 		}
 		catalog.Store = h.Store
+		if h.Forms, err = forms(os.Getenv, client, catalog); err != nil {
+			return err
+		}
+		h.FormLog.File = filepath.Join(configDir, layout.FormChangesFile)
 		bopts.Start = func(ctx context.Context, r *broker.Reporter) {
 			go report(ctx, r)
 			h.Run(ctx)
@@ -394,6 +405,22 @@ func handlers(getenv func(string) string, client kubernetes.Interface, dyn dynam
 		Store:                    &broker.PlacementStore{Client: client, Namespace: namespace, Changed: make(chan struct{}, 1)},
 		Log:                      log.WithField("component", "holos_broker"),
 	}, nil
+}
+
+// forms returns what makes the changes of the console's forms, or nil when the
+// cluster's values of it are not set.
+func forms(getenv func(string) string, client kubernetes.Interface, c *broker.Catalog) (*broker.Forms, error) {
+	backend, holosAPI := getenv(formsBackendEnv), getenv(holosAPIURLEnv)
+	if backend == "" && holosAPI == "" {
+		return nil, nil
+	}
+	for name, v := range map[string]string{formsBackendEnv: backend, holosAPIURLEnv: holosAPI} {
+		// The person's record is a bearer token at both.
+		if u, err := url.Parse(v); err != nil || u.Scheme != "https" || u.Host == "" {
+			return nil, fmt.Errorf("%s: %q is not an https URL; %s and %s go together", name, v, formsBackendEnv, holosAPIURLEnv)
+		}
+	}
+	return broker.NewForms(backend, holosAPI, &http.Client{Timeout: 10 * time.Second}, client.Discovery(), c), nil
 }
 
 // newCatalog returns the report of what the cluster offers its projects, with
