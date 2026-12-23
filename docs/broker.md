@@ -534,8 +534,14 @@ the broker acts only on a root it made for a claim it acted on:
    role and the subjects of each one it deletes.
 4. Only then it reports `RELEASED`, with the delete time as `purge_time`.
 5. When the delete time passes, it deletes the root as itself, and KRO
-   deletes the namespace. Once the namespace is gone it reports `DELETED`,
-   with the time it saw it gone as `purge_time`.
+   deletes the namespace.
+6. Once the namespace is gone, it deletes the Secret of the certificate of
+   the project's static sites, `sites-project-{project}-tls`, in the namespace
+   `HOLOS_BROKER_SITES_NAMESPACE`. KRO deleted the Certificate, and
+   cert-manager keeps a deleted Certificate's Secret, which holds the private
+   key. Then the broker reports `DELETED`, with the time it saw the namespace
+   gone as `purge_time`. If it cannot delete the Secret, it logs why, does not
+   report `DELETED`, and tries again.
 
 Every 30 seconds the broker takes these steps again for each project it
 released, so an access object made again meanwhile is deleted again. If the
@@ -714,6 +720,7 @@ words of the platform engineer who installed the broker.
 | `HOLOS_BROKER_CONNECTOR_URL` | The address of the cluster's own connector, such as `https://holos-api.dev-east.example.com/mcp`: https, a DNS name in lower case, an optional port and an optional path. Empty is none. The broker does not start with an address in another form. |
 | `HOLOS_BROKER_CONNECTOR_CLOUD_REACHABLE` | `true` where Claude's cloud can reach that address. Default `false`. |
 | `HOLOS_BROKER_HOLOS_API_NAMESPACE` | The namespace of the Holos API, whose `Capability` objects the broker reports. Default `holos-api`. |
+| `HOLOS_BROKER_SITES_NAMESPACE` | The ingress gateway's namespace, where the broker deletes [the Secret of a deleted project's certificate](#releases-and-the-hold). It needs `delete` on Secrets there, which `holos-broker.yaml` does not grant and the distribution's package does, with an admission policy that holds it to those Secrets. Empty where the cluster has no static sites, and the broker then deletes none. |
 | `HOLOS_BROKER_CONSTRAINED_IMPERSONATION` | `false` where the cluster's API server has no constrained impersonation, so the broker creates a root as itself. Default `true`. |
 | `KUBECONFIG` | Read only outside a pod: the kubeconfig to reach the API with. In a pod the broker uses its ServiceAccount. |
 | `SSL_CERT_DIR` | Set only with a CA: `/etc/ssl/certs:/etc/holos-broker/ca`, the system's certificates and the CA ConfigMap's. |

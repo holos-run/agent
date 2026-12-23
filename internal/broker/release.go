@@ -52,6 +52,14 @@ const (
 	WritesIdentityFormat        = "project-root-%s-writes-identity"
 )
 
+// SitesSecretFormat is the Secret of the certificate of a project's static
+// sites, for a root of name %s. The distro's root definition makes the
+// Certificate, in the ingress gateway's namespace, and cert-manager makes the
+// Secret from it. cert-manager keeps the Secret, which holds the private key,
+// when KRO deletes the Certificate, so the broker deletes it once the
+// project is gone.
+const SitesSecretFormat = "sites-project-%s-tls"
+
 // The labels the distro's root definition puts on a root's namespace:
 // RootLabel holds the root's name, and ReleasedLabel is "true" while the
 // root holds releasedAt. An admission policy of the distro refuses every
@@ -100,6 +108,7 @@ const (
 var (
 	namespaceResource     = schema.GroupVersionResource{Version: "v1", Resource: "namespaces"}
 	roleBindingResource   = schema.GroupVersionResource{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "rolebindings"}
+	secretResource        = schema.GroupVersionResource{Version: "v1", Resource: "secrets"}
 	clusterRoleResource   = schema.GroupVersionResource{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "clusterroles"}
 	releaseTimeFormat     = time.RFC3339
 	releaseTimeResolution = time.Second
@@ -181,9 +190,9 @@ func (h *Handlers) release(ctx context.Context, project string, rr *consolev1.Re
 
 // holdRelease takes every step of a release that is not done yet, each
 // one again if it was undone: it stamps the root, cuts access, reports
-// RELEASED, deletes the root once the hold ended, and reports DELETED
-// once the namespace is gone. It does nothing for a placement that is
-// not a release.
+// RELEASED, deletes the root once the hold ended, and, once the namespace is
+// gone, deletes the Secret of the sites' certificate and reports DELETED. It
+// does nothing for a placement that is not a release.
 func (h *Handlers) holdRelease(ctx context.Context, project string, p Placement) error {
 	if p.Purpose != delegation.PurposeRelease {
 		return nil
@@ -239,8 +248,10 @@ func (h *Handlers) holdRelease(ctx context.Context, project string, p Placement)
 	return h.whenGone(ctx, project, p)
 }
 
-// whenGone reports DELETED once the namespace of a released project's
-// root is gone, and holds the placement as deleted.
+// whenGone deletes the Secret of the sites' certificate and reports DELETED
+// once the namespace of a released project's root is gone, and holds the
+// placement as deleted. A project whose Secret it could not delete is not
+// deleted yet: the holds try again.
 func (h *Handlers) whenGone(ctx context.Context, project string, p Placement) error {
 	_, err := h.Dynamic.Resource(namespaceResource).Get(ctx, project, metav1.GetOptions{})
 	switch {
@@ -249,6 +260,18 @@ func (h *Handlers) whenGone(ctx context.Context, project string, p Placement) er
 		return nil
 	case !apierrors.IsNotFound(err):
 		return fmt.Errorf("read the namespace %s: %w", project, err)
+	}
+	// A claim since p was read makes the project again, with a certificate
+	// of its own.
+	cur, ok, err := h.Store.Get(ctx, project)
+	if err != nil {
+		return err
+	}
+	if !ok || !cur.HoldsRoot() || cur.Generation != p.Generation {
+		return nil
+	}
+	if err := h.deleteSitesSecret(ctx, project); err != nil {
+		return err
 	}
 	deleted := h.now().UTC().Truncate(releaseTimeResolution)
 	var changed *Placement
@@ -266,6 +289,28 @@ func (h *Handlers) whenGone(ctx context.Context, project string, p Placement) er
 	}
 	h.Log.Infof("The namespace of project %s is gone", project)
 	return h.holdRelease(ctx, project, *changed)
+}
+
+// deleteSitesSecret deletes, as the broker itself, the Secret of the
+// certificate of a project's static sites, on a cluster that has them. KRO
+// deletes the Certificate before the root's namespace, so call it only once
+// that namespace or the root is gone: cert-manager makes the Secret of a
+// Certificate that still exists again. One that is gone already counts as
+// deleted. The broker may delete the Secret and not read it.
+func (h *Handlers) deleteSitesSecret(ctx context.Context, project string) error {
+	if h.SitesNamespace == "" {
+		return nil
+	}
+	name := fmt.Sprintf(SitesSecretFormat, project)
+	err := h.Dynamic.Resource(secretResource).Namespace(h.SitesNamespace).Delete(ctx, name, metav1.DeleteOptions{})
+	switch {
+	case err == nil:
+		h.Log.Infof("Deleted the Secret %s/%s, of the certificate of project %s, which is gone", h.SitesNamespace, name, project)
+	case apierrors.IsNotFound(err):
+	default:
+		return fmt.Errorf("delete the Secret %s/%s, of the certificate of project %s, which is gone: %w", h.SitesNamespace, name, project, err)
+	}
+	return nil
 }
 
 // stamp writes the release on the root, as the broker itself, when the

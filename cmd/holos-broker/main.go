@@ -116,6 +116,11 @@ const (
 	connectorReachableEnv = "HOLOS_BROKER_CONNECTOR_CLOUD_REACHABLE"
 	holosAPINamespaceEnv  = "HOLOS_BROKER_HOLOS_API_NAMESPACE"
 
+	// sitesNamespaceEnv is the ingress gateway's namespace, where the broker
+	// deletes the Secret of the certificate of a deleted project's static
+	// sites. It is empty where the cluster has no static sites.
+	sitesNamespaceEnv = "HOLOS_BROKER_SITES_NAMESPACE"
+
 	// pollIntervalEnv sets how often the broker reads its provisioning
 	// Secret and the kube-system namespace, for the tests. It is not
 	// documented.
@@ -357,6 +362,7 @@ func handlers(getenv func(string) string, client kubernetes.Interface, dyn dynam
 		ConstrainedImpersonation: constrained,
 		Dynamic:                  dyn,
 		Namespace:                namespace,
+		SitesNamespace:           getenv(sitesNamespaceEnv),
 		Store:                    &broker.PlacementStore{Client: client, Namespace: namespace, Changed: make(chan struct{}, 1)},
 		Log:                      log.WithField("component", "holos_broker"),
 	}, nil

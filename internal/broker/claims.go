@@ -66,6 +66,10 @@ type Handlers struct {
 	Dynamic dynamic.Interface
 	// Namespace is the broker's namespace, which holds the claim policy.
 	Namespace string
+	// SitesNamespace is the ingress gateway's namespace, where the Secrets
+	// of the certificates of the projects' static sites are. Empty where
+	// the cluster has no static sites.
+	SitesNamespace string
 	// Store holds what the broker holds of each placement.
 	Store *PlacementStore
 	// Reporter sends the reports and answers.
@@ -210,6 +214,11 @@ func (h *Handlers) claim(ctx context.Context, project string, cr *consolev1.Clai
 				return err
 			}
 			return h.reportHeld(ctx, project, p)
+		}
+		// The root is gone, and the broker has not looked since: the new
+		// project does not get the old one's certificate.
+		if err := h.deleteSitesSecret(ctx, project); err != nil {
+			return err
 		}
 	}
 
