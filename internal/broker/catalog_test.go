@@ -19,8 +19,11 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apiextensionsv1 "k8s.io/apiextensions-api/pkg/apis/apiextensions/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
@@ -193,7 +196,9 @@ func TestSetNumbers(t *testing.T) {
 	next(at+1, "another in the same second")
 	now = now.Add(-time.Hour)
 	next(at+2, "the clock went back")
-	now = now.Add(2 * time.Hour)
+	now = now.Add(time.Hour - 24*time.Hour + 2*time.Second)
+	next(now.Unix(), "the number after would be past what the console takes")
+	now = now.Add(48 * time.Hour)
 	next(now.Unix(), "later")
 	if err := os.WriteFile(c.File, []byte("{"), 0o600); err != nil {
 		t.Fatal(err)
@@ -444,4 +449,48 @@ func TestCatalogSendsAgain(t *testing.T) {
 	sub.err = nil
 	sub.mu.Unlock()
 	eventually(t, "three equal sets", func() bool { return len(sub.sets(t)) >= 3 })
+}
+
+// TestCatalogNotSent: while the allowlist denies the set or the uplink is
+// down nothing goes out, and the condition says so at each poll.
+func TestCatalogNotSent(t *testing.T) {
+	for name, tc := range map[string]struct {
+		rule string
+		down bool
+		want string
+	}{
+		"denied":      {rule: "false", want: "publishRule"},
+		"uplink down": {down: true, want: "uplink is down"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			sub, cond := &snapshots{}, &conditions{}
+			down := make(chan bool, 1)
+			down <- tc.down
+			isDown := func() bool { v := <-down; down <- v; return v }
+			c := &Catalog{
+				Discovery: noAPI{}, File: filepath.Join(t.TempDir(), "catalog.json"), Conditions: cond, Log: quietLog(), UplinkDown: isDown,
+				Reporter: &Reporter{Snapshots: sub, Gate: newGate(t, tc.rule), Conditions: cond}, Poll: 20 * time.Millisecond,
+			}
+			go c.Run(t.Context())
+			time.Sleep(300 * time.Millisecond)
+			if l := cond.last(); l.Type != Reported || l.Status != status.False || l.Reason != CapabilitiesNotSent || !strings.Contains(l.Message, tc.want) {
+				t.Errorf("condition %+v", l)
+			}
+			if n := len(sub.sets(t)); n != 0 {
+				t.Errorf("sent %d sets", n)
+			}
+			if tc.down {
+				<-down
+				down <- false
+				eventually(t, "the set once the uplink is back", func() bool { return len(sub.sets(t)) == 1 && cond.last().Reason == NoHolosAPI })
+			}
+		})
+	}
+}
+
+// noAPI is the discovery of a cluster without the Capability kind.
+type noAPI struct{ discovery.DiscoveryInterface }
+
+func (noAPI) ServerResourcesForGroupVersion(string) (*metav1.APIResourceList, error) {
+	return nil, apierrors.NewNotFound(schema.GroupResource{}, "")
 }

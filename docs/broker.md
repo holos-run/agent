@@ -24,13 +24,13 @@ differs from it in three ways:
 
 This release enrolls the broker, replicates to the uplink and reads every
 record of its bucket. It acts on claims, releases and owner changes,
-and reports each placement it holds, the cluster's claim policy and
-[what the cluster offers](#what-the-cluster-offers), as
+and reports each placement it holds and the cluster's claim policy, as
 [Claims, owners and reports](#claims-owners-and-reports) and
 [Releases and the hold](#releases-and-the-hold) say, where the
 cluster's values of them are set; the distribution's package sets them.
 `holos-broker.yaml` sets none, so a broker installed from it alone acts on
-no claim. It takes an [emergency update](#the-emergency-update) of its own
+no claim. It reports [what the cluster offers](#what-the-cluster-offers)
+with or without them. It takes an [emergency update](#the-emergency-update) of its own
 image where the platform grants it the right. Every other record goes to
 the handler of unknown kinds, which says so in the broker's log and in its
 condition `Records`.
@@ -431,9 +431,9 @@ namespace of the Holos API, and in no other, and reports them to the console,
 so that people and their Claude can find them.
 
 **A set.** The broker sends all of them as one set, a `CapabilityReport` for
-each capability on `holos.console.broker.capabilities`: at its start, within
-seconds of a change, and once an hour. Two sets are at least 30 seconds
-apart. The set also changes when the broker starts or stops to manage a
+each capability on `holos.console.broker.capabilities`: at its start, on a change, and once an hour. A change goes out within seconds, or
+30 seconds after the last set. While changes follow each other without a
+quiet minute, the broker waits longer each time, to at most five minutes. The set also changes when the broker starts or stops to manage a
 project that a capability names. The console takes a set once every message
 of it arrived. A set has at most 200 capabilities, the first ones by name.
 
@@ -455,9 +455,10 @@ API. The broker reports that, looks again each minute, and does its other work.
 endpoint of the Holos API, from `HOLOS_BROKER_CONNECTOR_URL`. The console keeps
 the first address, and a Cluster Admin confirms another one.
 
-A set waits in the broker's spool for at most two hours, apart from the reports
-of claims and at a lower priority, so sets that pile up while the uplink is
-down push out no report of a claim.
+The broker sends no set while the uplink is down, and sends one within about a
+minute of its return, so old sets do not wait in line before the reports of
+claims. In the broker's spool a set waits for at most two hours, apart from the
+reports of claims and at a lower priority.
 
 The broker needs get, list and watch on `capabilities.api.holos.run` in the
 namespace of the Holos API. The distribution's package grants them.
@@ -692,7 +693,7 @@ The broker writes its conditions to the ConfigMap `holos-broker-status`, as
 | `True` | `Reported` | The broker sent [what the cluster offers](#what-the-cluster-offers). The message has the number of capabilities. |
 | `True` | `NoHolosAPI` | The cluster does not run the Holos API, and the broker reported that. |
 | `False` | `CapabilitiesUnreadable` | The broker cannot read the capabilities, such as with no right to them. It tries again each minute. |
-| `False` | `CapabilitiesNotSent` | The broker could not send the set, or the allowlist denied a message of it. |
+| `False` | `CapabilitiesNotSent` | The broker could not send the set, the allowlist denied a message of it, or the uplink is down. |
 
 `Enrolled` is `Unknown`, `ClusterIdentityUnknown`, while the broker cannot
 read the namespace `kube-system`. Each message ends with its remedy, in the

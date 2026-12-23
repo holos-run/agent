@@ -264,6 +264,7 @@ func run() error {
 	}
 	catalog.File = filepath.Join(configDir, layout.CatalogFile)
 	catalog.Conditions = conditions
+	catalog.UplinkDown = func() bool { return conditions.Get(status.UplinkConnected).Status == status.False }
 	report := func(ctx context.Context, r *broker.Reporter) {
 		c := *catalog
 		c.Reporter = r

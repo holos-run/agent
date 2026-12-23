@@ -80,8 +80,11 @@ const (
 	// DefaultCatalogSettle is how long the broker waits after a change for
 	// the next one, so that changes made together make one set.
 	DefaultCatalogSettle = 2 * time.Second
-	// DefaultCatalogSpacing is the least time between two sets, so that an
-	// object that changes without end does not fill the uplink.
+	// maxCatalogSettle is the longest it waits, which it does after changes
+	// that follow each other without end.
+	maxCatalogSettle = 5 * time.Minute
+	// DefaultCatalogSpacing is the least time from a set to the one a change
+	// makes.
 	DefaultCatalogSpacing = 30 * time.Second
 )
 
@@ -143,6 +146,9 @@ type Catalog struct {
 	File       string
 	Conditions Conditions
 	Reporter   *Reporter
+	// UplinkDown reports whether the uplink to the console is known to be
+	// down. The Catalog sends nothing then. Nil is never.
+	UplinkDown func() bool
 	Log        *logrus.Entry
 
 	// Interval, Poll, Settle and Spacing are the defaults above if 0.
@@ -154,8 +160,14 @@ type Catalog struct {
 // Run reports until ctx ends.
 func (c *Catalog) Run(ctx context.Context) {
 	var (
-		last []*consolev1.CapabilityReport
-		sent time.Time
+		// last is the newest set the broker sent, or the allowlist denied,
+		// at the time sent. denied is why it was denied.
+		last   []*consolev1.CapabilityReport
+		sent   time.Time
+		denied error
+		// tried is the last time it began to send one.
+		tried time.Time
+		gap   time.Duration
 	)
 	for ctx.Err() == nil {
 		watchCtx, stop := context.WithCancel(ctx)
@@ -166,22 +178,29 @@ func (c *Catalog) Run(ctx context.Context) {
 			c.condition(status.False, CapabilitiesUnreadable, "the broker cannot read what the cluster offers its projects: "+err.Error())
 		case sameSet(set, last) && c.now().Sub(sent) < cmp.Or(c.Interval, DefaultCatalogInterval):
 			// A read that failed since then may have set the condition.
-			c.reported(set)
+			c.outcome(set, denied)
+		case c.UplinkDown != nil && c.UplinkDown():
+			// Machine Room would hold each set for a day and send them all
+			// in order, before the reports of claims that come after them.
+			c.outcome(set, errors.New("the uplink is down: it sends the set once the uplink is back"))
 		default:
+			tried = c.now()
 			err := c.send(set)
-			denied := errors.Is(err, allowlist.ErrDenied) || errors.Is(err, allowlist.ErrRuleInvalid)
-			if err != nil {
-				c.condition(status.False, CapabilitiesNotSent, "the broker did not send what the cluster offers its projects: "+err.Error())
-			} else {
-				c.reported(set)
-			}
+			c.outcome(set, err)
 			// A set the allowlist denied is denied again until it changes,
 			// so it waits for its next turn as one that was sent.
-			if err == nil || denied {
-				last, sent = set, c.now()
+			if err == nil || errors.Is(err, allowlist.ErrDenied) || errors.Is(err, allowlist.ErrRuleInvalid) {
+				last, sent, denied = set, tried, err
 			}
 		}
-		c.wait(ctx, w, sent)
+		// Changes that follow each other within a poll make the broker wait
+		// longer each time, so that a cluster that changes without end does
+		// not fill the uplink or load the API server.
+		if c.wait(ctx, w, tried, max(gap, cmp.Or(c.Settle, DefaultCatalogSettle))) {
+			gap = min(2*max(gap, cmp.Or(c.Settle, DefaultCatalogSettle)), maxCatalogSettle)
+		} else {
+			gap = 0
+		}
 		stop()
 		if w != nil {
 			w.Stop()
@@ -190,8 +209,9 @@ func (c *Catalog) Run(ctx context.Context) {
 }
 
 // wait returns when it is time to read again: after DefaultCatalogPoll, or
-// once a change settled and the last set is DefaultCatalogSpacing old.
-func (c *Catalog) wait(ctx context.Context, w watch.Interface, sent time.Time) {
+// after a change, once it settled and the last set is DefaultCatalogSpacing
+// old. It reports whether there was a change.
+func (c *Catalog) wait(ctx context.Context, w watch.Interface, tried time.Time, settle time.Duration) bool {
 	var events <-chan watch.Event
 	if w != nil {
 		events = w.ResultChan()
@@ -204,19 +224,19 @@ func (c *Catalog) wait(ctx context.Context, w watch.Interface, sent time.Time) {
 	defer poll.Stop()
 	select {
 	case <-ctx.Done():
-		return
+		return false
 	case <-poll.C:
-		return
+		return false
 	case <-events:
 	case <-placements:
 	}
-	settle := max(cmp.Or(c.Settle, DefaultCatalogSettle), sent.Add(cmp.Or(c.Spacing, DefaultCatalogSpacing)).Sub(c.now()))
-	t := time.NewTimer(settle)
+	t := time.NewTimer(max(settle, tried.Add(cmp.Or(c.Spacing, DefaultCatalogSpacing)).Sub(c.now())))
 	defer t.Stop()
 	select {
 	case <-ctx.Done():
 	case <-t.C:
 	}
+	return true
 }
 
 // read returns the set as the cluster has it now, with no number and no
@@ -413,9 +433,10 @@ type catalogFile struct {
 
 // nextNumber returns the number of the next set and keeps it before a
 // message carries it. It is the time in seconds since the epoch, or one more
-// than the last number where that is higher, so it always grows, also when
-// the clock goes back or the file is lost. A last number the console refuses,
-// which a clock that was far ahead made, does not count.
+// than the last number where that is higher, so it grows also when the
+// clock goes back by less than a day, or the file is lost. A last number a day
+// or more ahead does not count: a clock that was far ahead made it, and the
+// console refuses the number after it.
 func (c *Catalog) nextNumber() (int64, error) {
 	var f catalogFile
 	b, err := os.ReadFile(c.File)
@@ -428,8 +449,10 @@ func (c *Catalog) nextNumber() (int64, error) {
 	}
 	now := c.now()
 	n := now.Unix()
-	if f.SetNumber <= now.Add(maxSetAhead).Unix() {
+	if f.SetNumber < now.Add(maxSetAhead).Unix() {
 		n = max(n, f.SetNumber+1)
+	} else {
+		c.Log.Warnf("The last set of capabilities had the number %d, a day or more ahead of this clock: numbering by the clock again. If the clock is wrong now, the console ignores the sets until it is right", f.SetNumber)
 	}
 	if b, err = json.Marshal(catalogFile{SetNumber: n}); err != nil {
 		return 0, err
@@ -445,8 +468,12 @@ func sameSet(a, b []*consolev1.CapabilityReport) bool {
 	return slices.EqualFunc(a, b, func(x, y *consolev1.CapabilityReport) bool { return proto.Equal(x, y) })
 }
 
-// reported sets the condition of a set that is sent.
-func (c *Catalog) reported(set []*consolev1.CapabilityReport) {
+// outcome sets the condition of a set that is sent, or that err kept back.
+func (c *Catalog) outcome(set []*consolev1.CapabilityReport, err error) {
+	if err != nil {
+		c.condition(status.False, CapabilitiesNotSent, "the broker did not send what the cluster offers its projects: "+err.Error())
+		return
+	}
 	if len(set) == 1 && set[0].GetCatalog() == consolev1.CapabilityReport_CATALOG_NO_HOLOS_API {
 		c.condition(status.True, NoHolosAPI, "the cluster does not serve the Holos API's kind Capability, and the broker reported that it has no catalog")
 		return

@@ -33,8 +33,9 @@ const (
 
 // The submissions of a set of capabilities wait at most SnapshotTTL, since a
 // newer set replaces it, at the priority snapshotPriority. Machine Room's
-// spool holds a number of messages for each priority, so sets that pile up
-// while the uplink is down take no room from the reports of claims.
+// spool holds a number of messages for each priority, so they take no room
+// there from the reports of claims. Past the spool they wait with those in
+// one stream, so the Catalog submits no set while the uplink is down.
 const (
 	SnapshotTTL      = 2 * time.Hour
 	snapshotPriority = 3
@@ -50,10 +51,11 @@ type Submitter interface {
 // Machine Room submissions in protobuf JSON. The console takes the cluster
 // from the subject the hub delivers them on, never from the payload.
 //
-// Each submission's ID but a set's of capabilities, the Nats-Msg-Id the streams remove duplicates by,
-// is made from what the report says, not when: a handler that acts on a
-// replayed record and reports the same outcome again sends a duplicate
-// the streams drop.
+// Each submission's ID, the Nats-Msg-Id the streams remove duplicates by, is
+// made from what the report says, not when: a handler that acts on a
+// replayed record and reports the same outcome again sends a duplicate the
+// streams drop. A set of capabilities is the exception: its IDs come from the
+// number of the set, so that an equal set an hour later is not dropped.
 //
 // Everything passes the outbound allowlist first. A message it denies is
 // not an error of the Reporter's methods: the broker has done what the
