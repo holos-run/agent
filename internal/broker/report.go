@@ -31,6 +31,15 @@ const (
 	submissionPriority = 2
 )
 
+// The submissions of a set of capabilities wait at most SnapshotTTL, since a
+// newer set replaces it, at the priority snapshotPriority. Machine Room's
+// spool holds a number of messages for each priority, so sets that pile up
+// while the uplink is down take no room from the reports of claims.
+const (
+	SnapshotTTL      = 2 * time.Hour
+	snapshotPriority = 3
+)
+
 // Submitter hands a message to Machine Room's submission spool.
 // submit.Spool is one.
 type Submitter interface {
@@ -41,7 +50,7 @@ type Submitter interface {
 // Machine Room submissions in protobuf JSON. The console takes the cluster
 // from the subject the hub delivers them on, never from the payload.
 //
-// Each submission's ID, the Nats-Msg-Id the streams remove duplicates by,
+// Each submission's ID but a set's of capabilities, the Nats-Msg-Id the streams remove duplicates by,
 // is made from what the report says, not when: a handler that acts on a
 // replayed record and reports the same outcome again sends a duplicate
 // the streams drop.
@@ -53,6 +62,8 @@ type Submitter interface {
 // work, such as the end of a hold. The condition Publishing says so.
 type Reporter struct {
 	Submitter Submitter
+	// Snapshots submits the sets of capabilities.
+	Snapshots Submitter
 	// Gate submits the messages the outbound allowlist allows. Nil denies
 	// every message.
 	Gate *allowlist.Gate
@@ -118,15 +129,51 @@ func (r *Reporter) ReportClaimPolicy(p *consolev1.ClaimPolicy) error {
 	return r.submit(delegation.ClaimPolicySubject, "claimpolicy/"+hex.EncodeToString(sum[:]), p)
 }
 
-func (r *Reporter) submit(subject, id string, m proto.Message) error {
-	err := r.Gate.Publish(r.Submitter, subject, id, m)
-	if !errors.Is(err, allowlist.ErrDenied) && !errors.Is(err, allowlist.ErrRuleInvalid) {
-		return err
+// ReportCapabilities sends the messages of one set of what the cluster
+// offers on delegation.CapabilitiesSubject. Each has the set's number, and its
+// ID is made from the number and not from what it says: of two equal sets
+// with another between them, the streams would drop the last one as a
+// duplicate.
+//
+// The console takes a set only when it is whole, so when the outbound
+// allowlist denies one message none is sent. Unlike the other methods it
+// then returns the allowlist's error.
+func (r *Reporter) ReportCapabilities(set []*consolev1.CapabilityReport) error {
+	for _, m := range set {
+		if err := r.Gate.Check(delegation.CapabilitiesSubject, m); err != nil {
+			// Publish denies it again, logs why and counts it.
+			set = []*consolev1.CapabilityReport{m}
+			break
+		}
 	}
-	if r.Conditions != nil {
-		r.Conditions.Set(deniedCondition(err))
+	for _, m := range set {
+		id := "capabilities/" + strconv.FormatInt(m.GetSetNumber(), 10)
+		if m.GetCapability() != nil {
+			id += "/" + m.GetCapability().GetCapabilityId()
+		}
+		if err := r.publish(r.Snapshots, delegation.CapabilitiesSubject, id, m); err != nil {
+			return err
+		}
 	}
 	return nil
+}
+
+func (r *Reporter) submit(subject, id string, m proto.Message) error {
+	err := r.publish(r.Submitter, subject, id, m)
+	if errors.Is(err, allowlist.ErrDenied) || errors.Is(err, allowlist.ErrRuleInvalid) {
+		return nil
+	}
+	return err
+}
+
+// publish submits the message with s, and sets Publishing when the outbound
+// allowlist denies it.
+func (r *Reporter) publish(s Submitter, subject, id string, m proto.Message) error {
+	err := r.Gate.Publish(s, subject, id, m)
+	if r.Conditions != nil && (errors.Is(err, allowlist.ErrDenied) || errors.Is(err, allowlist.ErrRuleInvalid)) {
+		r.Conditions.Set(deniedCondition(err))
+	}
+	return err
 }
 
 // deniedCondition is Publishing after err, an error of the outbound

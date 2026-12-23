@@ -77,6 +77,9 @@ type PlacementStore struct {
 	// keeps the placements in memory alone, as the tests do.
 	Client    kubernetes.Interface
 	Namespace string
+	// Changed, if not nil, gets a value when a placement changes. It holds one
+	// value, so a reader that is late sees one change for many.
+	Changed chan struct{}
 
 	mu     sync.Mutex
 	loaded bool
@@ -200,5 +203,9 @@ func (s *PlacementStore) write(ctx context.Context, next map[string]Placement) e
 		}
 	}
 	s.byID = next
+	select {
+	case s.Changed <- struct{}{}:
+	default:
+	}
 	return nil
 }

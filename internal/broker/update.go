@@ -565,23 +565,28 @@ func readUpdateFile(name string) (updateFile, error) {
 	return f, nil
 }
 
-// write writes the file whole, by renaming a temporary one.
+// write writes the file.
 func (u *Updater) write(f updateFile) error {
 	b, err := json.MarshalIndent(f, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(u.File), "."+filepath.Base(u.File)+".*")
+	return writeFile(u.File, append(b, '\n'))
+}
+
+// writeFile writes the file whole, by renaming a temporary one.
+func writeFile(name string, b []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(name), "."+filepath.Base(name)+".*")
 	if err != nil {
 		return err
 	}
 	defer func() { _ = os.Remove(tmp.Name()) }()
-	if _, err := tmp.Write(append(b, '\n')); err != nil {
+	if _, err := tmp.Write(b); err != nil {
 		_ = tmp.Close()
 		return err
 	}
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp.Name(), u.File)
+	return os.Rename(tmp.Name(), name)
 }

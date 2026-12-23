@@ -37,6 +37,9 @@ const (
 	// UpdateFile is what a broker keeps of the emergency update it runs, and
 	// of the last one it read.
 	UpdateFile = "emergency-update.json"
+	// CatalogFile is what a broker keeps of the capabilities it reported: the
+	// number of the last set.
+	CatalogFile = "catalog.json"
 	// StateFile is the agent's own record of enrollment.
 	StateFile = "enrollment.json"
 	// RenewalFile is the renewal token the console wrote for the site, which
