@@ -104,6 +104,7 @@ func (p *provider) loop(fw inter.Framework, conn inter.AgentConnector, log *logr
 	reporter := &Reporter{
 		Submitter:  &submit.Spool{Spool: spool, TTL: SubmissionTTL, Priority: submissionPriority},
 		Snapshots:  &submit.Spool{Spool: spool, TTL: SnapshotTTL, Priority: snapshotPriority},
+		Objects:    &submit.Spool{Spool: spool, TTL: ObjectsTTL, Priority: objectsPriority},
 		Gate:       p.opts.Gate,
 		Conditions: p.opts.Conditions,
 	}

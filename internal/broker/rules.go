@@ -25,7 +25,8 @@ import (
 // sentences of words.go, so none can carry text of the cluster. The two
 // exceptions are what the platform team wrote to describe a capability and a
 // project claimed in git, which CapabilityRule and GitProjectsRule hold to
-// their lengths.
+// their lengths, and the fields of the objects of a project that the platform
+// team named, which ProjectObjectsRule holds to theirs.
 // docs/broker.md quotes them, and TestDocQuotesTheRules keeps the two the
 // same.
 var (
@@ -172,6 +173,44 @@ message.projects.all(p,
 // largest report, of MaxGitProjectsBytes.
 const gitProjectsCost = 20_000_000
 
+// ProjectObjectsRule allows a ProjectObjectsReport. Its values are the fields
+// of a project's objects that the platform team named in the lists and forms
+// of a capability. A rule cannot know those names, so it holds each value to
+// its length and each path to its form: the broker reads no other field, which
+// TestObjectsAgainstAPIServer proves.
+const ProjectObjectsRule = `subject == "holos.console.broker.objects" &&
+fields.all(f, f in [
+  "report_number", "project_id", "source", "report_time",
+  "lists", "lists.capability_id", "lists.group", "lists.resource",
+  "lists.unreadable", "lists.object_count",
+  "lists.objects", "lists.objects.object_id", "lists.objects.fields",
+  "lists.objects.fields.path", "lists.objects.fields.string_value",
+  "lists.objects.fields.integer_value", "lists.objects.fields.bool_value",
+  "lists.objects.fields.list_value",
+  "lists.objects.fields.list_value.entries",
+  "lists.objects.fields.entry_count", "lists.objects.fields.truncated"
+]) &&
+message.project_id.matches("^[a-z0-9-]{1,63}$") &&
+message.lists.all(l,
+  l.capability_id.matches("^[a-z0-9-]{1,63}$") &&
+  l.group.matches("^[a-z0-9.-]{1,253}$") &&
+  l.resource.matches("^[a-z0-9-]{1,63}$") &&
+  l.objects.size() <= 500 &&
+  l.objects.all(o,
+    o.object_id.matches("^[a-z0-9.-]{1,253}$") &&
+    o.fields.all(f,
+      f.path.matches("^(metadata|spec|status)[.][A-Za-z0-9._-]{1,246}$") &&
+      f.string_value.size() <= 1024 &&
+      f.list_value.entries.size() <= 200 &&
+      f.list_value.entries.all(e, e.size() <= 1024)
+    )
+  )
+)`
+
+// projectObjectsCost is the most that ProjectObjectsRule may cost: enough for
+// the largest report, of catalog.MaxReportBytes.
+const projectObjectsCost = 20_000_000
+
 // quoteWords returns the sentences as the entries of a CEL list, the empty
 // one first, one on each line.
 func quoteWords(words []string) string {
@@ -186,13 +225,14 @@ func quoteWords(words []string) string {
 func Publisher() allowlist.Publisher {
 	return allowlist.Publisher{
 		Name:     "holos_broker",
-		Messages: []proto.Message{&consolev1.PlacementReport{}, &delegationv1.Answer{}, &consolev1.ClaimPolicy{}, &consolev1.CapabilityReport{}, &consolev1.GitProjectsReport{}},
+		Messages: []proto.Message{&consolev1.PlacementReport{}, &delegationv1.Answer{}, &consolev1.ClaimPolicy{}, &consolev1.CapabilityReport{}, &consolev1.GitProjectsReport{}, &consolev1.ProjectObjectsReport{}},
 		Rules: []allowlist.Rule{
 			{Name: "placement-report", Expression: PlacementRule},
 			{Name: "answer", Expression: AnswerRule},
 			{Name: "claim-policy", Expression: ClaimPolicyRule},
 			{Name: "capability-report", Expression: CapabilityRule, CostLimit: capabilityCost},
 			{Name: "git-projects-report", Expression: GitProjectsRule, CostLimit: gitProjectsCost},
+			{Name: "project-objects-report", Expression: ProjectObjectsRule, CostLimit: projectObjectsCost},
 		},
 	}
 }
@@ -294,6 +334,27 @@ func Samples() []Sample {
 				Owners:      []string{"ann@example.com"},
 				Editors:     []string{"bob@example.com"},
 				Viewers:     []string{"eve@example.com"},
+			}},
+			ReportTime: at,
+		}},
+		{delegation.ProjectObjectsSubject, &consolev1.ProjectObjectsReport{
+			ReportNumber: at.GetSeconds(),
+			ProjectId:    "my-project",
+			Source:       consolev1.ProjectObjectsReport_SOURCE_CONSOLE,
+			Lists: []*consolev1.ProjectObjectsReport_ReportedList{{
+				CapabilityId: "static-sites", Group: "api.example.com", Resource: "sites", ObjectCount: 1,
+				Objects: []*consolev1.ProjectObjectsReport_ReportedObject{{
+					ObjectId: "handbook",
+					Fields: []*consolev1.ProjectObject_Field{
+						{Path: "spec.replicas", Value: &consolev1.ProjectObject_Field_IntegerValue{IntegerValue: 2}},
+						{Path: "spec.viewers", Value: &consolev1.ProjectObject_Field_ListValue{ListValue: &consolev1.ProjectObject_TextList{Entries: []string{"ann@example.com"}}}},
+						{Path: "status.files", Value: &consolev1.ProjectObject_Field_EntryCount{EntryCount: 12}},
+						{Path: "status.public", Value: &consolev1.ProjectObject_Field_BoolValue{BoolValue: true}},
+						{Path: "status.uri", Value: &consolev1.ProjectObject_Field_StringValue{StringValue: "https://handbook.sites.example.com/"}, Truncated: true},
+					},
+				}},
+			}, {
+				CapabilityId: "database", Group: "api.example.com", Resource: "databases", Unreadable: true,
 			}},
 			ReportTime: at,
 		}},

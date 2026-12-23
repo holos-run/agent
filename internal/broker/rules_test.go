@@ -66,7 +66,7 @@ func TestRules(t *testing.T) {
 		return m
 	}
 	gitProjects := func(change func(*consolev1.GitProjectsReport)) proto.Message {
-		m := proto.Clone(samples[len(samples)-1].Message).(*consolev1.GitProjectsReport)
+		m := proto.Clone(samples[4].Message).(*consolev1.GitProjectsReport)
 		change(m)
 		return m
 	}

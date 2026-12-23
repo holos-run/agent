@@ -146,12 +146,13 @@ has the rules they pass.
 ## What the broker sends
 
 Everything the broker's own code sends to the console over the uplink passes
-an allowlist first, which denies what no rule allows. There are five
+an allowlist first, which denies what no rule allows. There are six
 messages and one rule for each, a [CEL](https://cel.dev) expression, which is
 compiled into the image, so the image's signature is the rule's too.
 
-No rule has room for text of the cluster but two: what your platform team
-wrote in git to describe a capability, and a project claimed in git. A name, an ID, an address or a
+No rule has room for text of the cluster but three: what your platform team
+wrote in git to describe a capability, a project claimed in git, and what a
+project made, in the fields that your platform team named. A name, an ID, an address or a
 domain has a fixed form, and `message`, the one field with words, holds one
 of the sentences the rule lists, or nothing. What an admission policy, KRO or
 the API server says goes to the broker's log, and what KRO says is in the
@@ -342,6 +343,43 @@ message.projects.all(p,
 )
 ```
 
+**What a project made**, one message for each project. The values are those of
+the fields that the lists and the forms of a capability name. The rule cannot
+know those names, so it holds each value to its length. That the broker reads no
+other field is in its code, and a test against a real API server holds it to
+that: see [What the projects made](#what-the-projects-made).
+
+```
+subject == "holos.console.broker.objects" &&
+fields.all(f, f in [
+  "report_number", "project_id", "source", "report_time",
+  "lists", "lists.capability_id", "lists.group", "lists.resource",
+  "lists.unreadable", "lists.object_count",
+  "lists.objects", "lists.objects.object_id", "lists.objects.fields",
+  "lists.objects.fields.path", "lists.objects.fields.string_value",
+  "lists.objects.fields.integer_value", "lists.objects.fields.bool_value",
+  "lists.objects.fields.list_value",
+  "lists.objects.fields.list_value.entries",
+  "lists.objects.fields.entry_count", "lists.objects.fields.truncated"
+]) &&
+message.project_id.matches("^[a-z0-9-]{1,63}$") &&
+message.lists.all(l,
+  l.capability_id.matches("^[a-z0-9-]{1,63}$") &&
+  l.group.matches("^[a-z0-9.-]{1,253}$") &&
+  l.resource.matches("^[a-z0-9-]{1,63}$") &&
+  l.objects.size() <= 500 &&
+  l.objects.all(o,
+    o.object_id.matches("^[a-z0-9.-]{1,253}$") &&
+    o.fields.all(f,
+      f.path.matches("^(metadata|spec|status)[.][A-Za-z0-9._-]{1,246}$") &&
+      f.string_value.size() <= 1024 &&
+      f.list_value.entries.size() <= 200 &&
+      f.list_value.entries.all(e, e.size() <= 1024)
+    )
+  )
+)
+```
+
 ### A rule of your own
 
 `HOLOS_BROKER_PUBLISH_RULE` is the platform's `publishRule`; the
@@ -352,7 +390,7 @@ expression that evaluates to a bool, over the same three variables:
 
 | Variable | Type | Meaning |
 |---|---|---|
-| `subject` | string | Which message it is: `holos.console.broker.placement`, `holos.console.delegation.answer`, `holos.console.broker.claimpolicy`, `holos.console.broker.capabilities` or `holos.console.broker.gitprojects`. |
+| `subject` | string | Which message it is: `holos.console.broker.placement`, `holos.console.delegation.answer`, `holos.console.broker.claimpolicy`, `holos.console.broker.capabilities`, `holos.console.broker.gitprojects` or `holos.console.broker.objects`. |
 | `message` | the message | Its fields have their protobuf names, such as `message.placement`. A field the message's type does not have is an error, which denies the message, so test `subject` first. |
 | `fields` | list of strings | The paths of the fields the message sets, such as `object.kind`. |
 
@@ -545,8 +583,8 @@ that it reports as claimed in git. Of the others it reports the number.
 **The lists and the forms.** A `Capability` can say how the console shows what
 a project made with it, in `spec.lists`, and how a person makes or changes such
 an object, in `spec.forms`. The broker reports both as they are in git: labels,
-help texts, and the names of kinds and fields. It reads no object for this, so
-no value of one leaves the cluster. It leaves out one that breaks a rule of the
+help texts, and the names of kinds and fields. What the lists show
+is [a report of its own](#what-the-projects-made). It leaves out one that breaks a rule of the
 contract, and says so in its log. When the lists and the forms of a capability
 are more than 64 KiB together, it reports neither, and its condition
 `CapabilitiesReported` names the capability.
@@ -602,6 +640,46 @@ change of the file, and once an hour. It has a number, made as that of a set of
 capabilities and kept in `git-projects.json`. A report has at most 2000
 projects and 512 KiB. The broker sends no part of a larger one, and none while
 the uplink is down, and `GitProjectsReported` says so.
+
+## What the projects made
+
+A capability's `spec.lists` says how the console shows what a project made with
+it. The broker reports those objects, so that the members of a project see them
+in the console. No one else does: not an owner of the organization who is no
+member, and not Holos.
+
+**What leaves the cluster.** Of each object of a listed kind in a project's
+namespace: its name, and the fields that a column of the list or a form that
+changes the kind names. For static sites that is the address, who published it
+and when, and the email addresses it is shared with. Of a field that only a
+column of the format `Count` names, the number of its entries leaves, and no
+entry. The broker drops everything else as it reads an object, before it keeps
+it. A field that holds an object is not reported.
+
+**The projects** are the ones the broker manages, until their release, and the
+ones that it reports as claimed in git. A platform team that withholds those
+withholds what they made too.
+
+**A report.** The broker sends one `ProjectObjectsReport` for each project on
+`holos.console.broker.objects`, with all of the project's lists: at its start,
+within seconds of a change, and once an hour. A project that changes without end
+gets ten reports at once, and then one each 30 seconds. All reports together
+are at most 128 KiB each second, after a first 512 KiB. The broker sends none
+while the uplink is down.
+
+**Its limits.** A list has at most 500 objects, a report 256 KiB, a text 1024
+characters and a field 200 entries. The broker leaves out the objects that were
+made first, and reports how many there are.
+
+**Its number** is made as that of a set of capabilities, for each project. The
+broker keeps the highest in `project-objects.json`.
+
+**The rights.** The broker needs get, list and watch on each kind that a list
+names. `holos-broker.yaml` grants none. In the distribution the package of the
+capability brings a ClusterRole for its own kinds, which the broker's role takes
+in by its label. Without the right the broker reports the kind as not readable,
+says so in `ProjectObjectsReported`, and tries again each minute. A kind whose
+objects are in no namespace is not readable either.
 
 ## Adopting a namespace made by hand
 
@@ -800,8 +878,8 @@ procedure, with who may sign.
 The broker writes its conditions to the ConfigMap `holos-broker-status`, as
 `status.json`, as the project agent writes its own. They are `Enrolled`,
 `UplinkConnected` and `IdentityValid`, with the agent's reasons, `Records`,
-`ImagePinned`, `Publishing`, `CapabilitiesReported` and
-`GitProjectsReported`. `Records` is:
+`ImagePinned`, `Publishing`, `CapabilitiesReported`, `GitProjectsReported` and
+`ProjectObjectsReported`. `Records` is:
 
 | Status | Reason | Meaning |
 |---|---|---|
@@ -851,6 +929,16 @@ The broker writes its conditions to the ConfigMap `holos-broker-status`, as
 | `True` | `NotGiven` | `HOLOS_BROKER_GIT_PROJECTS_FILE` is empty, so the broker reports none. |
 | `False` | `GitProjectsUnreadable` | The broker cannot read the file, or it holds something else. It tries again each minute. |
 | `False` | `GitProjectsNotSent` | The broker could not send the report, it is too large, the allowlist denied it, or the uplink is down. |
+
+`ProjectObjectsReported` is:
+
+| Status | Reason | Meaning |
+|---|---|---|
+| `Unknown` | `Starting` | The broker has not read the capabilities yet. |
+| `Unknown` | `Waiting` | It has not sent the first report of each project yet. |
+| `True` | `Reported` | The broker sent [what each project made](#what-the-projects-made). |
+| `False` | `ObjectsUnreadable` | The broker cannot read a kind that a list names, and reported that. The message names the kinds. |
+| `False` | `ObjectsNotSent` | The broker could not send a report, the allowlist denied it, or the uplink is down. |
 
 `Enrolled` is `Unknown`, `ClusterIdentityUnknown`, while the broker cannot
 read the namespace `kube-system`. Each message ends with its remedy, in the

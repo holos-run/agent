@@ -482,6 +482,7 @@ equals "Reporting, which the broker does not have" "$(broker_condition Reporting
 equals "Publishing with no message denied" "$(broker_condition Publishing)" "True Allowed"
 equals "CapabilitiesReported before the broker enrolls" "$(broker_condition CapabilitiesReported)" "Unknown Starting"
 equals "GitProjectsReported before the broker enrolls" "$(broker_condition GitProjectsReported)" "Unknown Starting"
+equals "ProjectObjectsReported before the broker enrolls" "$(broker_condition ProjectObjectsReported)" "Unknown Starting"
 grep -q 'broker token' <<<"$(kubectl -n "$bns" get configmap holos-broker-status -o jsonpath='{.data.status\.json}')" ||
   fail "the broker's remedy does not name a broker token"
 equals "the owners of the broker's status" \
