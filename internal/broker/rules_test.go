@@ -65,6 +65,11 @@ func TestRules(t *testing.T) {
 		change(m)
 		return m
 	}
+	gitProjects := func(change func(*consolev1.GitProjectsReport)) proto.Message {
+		m := proto.Clone(samples[len(samples)-1].Message).(*consolev1.GitProjectsReport)
+		change(m)
+		return m
+	}
 	for _, w := range append([]string{""}, placementWords...) {
 		if err := g.Check(delegation.PlacementReportSubject, placement(func(m *consolev1.PlacementReport) { m.Message = w })); err != nil {
 			t.Errorf("a report that says %q: %v", w, err)
@@ -105,6 +110,13 @@ func TestRules(t *testing.T) {
 		{"text in a domain", delegation.ClaimPolicySubject, policy(func(m *consolev1.ClaimPolicy) { m.AllowedDomains = []string{"a b"} }), false},
 		{"text in an address", delegation.ClaimPolicySubject, policy(func(m *consolev1.ClaimPolicy) { m.AllowedEmails = []string{"a b@example.com"} }), false},
 		{"a policy with a name", delegation.ClaimPolicySubject, policy(func(m *consolev1.ClaimPolicy) { m.Name = "x" }), false},
+		{"projects withheld", delegation.GitProjectsSubject, &consolev1.GitProjectsReport{Withheld: true}, true},
+		{"projects in a report that withholds them", delegation.GitProjectsSubject, gitProjects(func(m *consolev1.GitProjectsReport) { m.Withheld = true }), false},
+		{"text in a project's ID", delegation.GitProjectsSubject, gitProjects(func(m *consolev1.GitProjectsReport) { m.Projects[0].ProjectId = "a b" }), false},
+		{"a long description of a project", delegation.GitProjectsSubject, gitProjects(func(m *consolev1.GitProjectsReport) { m.Projects[0].Description = strings.Repeat("a", 501) }), false},
+		{"text among the owners", delegation.GitProjectsSubject, gitProjects(func(m *consolev1.GitProjectsReport) { m.Projects[0].Owners = []string{"a b@example.com"} }), false},
+		{"text among the editors", delegation.GitProjectsSubject, gitProjects(func(m *consolev1.GitProjectsReport) { m.Projects[0].Editors = []string{"bob"} }), false},
+		{"text among the viewers", delegation.GitProjectsSubject, gitProjects(func(m *consolev1.GitProjectsReport) { m.Projects[0].Viewers = []string{"a@b@c"} }), false},
 		{"a message of another type", delegation.AnswerSubject, &consolev1.Placement{}, false},
 	} {
 		err := g.Check(tc.subject, tc.m)
@@ -136,7 +148,9 @@ func TestRulesNameEveryField(t *testing.T) {
 				if !strings.Contains(rules[i].Expression, `"`+path+`"`) {
 					t.Errorf("the rule %s does not name %s", rules[i].Name, path)
 				}
-				if !m.Has(fd) {
+				// A report that withholds the projects has none, so one sample
+				// cannot set both.
+				if !m.Has(fd) && path != "withheld" {
 					t.Errorf("the sample of %s does not set %s", s.Subject, path)
 				}
 				if fd.Kind() == protoreflect.StringKind && !strings.Contains(rules[i].Expression, "message."+path+".") && !strings.Contains(rules[i].Expression, "message."+path+" in [") {

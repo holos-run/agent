@@ -425,40 +425,46 @@ func (c *Catalog) send(set []*consolev1.CapabilityReport) error {
 	return c.Reporter.ReportCapabilities(messages)
 }
 
-// catalogFile is what the broker keeps of the sets it sent.
+// catalogFile is what the broker keeps of the sets it sent, and in a file of
+// its own, of the reports of the projects claimed in git.
 type catalogFile struct {
 	// SetNumber is the number of the last set.
 	SetNumber int64 `json:"setNumber"`
 }
 
 // nextNumber returns the number of the next set and keeps it before a
-// message carries it. It is the time in seconds since the epoch, or one more
+// message carries it.
+func (c *Catalog) nextNumber() (int64, error) {
+	return nextNumber(c.File, "capabilities", c.now(), c.Log)
+}
+
+// nextNumber returns the number of the next report of what, and keeps it in
+// file. It is the time in seconds since the epoch, or one more
 // than the last number where that is higher, so it grows also when the
 // clock goes back by less than a day, or the file is lost. A last number a day
 // or more ahead does not count: a clock that was far ahead made it, and the
 // console refuses the number after it.
-func (c *Catalog) nextNumber() (int64, error) {
+func nextNumber(file, what string, now time.Time, log *logrus.Entry) (int64, error) {
 	var f catalogFile
-	b, err := os.ReadFile(c.File)
+	b, err := os.ReadFile(file)
 	if err == nil {
 		err = json.Unmarshal(b, &f)
 	}
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		c.Log.Warnf("Numbering the capabilities by the clock alone: read %s: %v", c.File, err)
+		log.Warnf("Numbering the %s by the clock alone: read %s: %v", what, file, err)
 		f = catalogFile{}
 	}
-	now := c.now()
 	n := now.Unix()
 	if f.SetNumber < now.Add(maxSetAhead).Unix() {
 		n = max(n, f.SetNumber+1)
 	} else {
-		c.Log.Warnf("The last set of capabilities had the number %d, a day or more ahead of this clock: numbering by the clock again. If the clock is wrong now, the console ignores the sets until it is right", f.SetNumber)
+		log.Warnf("The last report of the %s had the number %d, a day or more ahead of this clock: numbering by the clock again. If the clock is wrong now, the console ignores the reports until it is right", what, f.SetNumber)
 	}
 	if b, err = json.Marshal(catalogFile{SetNumber: n}); err != nil {
 		return 0, err
 	}
-	if err := writeFile(c.File, append(b, '\n')); err != nil {
-		return 0, fmt.Errorf("keep the number of the set: %w", err)
+	if err := writeFile(file, append(b, '\n')); err != nil {
+		return 0, fmt.Errorf("keep the number of the report: %w", err)
 	}
 	return n, nil
 }

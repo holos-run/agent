@@ -31,11 +31,11 @@ const (
 	submissionPriority = 2
 )
 
-// The submissions of a set of capabilities wait at most SnapshotTTL, since a
-// newer set replaces it, at the priority snapshotPriority. Machine Room's
+// The submissions of a set of capabilities, and of the projects claimed in
+// git, wait at most SnapshotTTL, since a newer one replaces it, at the priority snapshotPriority. Machine Room's
 // spool holds a number of messages for each priority, so they take no room
 // there from the reports of claims. Past the spool they wait with those in
-// one stream, so the Catalog submits no set while the uplink is down.
+// one stream, so neither is submitted while the uplink is down.
 const (
 	SnapshotTTL      = 2 * time.Hour
 	snapshotPriority = 3
@@ -54,8 +54,9 @@ type Submitter interface {
 // Each submission's ID, the Nats-Msg-Id the streams remove duplicates by, is
 // made from what the report says, not when: a handler that acts on a
 // replayed record and reports the same outcome again sends a duplicate the
-// streams drop. A set of capabilities is the exception: its IDs come from the
-// number of the set, so that an equal set an hour later is not dropped.
+// streams drop. A set of capabilities and a report of the projects claimed in
+// git are the exceptions: their IDs come from their number, so that an equal
+// one an hour later is not dropped.
 //
 // Everything passes the outbound allowlist first. A message it denies is
 // not an error of the Reporter's methods: the broker has done what the
@@ -64,7 +65,8 @@ type Submitter interface {
 // work, such as the end of a hold. The condition Publishing says so.
 type Reporter struct {
 	Submitter Submitter
-	// Snapshots submits the sets of capabilities.
+	// Snapshots submits the sets of capabilities and the projects claimed in
+	// git.
 	Snapshots Submitter
 	// Gate submits the messages the outbound allowlist allows. Nil denies
 	// every message.
@@ -158,6 +160,13 @@ func (r *Reporter) ReportCapabilities(set []*consolev1.CapabilityReport) error {
 		}
 	}
 	return nil
+}
+
+// ReportGitProjects sends the projects claimed in git on
+// delegation.GitProjectsSubject. Its ID is made from its number, as that of a
+// set of capabilities, and it returns the allowlist's error too.
+func (r *Reporter) ReportGitProjects(m *consolev1.GitProjectsReport) error {
+	return r.publish(r.Snapshots, delegation.GitProjectsSubject, "gitprojects/"+strconv.FormatInt(m.GetReportNumber(), 10), m)
 }
 
 func (r *Reporter) submit(subject, id string, m proto.Message) error {
