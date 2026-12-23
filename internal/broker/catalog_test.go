@@ -28,6 +28,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
+	"github.com/holos-run/api/catalog"
 	"github.com/holos-run/api/delegation"
 	consolev1 "github.com/holos-run/api/gen/holos/console/v1"
 
@@ -163,6 +164,93 @@ func TestReportedCapability(t *testing.T) {
 	}
 }
 
+// TestCapabilityViews: the lists and the forms as the contract has them, and
+// what the broker leaves out.
+func TestCapabilityViews(t *testing.T) {
+	column := func(label, path string) map[string]any {
+		return map[string]any{"label": label, "path": path, "format": "Text"}
+	}
+	list := func(resource string, columns ...any) any {
+		return map[string]any{"group": "api.example.com", "resource": resource, "columns": columns}
+	}
+	form := func(name, action string, fields ...any) any {
+		return map[string]any{"name": name, "title": "Share a site", "group": "api.example.com", "resource": "sites", "action": action, "fields": fields}
+	}
+	emails := map[string]any{"label": "Email addresses", "help": "Send them the address.", "input": "EmailList", "path": "spec.viewers"}
+	c, cond := &Catalog{Log: quietLog()}, &conditions{}
+	c.Conditions = cond
+	views := func(spec map[string]any) *consolev1.CapabilityReport_ReportedCapability {
+		set := c.set([]unstructured.Unstructured{*capability("static-sites", spec)}, func(string) bool { return false })
+		c.outcome(set, nil)
+		return set[0].GetCapability()
+	}
+
+	got := views(map[string]any{
+		"lists": []any{
+			list("sites",
+				map[string]any{"label": "Site", "path": "metadata.name", "linkPath": "status.uri"},
+				map[string]any{"label": "Published", "path": "status.time", "format": "Time"},
+				map[string]any{"label": "Shared with", "path": "spec.viewers", "format": "Count"}),
+			list("secrets", column("Password", "data.password")),
+			list("others", map[string]any{"label": "Site", "path": "metadata.name", "format": "Picture"}),
+			"text",
+		},
+		"forms": []any{
+			form("share", "Change", emails, map[string]any{
+				"label": "Copies", "input": "Choice", "path": "spec.replicas",
+				"choices": []any{map[string]any{"value": int64(2), "label": "Two"}, map[string]any{"value": "auto"}},
+			}),
+			form("remove", "Delete", emails),
+			form("no-value", "Change", map[string]any{"label": "Copies", "input": "Choice", "path": "spec.replicas", "choices": []any{map[string]any{"label": "None"}}}),
+		},
+	})
+	want := &consolev1.CapabilityReport_ReportedCapability{
+		Lists: []*consolev1.Capability_ObjectList{{Group: "api.example.com", Resource: "sites", Columns: []*consolev1.Capability_ObjectList_Column{
+			{Label: "Site", Path: "metadata.name", LinkPath: "status.uri", Format: consolev1.Capability_ObjectList_FORMAT_TEXT},
+			{Label: "Published", Path: "status.time", Format: consolev1.Capability_ObjectList_FORMAT_TIME},
+			{Label: "Shared with", Path: "spec.viewers", Format: consolev1.Capability_ObjectList_FORMAT_COUNT},
+		}}},
+		Forms: []*consolev1.Capability_Form{{
+			FormId: "share", Title: "Share a site", Group: "api.example.com", Resource: "sites", Action: consolev1.Capability_Form_ACTION_CHANGE,
+			Fields: []*consolev1.Capability_Form_Field{
+				{Label: "Email addresses", HelpText: "Send them the address.", Input: consolev1.Capability_Form_INPUT_EMAIL_LIST, Path: "spec.viewers"},
+				{Label: "Copies", Input: consolev1.Capability_Form_INPUT_CHOICE, Path: "spec.replicas", Choices: []*consolev1.Capability_Form_Choice{
+					{Value: &consolev1.Capability_Form_Choice_IntegerValue{IntegerValue: 2}, Label: "Two"},
+					{Value: &consolev1.Capability_Form_Choice_StringValue{StringValue: "auto"}},
+				}},
+			},
+		}},
+	}
+	if !proto.Equal(&consolev1.CapabilityReport_ReportedCapability{Lists: got.GetLists(), Forms: got.GetForms()}, want) {
+		t.Errorf("got  %v\nwant %v", got, want)
+	}
+	if strings.Contains(cond.last().Message, "left out") {
+		t.Errorf("condition %+v", cond.last())
+	}
+
+	if got = views(map[string]any{"lists": "text", "forms": []any{form("share", "Change", emails)}}); len(got.GetLists()) != 0 || len(got.GetForms()) != 1 {
+		t.Errorf("lists of the wrong type: %v", got)
+	}
+
+	var fields, forms []any
+	for i := range 16 {
+		fields = append(fields, map[string]any{"label": "a", "help": strings.Repeat("x", 512), "input": "Text", "path": fmt.Sprintf("spec.a%d", i)})
+	}
+	for i := range catalog.MaxForms {
+		forms = append(forms, form(fmt.Sprintf("f%d", i), "Change", fields...))
+	}
+	got = views(map[string]any{"displayName": "Static sites", "lists": []any{list("sites", column("Site", "metadata.name"))}, "forms": forms})
+	if got.GetDisplayName() != "Static sites" || len(got.GetLists()) != 0 || len(got.GetForms()) != 0 {
+		t.Errorf("too large: %d lists, %d forms, %q", len(got.GetLists()), len(got.GetForms()), got.GetDisplayName())
+	}
+	if m := cond.last(); m.Status != status.True || !strings.Contains(m.Message, "left out the lists and the forms of 1 of them, the first static-sites") {
+		t.Errorf("condition %+v", m)
+	}
+	if views(nil); strings.Contains(cond.last().Message, "left out") {
+		t.Errorf("condition after it is fixed %+v", cond.last())
+	}
+}
+
 // TestCatalogSet: the size of a set, its order, and what does not fit.
 func TestCatalogSet(t *testing.T) {
 	c := &Catalog{Log: quietLog()}
@@ -247,6 +335,38 @@ func TestCapabilityRuleTakesTheLargest(t *testing.T) {
 	m := proto.Clone(Samples()[3].Message).(*consolev1.CapabilityReport)
 	m.Capability.Description = strings.Repeat("é", 1024)
 	m.Capability.AvailableProjects, m.Capability.EnabledProjects = ids, ids
+	m.Capability.Lists, m.Capability.Forms = nil, nil
+	for i := range catalog.MaxLists {
+		l := &consolev1.Capability_ObjectList{Group: "api.example.com", Resource: fmt.Sprintf("kinds%d", i)}
+		for range 12 {
+			l.Columns = append(l.Columns, &consolev1.Capability_ObjectList_Column{Label: "a", Path: "status.a", Format: consolev1.Capability_ObjectList_FORMAT_TEXT})
+		}
+		m.Capability.Lists = append(m.Capability.Lists, l)
+	}
+	size := func() int {
+		n, err := catalog.ViewBytes(m.Capability.Lists, m.Capability.Forms)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	// The shortest choices are the most of them, and the most work.
+	for i := range catalog.MaxForms {
+		f := &consolev1.Capability_Form{FormId: fmt.Sprintf("f%d", i), Title: "f", Group: "api.example.com", Resource: "kinds", Action: consolev1.Capability_Form_ACTION_CHANGE}
+		m.Capability.Forms = append(m.Capability.Forms, f)
+		for j := range 16 {
+			d := &consolev1.Capability_Form_Field{Label: "a", Input: consolev1.Capability_Form_INPUT_CHOICE, Path: fmt.Sprintf("spec.a%d", j)}
+			for range 32 {
+				d.Choices = append(d.Choices, &consolev1.Capability_Form_Choice{Value: &consolev1.Capability_Form_Choice_StringValue{StringValue: "a"}})
+			}
+			if f.Fields = append(f.Fields, d); size() > catalog.MaxViewBytes {
+				f.Fields = f.Fields[:j]
+			}
+		}
+	}
+	if n := size(); n < catalog.MaxViewBytes*9/10 {
+		t.Fatalf("the lists and forms have %d bytes, which tries no limit", n)
+	}
 	g := newGate(t, "")
 	if err := g.Check(delegation.CapabilitiesSubject, m); err != nil {
 		t.Fatal(err)
@@ -255,6 +375,11 @@ func TestCapabilityRuleTakesTheLargest(t *testing.T) {
 		"a sentence as a reason":  func(m *consolev1.CapabilityReport) { m.Capability.ReadyReason = "no route to db.internal" },
 		"a long description":      func(m *consolev1.CapabilityReport) { m.Capability.Description += "x" },
 		"text among the projects": func(m *consolev1.CapabilityReport) { m.Capability.EnabledProjects = []string{"a b"} },
+		"a long help text": func(m *consolev1.CapabilityReport) {
+			m.Capability.Forms[0].Fields[0].HelpText = strings.Repeat("x", 513)
+		},
+		"a path with a sentence":  func(m *consolev1.CapabilityReport) { m.Capability.Lists[0].Columns[0].Path = "spec.a b" },
+		"a path to the data":      func(m *consolev1.CapabilityReport) { m.Capability.Lists[0].Columns[0].Path = "data.password" },
 		"an address with a query": func(m *consolev1.CapabilityReport) { m.Connector.Uri += "?token=x" },
 	} {
 		bad := proto.Clone(m).(*consolev1.CapabilityReport)
