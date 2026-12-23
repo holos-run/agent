@@ -25,7 +25,8 @@
 // project agent's does, so none runs.
 //
 // Beside that it reports what the cluster offers its projects, the
-// Capability objects of the Holos API: see broker.Catalog.
+// Capability objects of the Holos API: see broker.Catalog. And it reports the
+// projects the platform team claimed in git: see broker.GitProjects.
 //
 // What the broker's own code sends to the console passes the outbound
 // allowlist first: the rules of package broker, and the platform's own
@@ -115,6 +116,10 @@ const (
 	connectorEnv          = "HOLOS_BROKER_CONNECTOR_URL"
 	connectorReachableEnv = "HOLOS_BROKER_CONNECTOR_CLOUD_REACHABLE"
 	holosAPINamespaceEnv  = "HOLOS_BROKER_HOLOS_API_NAMESPACE"
+
+	// gitProjectsEnv is the file of the projects claimed in git, which the
+	// distro's package mounts. It is empty where the package gives none.
+	gitProjectsEnv = "HOLOS_BROKER_GIT_PROJECTS_FILE"
 
 	// sitesNamespaceEnv is the ingress gateway's namespace, where the broker
 	// deletes the Secret of the certificate of a deleted project's static
@@ -271,6 +276,14 @@ func run() error {
 	catalog.Conditions = conditions
 	catalog.UplinkDown = func() bool { return conditions.Get(status.UplinkConnected).Status == status.False }
 	report := func(ctx context.Context, r *broker.Reporter) {
+		go (&broker.GitProjects{
+			Source:     os.Getenv(gitProjectsEnv),
+			File:       filepath.Join(configDir, layout.GitProjectsFile),
+			Conditions: conditions,
+			Reporter:   r,
+			UplinkDown: catalog.UplinkDown,
+			Log:        log.WithField("component", "holos_git_projects"),
+		}).Run(ctx)
 		c := *catalog
 		c.Reporter = r
 		c.Run(ctx)

@@ -25,6 +25,7 @@
 package allowlist
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"slices"
@@ -49,9 +50,9 @@ var (
 	ErrRuleInvalid = errors.New("the publishRule is not valid, so nothing is published")
 )
 
-// costLimit bounds the work of one evaluation of one rule, in CEL's cost
-// units, so an expression cannot hold the program. The rule of the usage
-// report costs a few hundred.
+// costLimit bounds the work of one evaluation of a rule that sets no limit of
+// its own, in CEL's cost units, so an expression cannot hold the program. The
+// rule of the usage report costs a few hundred.
 const costLimit = 1_000_000
 
 // Rule is one allow rule.
@@ -60,6 +61,9 @@ type Rule struct {
 	Name string
 	// Expression is the rule's CEL expression.
 	Expression string
+	// CostLimit is the most one evaluation may cost, for a rule of a message
+	// with a long list. 0 is costLimit.
+	CostLimit uint64
 }
 
 // Publisher is one part of a program that publishes: the messages it
@@ -129,14 +133,14 @@ func New(p Publisher, publishRule string, log *logrus.Entry) (*Gate, error) {
 		return nil, fmt.Errorf("allowlist: %w", err)
 	}
 	for _, r := range p.Rules {
-		c, err := compile(env, r.Name, r.Expression)
+		c, err := compile(env, r.Name, r.Expression, cmp.Or(r.CostLimit, costLimit))
 		if err != nil {
 			return nil, fmt.Errorf("allowlist: the rule %s of the publisher %s: %w", r.Name, p.Name, err)
 		}
 		g.rules = append(g.rules, *c)
 	}
 	if publishRule != "" {
-		c, err := compile(env, "publishRule", publishRule)
+		c, err := compile(env, "publishRule", publishRule, costLimit)
 		if err != nil {
 			g.invalid = fmt.Errorf("%w: %w", ErrRuleInvalid, err)
 		}
@@ -233,7 +237,7 @@ func (g *Gate) logger() *logrus.Entry {
 
 // compile returns the rule of the expression, which must evaluate to a
 // bool.
-func compile(env *cel.Env, name, expression string) (*compiled, error) {
+func compile(env *cel.Env, name, expression string, limit uint64) (*compiled, error) {
 	ast, iss := env.Compile(expression)
 	if iss.Err() != nil {
 		return nil, compileError(iss)
@@ -241,7 +245,7 @@ func compile(env *cel.Env, name, expression string) (*compiled, error) {
 	if !ast.OutputType().IsExactType(cel.BoolType) {
 		return nil, fmt.Errorf("it evaluates to %s, not to a bool", ast.OutputType())
 	}
-	prg, err := env.Program(ast, cel.CostLimit(costLimit))
+	prg, err := env.Program(ast, cel.CostLimit(limit))
 	if err != nil {
 		return nil, err
 	}

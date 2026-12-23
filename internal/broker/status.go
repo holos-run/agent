@@ -63,6 +63,7 @@ func InitialConditions() []status.Condition {
 		{Type: ImagePinned, Status: status.Unknown, Reason: status.Starting, Message: "the broker has not compared its image with git's pin yet"},
 		{Type: Publishing, Status: status.Unknown, Reason: status.Starting, Message: "the broker has not read its publishRule yet"},
 		{Type: Reported, Status: status.Unknown, Reason: status.Starting, Message: "the broker has not read what the cluster offers its projects yet"},
+		{Type: GitProjectsReported, Status: status.Unknown, Reason: status.Starting, Message: "the broker has not read the projects claimed in git yet"},
 	}
 }
 
@@ -114,6 +115,10 @@ func brokerRemedies() map[status.Reason]string {
 		NoHolosAPI:                      "",
 		CapabilitiesUnreadable:          "let the broker's ServiceAccount get, list and watch capabilities.api.holos.run in the namespace of the Holos API, as the broker's package of the distribution does; if it may already, or the condition names something else, read the broker's log: " + logs,
 		CapabilitiesNotSent:             "read the conditions UplinkConnected and Publishing and the broker's log: " + logs + "; until then the console keeps the last set, and calls the broker silent after two hours",
+		GitProjectsWithheld:             "",
+		GitProjectsNotGiven:             "",
+		GitProjectsUnreadable:           "check the ConfigMap of the projects claimed in git, which the broker's package of the distribution renders and mounts, and the broker's log: " + logs,
+		GitProjectsNotSent:              "read the conditions UplinkConnected and Publishing and the broker's log: " + logs + "; until then the console keeps the last report",
 		Pinned:                          "",
 		EmergencyUpdateOff:              "",
 		EmergencyUpdateDeclined:         "update the broker's pin in git to the release the update names, or later",

@@ -146,12 +146,12 @@ has the rules they pass.
 ## What the broker sends
 
 Everything the broker's own code sends to the console over the uplink passes
-an allowlist first, which denies what no rule allows. There are four
+an allowlist first, which denies what no rule allows. There are five
 messages and one rule for each, a [CEL](https://cel.dev) expression, which is
 compiled into the image, so the image's signature is the rule's too.
 
-No rule has room for text of the cluster but one: what your platform team
-wrote to describe a capability. A name, an ID, an address or a
+No rule has room for text of the cluster but two: what your platform team
+wrote in git to describe a capability, and a project claimed in git. A name, an ID, an address or a
 domain has a fixed form, and `message`, the one field with words, holds one
 of the sentences the rule lists, or nothing. What an admission policy, KRO or
 the API server says goes to the broker's log, and what KRO says is in the
@@ -273,6 +273,29 @@ message.capability.available_projects.all(p, p.matches("^[a-z0-9-]{1,63}$")) &&
 message.capability.enabled_projects.all(p, p.matches("^[a-z0-9-]{1,63}$"))
 ```
 
+**The projects claimed in git**, all of them in one message, with their members'
+email addresses. The names and the descriptions are the text of git.
+
+```
+subject == "holos.console.broker.gitprojects" &&
+fields.all(f, f in [
+  "report_number", "withheld", "report_time",
+  "projects", "projects.project_id", "projects.display_name",
+  "projects.description", "projects.owners", "projects.editors",
+  "projects.viewers"
+]) &&
+message.projects.size() <= 2000 &&
+(!message.withheld || message.projects.size() == 0) &&
+message.projects.all(p,
+  p.project_id.matches("^[a-z0-9-]{1,63}$") &&
+  p.display_name.size() <= 63 &&
+  p.description.size() <= 500 &&
+  p.owners.all(m, size(m) <= 254 && m.matches("^[^@[:space:][:cntrl:]]+@[^@[:space:][:cntrl:]]+$")) &&
+  p.editors.all(m, size(m) <= 254 && m.matches("^[^@[:space:][:cntrl:]]+@[^@[:space:][:cntrl:]]+$")) &&
+  p.viewers.all(m, size(m) <= 254 && m.matches("^[^@[:space:][:cntrl:]]+@[^@[:space:][:cntrl:]]+$"))
+)
+```
+
 ### A rule of your own
 
 `HOLOS_BROKER_PUBLISH_RULE` is the platform's `publishRule`; the
@@ -283,7 +306,7 @@ expression that evaluates to a bool, over the same three variables:
 
 | Variable | Type | Meaning |
 |---|---|---|
-| `subject` | string | Which message it is: `holos.console.broker.placement`, `holos.console.delegation.answer`, `holos.console.broker.claimpolicy` or `holos.console.broker.capabilities`. |
+| `subject` | string | Which message it is: `holos.console.broker.placement`, `holos.console.delegation.answer`, `holos.console.broker.claimpolicy`, `holos.console.broker.capabilities` or `holos.console.broker.gitprojects`. |
 | `message` | the message | Its fields have their protobuf names, such as `message.placement`. A field the message's type does not have is an error, which denies the message, so test `subject` first. |
 | `fields` | list of strings | The paths of the fields the message sets, such as `object.kind`. |
 
@@ -317,7 +340,10 @@ does not learn what it says:
   signs no editors or viewers for the cluster;
 - without the capabilities, the console keeps the last set it has, and after
   two hours says that the cluster is silent. It takes a set only when it is
-  whole, so when your rule denies one capability the broker sends none.
+  whole, so when your rule denies one capability the broker sends none;
+- without the projects claimed in git, the console keeps the last report it
+  has. To take them out of the console, withhold them instead: see
+  [The projects claimed in git](#the-projects-claimed-in-git).
 
 To see the allowlist work:
 
@@ -463,6 +489,42 @@ reports of claims and at a lower priority.
 The broker needs get, list and watch on `capabilities.api.holos.run` in the
 namespace of the Holos API. The distribution's package grants them.
 `holos-broker.yaml` does not, since that namespace may not exist.
+
+## The projects claimed in git
+
+A platform team claims projects in git too, beside the ones people claim in
+the console. The broker reports those of its cluster, so that the console can
+show them to the organization, and know their owners by email.
+
+**The file.** The broker reads them from the file
+`HOLOS_BROKER_GIT_PROJECTS_FILE`, which the distribution's package renders from
+the claims in git and mounts in the pod. It reads none of the cluster's objects
+for this, so it needs no right, and reports nothing that somebody made on the
+cluster by hand. The file is JSON:
+
+```json
+{"projects": [{
+  "id": "tax-assistant",
+  "displayName": "Tax assistant",
+  "description": "Answers questions about taxes.",
+  "owners": ["ann@example.com"],
+  "editors": [],
+  "viewers": ["eve@example.com"]
+}]}
+```
+
+Everything but `id` is optional. An empty `projects` says that git claims none.
+
+**Withholding them.** `{"withheld": true}` in the file has the broker report
+that the platform team withholds the projects, and no more. The console then
+drops the ones it had.
+
+**The report.** The broker sends all of them as one `GitProjectsReport` on
+`holos.console.broker.gitprojects`: at its start, within about two minutes of a
+change of the file, and once an hour. It has a number, made as that of a set of
+capabilities and kept in `git-projects.json`. A report has at most 2000
+projects and 512 KiB. The broker sends no part of a larger one, and none while
+the uplink is down, and `GitProjectsReported` says so.
 
 ## Adopting a namespace made by hand
 
@@ -661,7 +723,8 @@ procedure, with who may sign.
 The broker writes its conditions to the ConfigMap `holos-broker-status`, as
 `status.json`, as the project agent writes its own. They are `Enrolled`,
 `UplinkConnected` and `IdentityValid`, with the agent's reasons, `Records`,
-`ImagePinned`, `Publishing` and `CapabilitiesReported`. `Records` is:
+`ImagePinned`, `Publishing`, `CapabilitiesReported` and
+`GitProjectsReported`. `Records` is:
 
 | Status | Reason | Meaning |
 |---|---|---|
@@ -701,6 +764,17 @@ The broker writes its conditions to the ConfigMap `holos-broker-status`, as
 | `False` | `CapabilitiesUnreadable` | The broker cannot read the capabilities, such as with no right to them. It tries again each minute. |
 | `False` | `CapabilitiesNotSent` | The broker could not send the set, the allowlist denied a message of it, or the uplink is down. |
 
+`GitProjectsReported` is:
+
+| Status | Reason | Meaning |
+|---|---|---|
+| `Unknown` | `Starting` | The broker has not read the projects yet. It does so once it is enrolled. |
+| `True` | `Reported` | The broker sent [the projects claimed in git](#the-projects-claimed-in-git). The message has their number. |
+| `True` | `Withheld` | The platform team withholds them, and the broker reported that alone. |
+| `True` | `NotGiven` | `HOLOS_BROKER_GIT_PROJECTS_FILE` is empty, so the broker reports none. |
+| `False` | `GitProjectsUnreadable` | The broker cannot read the file, or it holds something else. It tries again each minute. |
+| `False` | `GitProjectsNotSent` | The broker could not send the report, it is too large, the allowlist denied it, or the uplink is down. |
+
 `Enrolled` is `Unknown`, `ClusterIdentityUnknown`, while the broker cannot
 read the namespace `kube-system`. Each message ends with its remedy, in the
 words of the platform engineer who installed the broker.
@@ -720,6 +794,7 @@ words of the platform engineer who installed the broker.
 | `HOLOS_BROKER_CONNECTOR_URL` | The address of the cluster's own connector, such as `https://holos-api.dev-east.example.com/mcp`: https, a DNS name in lower case, an optional port and an optional path. Empty is none. The broker does not start with an address in another form. |
 | `HOLOS_BROKER_CONNECTOR_CLOUD_REACHABLE` | `true` where Claude's cloud can reach that address. Default `false`. |
 | `HOLOS_BROKER_HOLOS_API_NAMESPACE` | The namespace of the Holos API, whose `Capability` objects the broker reports. Default `holos-api`. |
+| `HOLOS_BROKER_GIT_PROJECTS_FILE` | The file of [the projects claimed in git](#the-projects-claimed-in-git), which the distribution's package mounts. Empty is none, and the broker then reports none. |
 | `HOLOS_BROKER_SITES_NAMESPACE` | The ingress gateway's namespace, where the broker deletes [the Secret of a deleted project's certificate](#releases-and-the-hold). It needs `delete` on Secrets there, which `holos-broker.yaml` does not grant and the distribution's package does, with an admission policy that holds it to those Secrets. Empty where the cluster has no static sites, and the broker then deletes none. |
 | `HOLOS_BROKER_CONSTRAINED_IMPERSONATION` | `false` where the cluster's API server has no constrained impersonation, so the broker creates a root as itself. Default `true`. |
 | `KUBECONFIG` | Read only outside a pod: the kubeconfig to reach the API with. In a pod the broker uses its ServiceAccount. |

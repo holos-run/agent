@@ -22,9 +22,10 @@ import (
 // The rules of what the broker publishes, one for each message, with the
 // fields named here and no other. Each string is a name or an ID of a fixed
 // form, an email address or a domain, or, for a message, one of the
-// sentences of words.go, so none can carry text of the cluster. The one
-// exception is what the platform team wrote to describe a capability, which
-// CapabilityRule holds to its lengths.
+// sentences of words.go, so none can carry text of the cluster. The two
+// exceptions are what the platform team wrote to describe a capability and a
+// project claimed in git, which CapabilityRule and GitProjectsRule hold to
+// their lengths.
 // docs/broker.md quotes them, and TestDocQuotesTheRules keeps the two the
 // same.
 var (
@@ -100,6 +101,30 @@ message.capability.enforced_reason.matches("^[A-Za-z0-9_,:]{0,128}$") &&
 message.capability.available_projects.all(p, p.matches("^[a-z0-9-]{1,63}$")) &&
 message.capability.enabled_projects.all(p, p.matches("^[a-z0-9-]{1,63}$"))`
 
+// GitProjectsRule allows a GitProjectsReport. Its text is what the platform
+// team wrote in git, and its members are the ones git names.
+const GitProjectsRule = `subject == "holos.console.broker.gitprojects" &&
+fields.all(f, f in [
+  "report_number", "withheld", "report_time",
+  "projects", "projects.project_id", "projects.display_name",
+  "projects.description", "projects.owners", "projects.editors",
+  "projects.viewers"
+]) &&
+message.projects.size() <= 2000 &&
+(!message.withheld || message.projects.size() == 0) &&
+message.projects.all(p,
+  p.project_id.matches("^[a-z0-9-]{1,63}$") &&
+  p.display_name.size() <= 63 &&
+  p.description.size() <= 500 &&
+  p.owners.all(m, size(m) <= 254 && m.matches("^[^@[:space:][:cntrl:]]+@[^@[:space:][:cntrl:]]+$")) &&
+  p.editors.all(m, size(m) <= 254 && m.matches("^[^@[:space:][:cntrl:]]+@[^@[:space:][:cntrl:]]+$")) &&
+  p.viewers.all(m, size(m) <= 254 && m.matches("^[^@[:space:][:cntrl:]]+@[^@[:space:][:cntrl:]]+$"))
+)`
+
+// gitProjectsCost is the most that GitProjectsRule may cost: enough for the
+// largest report, of MaxGitProjectsBytes.
+const gitProjectsCost = 20_000_000
+
 // quoteWords returns the sentences as the entries of a CEL list, the empty
 // one first, one on each line.
 func quoteWords(words []string) string {
@@ -114,12 +139,13 @@ func quoteWords(words []string) string {
 func Publisher() allowlist.Publisher {
 	return allowlist.Publisher{
 		Name:     "holos_broker",
-		Messages: []proto.Message{&consolev1.PlacementReport{}, &delegationv1.Answer{}, &consolev1.ClaimPolicy{}, &consolev1.CapabilityReport{}},
+		Messages: []proto.Message{&consolev1.PlacementReport{}, &delegationv1.Answer{}, &consolev1.ClaimPolicy{}, &consolev1.CapabilityReport{}, &consolev1.GitProjectsReport{}},
 		Rules: []allowlist.Rule{
 			{Name: "placement-report", Expression: PlacementRule},
 			{Name: "answer", Expression: AnswerRule},
 			{Name: "claim-policy", Expression: ClaimPolicyRule},
 			{Name: "capability-report", Expression: CapabilityRule},
+			{Name: "git-projects-report", Expression: GitProjectsRule, CostLimit: gitProjectsCost},
 		},
 	}
 }
@@ -191,6 +217,18 @@ func Samples() []Sample {
 				UnknownEnabledProjectCount:   1,
 			},
 			Connector:  &consolev1.ClusterConnector{Uri: "https://holos-api.example.com/mcp", CloudReachable: true},
+			ReportTime: at,
+		}},
+		{delegation.GitProjectsSubject, &consolev1.GitProjectsReport{
+			ReportNumber: at.GetSeconds(),
+			Projects: []*consolev1.GitProjectsReport_ReportedProject{{
+				ProjectId:   "claimed-in-git",
+				DisplayName: "Claimed in git",
+				Description: "Answers questions about taxes.",
+				Owners:      []string{"ann@example.com"},
+				Editors:     []string{"bob@example.com"},
+				Viewers:     []string{"eve@example.com"},
+			}},
 			ReportTime: at,
 		}},
 	}
