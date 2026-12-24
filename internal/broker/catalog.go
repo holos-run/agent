@@ -395,14 +395,11 @@ func reportedCapability(u *unstructured.Unstructured, manages func(string) bool)
 		Contact:          text("contact", maxContact),
 		Access:           accesses[access],
 		EnabledByDefault: true,
-		UseMethod:        consolev1.Capability_USE_METHOD_CONNECTOR,
 	}
 	if v, ok, err := unstructured.NestedBool(u.Object, "spec", "enabledByDefault"); ok || err != nil {
 		r.EnabledByDefault = v
 	}
-	if v, _, err := unstructured.NestedString(u.Object, "spec", "instructions"); v != "" || err != nil {
-		r.UseMethod = consolev1.Capability_USE_METHOD_KUBECTL
-	}
+	r.UseMethod = useMethod(u)
 	r.Ready, r.ReadyReason = conditionOf(u, capabilityReady)
 	r.Enforced, r.EnforcedReason = conditionOf(u, capabilityEnforced)
 
@@ -425,6 +422,22 @@ func reportedCapability(u *unstructured.Unstructured, manages func(string) bool)
 		r.EnabledProjects, r.UnknownEnabledProjectCount = projects("enabledProjects")
 	}
 	return r
+}
+
+// useMethod is how a project uses the capability, as the cluster's Holos API
+// says in status.useMethod. An older Holos API says nothing. It has no tools for
+// a capability with instructions, so that one needs kubectl.
+func useMethod(u *unstructured.Unstructured) consolev1.Capability_UseMethod {
+	switch said, _, _ := unstructured.NestedString(u.Object, "status", "useMethod"); said {
+	case "Connector":
+		return consolev1.Capability_USE_METHOD_CONNECTOR
+	case "Kubectl":
+		return consolev1.Capability_USE_METHOD_KUBECTL
+	}
+	if v, _, err := unstructured.NestedString(u.Object, "spec", "instructions"); v != "" || err != nil {
+		return consolev1.Capability_USE_METHOD_KUBECTL
+	}
+	return consolev1.Capability_USE_METHOD_CONNECTOR
 }
 
 // conditionOf returns whether the object's condition is True, and its reason.
