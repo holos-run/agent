@@ -154,6 +154,9 @@ type Catalog struct {
 	// OnRead, if not nil, gets each set the Catalog reads, with no number and
 	// no time, also one it does not send.
 	OnRead func([]*consolev1.CapabilityReport)
+	// OnKinds, if not nil, gets the kinds that the capabilities offer each time
+	// the Catalog reads them.
+	OnKinds func([]OfferedKind)
 	// UplinkDown reports whether the uplink to the console is known to be
 	// down. The Catalog sends nothing then. Nil is never.
 	UplinkDown func() bool
@@ -167,6 +170,8 @@ type Catalog struct {
 	// withheld has the capabilities of the last read whose lists and forms
 	// are too large to report.
 	withheld []string
+	// kinds are the kinds of the last read.
+	kinds []OfferedKind
 }
 
 // Run reports until ctx ends.
@@ -186,6 +191,9 @@ func (c *Catalog) Run(ctx context.Context) {
 		set, w, err := c.read(watchCtx)
 		if err == nil && c.OnRead != nil {
 			c.OnRead(set)
+		}
+		if err == nil && c.OnKinds != nil {
+			c.OnKinds(c.kinds)
 		}
 		switch {
 		case ctx.Err() != nil:
@@ -268,6 +276,7 @@ func (c *Catalog) read(ctx context.Context) ([]*consolev1.CapabilityReport, watc
 		return nil, nil, err
 	}
 	if !served {
+		c.kinds = []OfferedKind{}
 		return []*consolev1.CapabilityReport{{Catalog: consolev1.CapabilityReport_CATALOG_NO_HOLOS_API, Connector: c.Connector}}, nil, nil
 	}
 	objects := c.Dynamic.Resource(CapabilityResource).Namespace(c.Namespace)
@@ -279,6 +288,7 @@ func (c *Catalog) read(ctx context.Context) ([]*consolev1.CapabilityReport, watc
 	if err != nil {
 		return nil, nil, err
 	}
+	c.kinds = offeredKinds(list.Items)
 	set := c.set(list.Items, func(id string) bool { return known[id] })
 	w, err := objects.Watch(ctx, metav1.ListOptions{ResourceVersion: list.GetResourceVersion()})
 	if err != nil {

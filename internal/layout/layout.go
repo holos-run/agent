@@ -46,6 +46,9 @@ const (
 	// ProjectObjectsFile is what a broker keeps of what the projects made: the
 	// highest number of a report.
 	ProjectObjectsFile = "project-objects.json"
+	// UsageFile is what a broker keeps of how many objects the projects had on
+	// each of the last days.
+	UsageFile = "usage.json"
 	// FormChangesFile is what a broker keeps of the changes of the console's
 	// forms that ended, until their records expire.
 	FormChangesFile = "form-changes.json"

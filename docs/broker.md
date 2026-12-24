@@ -147,7 +147,7 @@ has the rules they pass.
 ## What the broker sends
 
 Everything the broker's own code sends to the console over the uplink passes
-an allowlist first, which denies what no rule allows. There are six
+an allowlist first, which denies what no rule allows. There are seven
 messages and one rule for each, a [CEL](https://cel.dev) expression, which is
 compiled into the image, so the image's signature is the rule's too.
 
@@ -389,6 +389,35 @@ message.lists.all(l,
     )
   )
 )
+```
+
+**How many objects the projects had**, for each day. It holds numbers, the names
+of the kinds that your capabilities offer, and the IDs of projects: see
+[What the projects made, in numbers](#what-the-projects-made-in-numbers).
+
+```
+subject == "holos.console.broker.usage" &&
+fields.all(f, f in [
+  "day", "report_time",
+  "kinds", "kinds.capability_id", "kinds.group", "kinds.resource",
+  "not_counted", "not_counted.capability_id", "not_counted.group",
+  "not_counted.resource",
+  "projects", "projects.project_id", "projects.source",
+  "projects.counts", "projects.counts.kind_number", "projects.counts.count",
+  "projects.not_counted_kind_numbers"
+]) &&
+message.day.matches("^[0-9]{4}-[0-9]{2}-[0-9]{2}$") &&
+message.kinds.all(k,
+  k.capability_id.matches("^[a-z0-9-]{1,63}$") &&
+  k.group.matches("^[a-z0-9.-]{1,253}$") &&
+  k.resource.matches("^[a-z0-9-]{1,63}$")
+) &&
+message.not_counted.all(k,
+  k.capability_id.matches("^[a-z0-9-]{1,63}$") &&
+  k.group.matches("^[a-z0-9.-]{1,253}$") &&
+  k.resource.matches("^[a-z0-9-]{1,63}$")
+) &&
+message.projects.all(p, p.project_id.matches("^[a-z0-9-]{1,63}$"))
 ```
 
 ### A rule of your own
@@ -692,6 +721,47 @@ in by its label. Without the right the broker reports the kind as not readable,
 says so in `ProjectObjectsReported`, and tries again each minute. A kind whose
 objects are in no namespace is not readable either.
 
+## What the projects made, in numbers
+
+The platform team and the product teams want to know who relies on what. The
+broker counts, for each project, the objects of each kind that a capability
+offers, its `spec.resources`. It knows nothing else of the kind, so a count is the
+same for every capability.
+
+**A count.** The broker counts each minute, in the namespaces of the projects. It
+keeps the highest number of each day in UTC, by its own clock. An object that is
+there for less than a minute may not be in it.
+
+**What leaves the cluster**: the ID of the project, the capability, the kind and
+the number. No name and no field of an object does. The broker asks the API
+server for the metadata of the objects alone, and keeps none of it.
+
+**The projects** are the ones the broker manages, a released one until its
+namespace is deleted, and the ones that it reports as claimed in git. A platform
+team that withholds those withholds their counts too, also those of the days
+before.
+
+**A report.** The broker sends one `CapabilityUsageReport` for each day on
+`holos.console.broker.usage`, or more when the day takes more than 256 KiB: at
+its start and once an hour, for that day and the six days before it. So a gap
+of less than a week is made good. The broker keeps the days in `usage.json` on its
+volume, so a restart does not lose the highest number. It sends none while the
+uplink is down, and counts on. All of them together are held to the pace of
+[what the projects made](#what-the-projects-made). After a failure it tries again
+in five minutes.
+
+**Not counted is not zero.** Only numbers above zero are sent. For a project that
+is in the report, a kind that was counted and has no number is a zero. A kind
+that the broker cannot list is reported as not counted, and `UsageReported` names
+it. A day has at most 500 kinds, and `UsageReported` names the ones past that.
+
+**The rights.** The broker needs list on each kind that a capability offers.
+`holos-broker.yaml` grants none. In the distribution a ClusterRole
+grants the kinds of the platform's capabilities, and the broker takes it in by
+its label. Kubernetes has no right for the metadata alone, so this right
+reaches the whole objects, such as the email addresses that a static site is
+shared with. The broker does not ask for them here.
+
 ## Adopting a namespace made by hand
 
 A person may have made a namespace of the project's name before the cluster
@@ -933,8 +1003,8 @@ procedure, with who may sign.
 The broker writes its conditions to the ConfigMap `holos-broker-status`, as
 `status.json`, as the project agent writes its own. They are `Enrolled`,
 `UplinkConnected` and `IdentityValid`, with the agent's reasons, `Records`,
-`ImagePinned`, `Publishing`, `CapabilitiesReported`, `GitProjectsReported` and
-`ProjectObjectsReported`. `Records` is:
+`ImagePinned`, `Publishing`, `CapabilitiesReported`, `GitProjectsReported`,
+`ProjectObjectsReported` and `UsageReported`. `Records` is:
 
 | Status | Reason | Meaning |
 |---|---|---|
@@ -994,6 +1064,16 @@ The broker writes its conditions to the ConfigMap `holos-broker-status`, as
 | `True` | `Reported` | The broker sent [what each project made](#what-the-projects-made). |
 | `False` | `ObjectsUnreadable` | The broker cannot read a kind that a list names, and reported that. The message names the kinds. |
 | `False` | `ObjectsNotSent` | The broker could not send a report, the allowlist denied it, or the uplink is down. |
+
+`UsageReported` is:
+
+| Status | Reason | Meaning |
+|---|---|---|
+| `Unknown` | `Starting` | The broker has not read the capabilities yet. |
+| `True` | `Reported` | The broker sent [the counts](#what-the-projects-made-in-numbers) of the last days. |
+| `False` | `KindsNotCounted` | The broker cannot count a kind that a capability offers. The message names the kinds. |
+| `False` | `UsageNotKept` | The broker cannot write the counts to its volume, or cannot read its projects. |
+| `False` | `UsageNotSent` | The broker could not send the counts, the allowlist denied them, or the uplink is down. |
 
 `Enrolled` is `Unknown`, `ClusterIdentityUnknown`, while the broker cannot
 read the namespace `kube-system`. Each message ends with its remedy, in the

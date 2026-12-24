@@ -151,12 +151,12 @@ type gitProjectsFile struct {
 
 // GitProjectsFile returns a function that reads the projects claimed in git
 // from the file source, as the broker reports them: none when the platform team
-// withholds them, or when source is empty. What the console was not told of is
+// withholds them, or when source is empty, which is the same to the console. What the console was not told of is
 // not a project to the broker either.
 func GitProjectsFile(source string) func() (*consolev1.GitProjectsReport, error) {
 	return func() (*consolev1.GitProjectsReport, error) {
 		if source == "" {
-			return &consolev1.GitProjectsReport{}, nil
+			return &consolev1.GitProjectsReport{Withheld: true}, nil
 		}
 		return (&GitProjects{Source: source}).read()
 	}
