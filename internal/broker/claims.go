@@ -73,6 +73,10 @@ type Handlers struct {
 	// GitProjects returns the projects claimed in git, as GitProjectsFile
 	// does. Nil is none.
 	GitProjects func() (*consolev1.GitProjectsReport, error)
+	// HostLists returns the hosts that no owner can approve, as HostListsFile
+	// does. Nil where the broker's package gives it none, and the broker then
+	// takes no approval of a host, and says so to the console.
+	HostLists func() (*HostLists, error)
 	// Forms makes the changes that people fill in in the console's forms. Nil
 	// where the broker's package gives it no Backend for them, and the broker
 	// then takes none.
@@ -105,6 +109,9 @@ type Handlers struct {
 	// failing is what KRO last said of each project's root it could not
 	// apply, so the log has it once for each change.
 	failing map[string]string
+	// refusedHosts are the approvals of hosts that the cluster did not take of
+	// each project, with the reason, so the log has each once.
+	refusedHosts map[string]map[string]string
 }
 
 // sentReport is the last report sent of a project.
@@ -412,6 +419,11 @@ func (h *Handlers) HandleOwners(ctx context.Context, r Record) error {
 	if err != nil {
 		return err
 	}
+	open, err := rootHosts(root)
+	if err != nil {
+		return err
+	}
+	hosts := h.hostApprovals(c, open)
 	apply, err := c.CheckOwnerChange(rev, members)
 	switch {
 	case errors.Is(err, delegation.ErrCounterStale):
@@ -422,10 +434,15 @@ func (h *Handlers) HandleOwners(ctx context.Context, r Record) error {
 		if root, err = h.fillDetails(ctx, c, root); err != nil {
 			return err
 		}
-		if enabled, err = h.fillCapabilities(ctx, c, root, enabled); err != nil {
+		if root, enabled, err = h.fillCapabilities(ctx, c, root, enabled); err != nil {
 			return err
 		}
-		return h.applied(c, wordsOwnersHeld, enabled)
+		held, err := h.fillHosts(ctx, c, root, open, hosts.want)
+		if err != nil {
+			return err
+		}
+		h.recordHosts(c, hosts, open, held)
+		return h.applied(c, wordsOwnersHeld, enabled, hosts, held)
 	}
 
 	first := ""
@@ -441,9 +458,20 @@ func (h *Handlers) HandleOwners(ctx context.Context, r Record) error {
 		DescriptionField:    textOrNull(c.Description),
 
 		EnabledCapabilitiesField: orNull(c.EnabledCapabilities),
+		ApprovedHostsField:       orNull(hosts.want),
 	}
-	kept := c.EnabledCapabilities
+	kept, openNow := c.EnabledCapabilities, hosts.want
 	_, err = h.patchRoot(ctx, root, spec)
+	if refusedByCluster(err) && len(hosts.want) != 0 {
+		// Who may use the project never waits for the hosts its owners
+		// approved.
+		detail := err
+		delete(spec, ApprovedHostsField)
+		openNow = open
+		if _, err = h.patchRoot(ctx, root, spec); err == nil {
+			h.Log.Warnf("The cluster refused the hosts %q that the owners of project %s approved, so its root keeps the ones it had: %v", hosts.want, project, detail)
+		}
+	}
 	if refusedByCluster(err) && len(c.EnabledCapabilities) != 0 {
 		// Nor for what the owners enabled.
 		detail := err
@@ -471,7 +499,8 @@ func (h *Handlers) HandleOwners(ctx context.Context, r Record) error {
 		return fmt.Errorf("change the owners of the root of project %s: %w", project, err)
 	}
 	h.Log.Infof("Applied owner change %d to the root of project %s: owners %q, editors %q, viewers %q, enabled capabilities %q", c.OwnersGeneration, project, c.Owners, c.Editors, c.Viewers, kept)
-	return h.applied(c, wordsOwnersHeld, kept)
+	h.recordHosts(c, hosts, open, openNow)
+	return h.applied(c, wordsOwnersHeld, kept, hosts, openNow)
 }
 
 // fillDetails sets the project's name and description on a root that holds
@@ -513,21 +542,42 @@ func (h *Handlers) fillDetails(ctx context.Context, c delegation.Claims, root *u
 // definition had no field for them when the change applied. It returns the ones
 // the root lists then. The console raises the counter with each choice, so at
 // one counter there is one list, and an empty one is that list too. A refusal
-// by the cluster holds nothing back, and is logged alone.
-func (h *Handlers) fillCapabilities(ctx context.Context, c delegation.Claims, root *unstructured.Unstructured, enabled []string) ([]string, error) {
+// by the cluster holds nothing back, and is logged alone. It returns the root as
+// the cluster has it then too.
+func (h *Handlers) fillCapabilities(ctx context.Context, c delegation.Claims, root *unstructured.Unstructured, enabled []string) (*unstructured.Unstructured, []string, error) {
 	if slices.Equal(enabled, c.EnabledCapabilities) {
-		return enabled, nil
+		return root, enabled, nil
 	}
-	_, err := h.patchRoot(ctx, root, map[string]any{EnabledCapabilitiesField: orNull(c.EnabledCapabilities)})
+	patched, err := h.patchRoot(ctx, root, map[string]any{EnabledCapabilitiesField: orNull(c.EnabledCapabilities)})
 	if refusedByCluster(err) {
 		h.Log.Warnf("The cluster refused the capabilities %q that the owners of project %s enabled: %v", c.EnabledCapabilities, c.Project, err)
-		return enabled, nil
+		return root, enabled, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("set the enabled capabilities of the root of project %s: %w", c.Project, err)
+		return nil, nil, fmt.Errorf("set the enabled capabilities of the root of project %s: %w", c.Project, err)
 	}
 	h.Log.Infof("Set the enabled capabilities of the root of project %s: %q", c.Project, c.EnabledCapabilities)
-	return c.EnabledCapabilities, nil
+	return patched, c.EnabledCapabilities, nil
+}
+
+// fillHosts sets the approved hosts want on a root that holds the owner change c
+// already and lists others, held: the platform team changed the hosts it denies,
+// or the root's definition had no field for them when the change applied. It
+// returns the ones the root lists then. A refusal by the cluster holds nothing
+// back, and is logged alone.
+func (h *Handlers) fillHosts(ctx context.Context, c delegation.Claims, root *unstructured.Unstructured, held, want []string) ([]string, error) {
+	if slices.Equal(held, want) {
+		return held, nil
+	}
+	_, err := h.patchRoot(ctx, root, map[string]any{ApprovedHostsField: orNull(want)})
+	if refusedByCluster(err) {
+		h.Log.Warnf("The cluster refused the hosts %q that the owners of project %s approved: %v", want, c.Project, err)
+		return held, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("set the approved hosts of the root of project %s: %w", c.Project, err)
+	}
+	return want, nil
 }
 
 // patchRoot merges spec into the root's. The resourceVersion makes the patch
@@ -720,10 +770,12 @@ func (h *Handlers) answer(c delegation.Claims, state delegationv1.Answer_State, 
 }
 
 // applied answers an owner change that is on the cluster, with the
-// capabilities that the cluster holds as enabled by the project's owners.
-func (h *Handlers) applied(c delegation.Claims, msg string, enabled []string) error {
+// capabilities that the cluster holds as enabled by the project's owners, and
+// what became of the hosts they approved, of which the cluster holds held.
+func (h *Handlers) applied(c delegation.Claims, msg string, enabled []string, hosts hostApprovals, held []string) error {
 	a := answerTo(c, delegationv1.Answer_STATE_APPLIED, 0, msg)
 	a.EnabledCapabilities = enabled
+	hosts.answer(a, c, held)
 	return h.Reporter.Answer(a)
 }
 

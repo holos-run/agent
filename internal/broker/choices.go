@@ -31,16 +31,17 @@ const (
 	// of a project claimed in git. The distro's guard lets nobody else.
 	EnabledCapabilitiesAnnotation = "holos.run/enabled-capabilities"
 	// EnabledCapabilitiesRevisionAnnotation is the counter of the owner
-	// change that the annotation above came from, on the namespace of a
-	// project claimed in git, which has no root to hold it.
+	// change that the annotation above and ApprovedHostsAnnotation came from,
+	// on the namespace of a project claimed in git, which has no root to hold
+	// it.
 	EnabledCapabilitiesRevisionAnnotation = "console.holos.run/enabled-capabilities-revision"
 )
 
 // gitOwnerChange acts on an owner change of a project the broker holds no claim
-// of. When the project is claimed in git, it writes what the change enables to
-// the annotations of the project's namespace, and nothing else: git says who the
-// project's people are and what it is called, whatever the change says of
-// them. Of any other project it does nothing.
+// of. When the project is claimed in git, it writes what the change enables,
+// and the hosts it approves, to the annotations of the project's namespace, and
+// nothing else: git says who the project's people are and what it is called,
+// whatever the change says of them. Of any other project it does nothing.
 //
 // The change names the person who made the last choice. The broker takes a new
 // choice only from a person that git names as an owner, in the file that the
@@ -71,7 +72,9 @@ func (h *Handlers) gitOwnerChange(ctx context.Context, c delegation.Claims) erro
 				ProjectLabel, ns.GetLabels()[ProjectLabel], RootNamespaceLabel, ns.GetLabels()[RootNamespaceLabel]))
 	}
 
-	enabled := splitCapabilities(ns.GetAnnotations()[EnabledCapabilitiesAnnotation])
+	enabled := splitList(ns.GetAnnotations()[EnabledCapabilitiesAnnotation])
+	open := splitList(ns.GetAnnotations()[ApprovedHostsAnnotation])
+	hosts := h.hostApprovals(c, open)
 	var rev int64
 	if v := ns.GetAnnotations()[EnabledCapabilitiesRevisionAnnotation]; v != "" {
 		if rev, err = strconv.ParseInt(v, 10, 64); err != nil {
@@ -79,26 +82,39 @@ func (h *Handlers) gitOwnerChange(ctx context.Context, c delegation.Claims) erro
 			rev = 0
 		}
 	}
+	owner := slices.Contains(owners, strings.ToLower(c.Email))
+	// same is whether the change was applied already. A person who is an owner
+	// no more made it while they were one, so it stands, and the lists of the
+	// platform team can close a host of it. It opens none then.
+	same := c.OwnersGeneration == rev && slices.Equal(enabled, c.EnabledCapabilities)
+	if same && !owner {
+		hosts.want = slices.DeleteFunc(hosts.want, func(k string) bool { return !slices.Contains(open, k) })
+	}
 	switch {
 	case c.OwnersGeneration < rev:
 		return h.refuseRecord(c, delegationv1.Answer_REASON_COUNTER_STALE, wordsStale,
 			fmt.Sprintf("the namespace holds the choices of owner change %d, and the record is %d", rev, c.OwnersGeneration))
-	case c.OwnersGeneration == rev && slices.Equal(enabled, c.EnabledCapabilities):
-		// Held already, so a person who is an owner no more made it while
-		// they were one.
-		return h.applied(c, wordsChoicesHeld, enabled)
-	case !slices.Contains(owners, strings.ToLower(c.Email)):
+	case same && slices.Equal(open, hosts.want):
+		h.recordHosts(c, hosts, open, open)
+		return h.applied(c, wordsChoicesHeld, enabled, hosts, open)
+	case !same && !owner:
 		return h.refuseRecord(c, delegationv1.Answer_REASON_NOT_AN_OWNER, wordsNotGitOwner,
 			fmt.Sprintf("%s is not among the owners that git gives the project", c.Email))
 	}
 
+	annotations := map[string]any{
+		EnabledCapabilitiesAnnotation:         textOrNull(strings.Join(c.EnabledCapabilities, ",")),
+		EnabledCapabilitiesRevisionAnnotation: strconv.FormatInt(c.OwnersGeneration, 10),
+	}
+	openNow := open
+	if !slices.Equal(open, hosts.want) {
+		openNow = hosts.want
+		annotations[ApprovedHostsAnnotation] = textOrNull(strings.Join(hosts.want, ","))
+	}
 	patch, err := json.Marshal(map[string]any{"metadata": map[string]any{
 		"uid":             ns.GetUID(),
 		"resourceVersion": ns.GetResourceVersion(),
-		"annotations": map[string]any{
-			EnabledCapabilitiesAnnotation:         textOrNull(strings.Join(c.EnabledCapabilities, ",")),
-			EnabledCapabilitiesRevisionAnnotation: strconv.FormatInt(c.OwnersGeneration, 10),
-		},
+		"annotations":     annotations,
 	}})
 	if err != nil {
 		return err
@@ -112,7 +128,8 @@ func (h *Handlers) gitOwnerChange(ctx context.Context, c delegation.Claims) erro
 		return fmt.Errorf("annotate the namespace %s: %w", project, err)
 	}
 	h.Log.Infof("Applied owner change %d by %s to the namespace of project %s, which git claims: enabled capabilities %q", c.OwnersGeneration, c.Email, project, c.EnabledCapabilities)
-	return h.applied(c, wordsChoicesHeld, c.EnabledCapabilities)
+	h.recordHosts(c, hosts, open, openNow)
+	return h.applied(c, wordsChoicesHeld, c.EnabledCapabilities, hosts, openNow)
 }
 
 // gitOwners returns the owners of a project claimed in git, in lower case, and
@@ -133,9 +150,9 @@ func (h *Handlers) gitOwners(project string) (owners []string, ok bool, err erro
 	return nil, false, nil
 }
 
-// splitCapabilities returns the entries of the annotation
-// EnabledCapabilitiesAnnotation, sorted.
-func splitCapabilities(v string) []string {
+// splitList returns the entries of an annotation that joins them with commas,
+// sorted.
+func splitList(v string) []string {
 	if v == "" {
 		return nil
 	}

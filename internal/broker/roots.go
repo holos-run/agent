@@ -58,6 +58,13 @@ const (
 // EnabledCapabilitiesAnnotation of the project's namespace.
 const EnabledCapabilitiesField = "enabledCapabilities"
 
+// ApprovedHostsField is the spec field of a root that lists the hosts outside
+// the cluster that the project's owners approved, each as
+// delegation.HostApproval.String, which the broker writes from an owner change
+// too. KRO copies it to the annotation ApprovedHostsAnnotation of the project's
+// namespace.
+const ApprovedHostsField = "approvedHosts"
+
 // The states KRO writes to an instance's status.state, and the condition it
 // is ready by.
 const (
@@ -111,6 +118,17 @@ func rootCapabilities(u *unstructured.Unstructured) ([]string, error) {
 	list, _, err := unstructured.NestedStringSlice(u.Object, "spec", EnabledCapabilitiesField)
 	if err != nil {
 		return nil, fmt.Errorf("spec.%s of %s %s: %w", EnabledCapabilitiesField, RootKind, u.GetName(), err)
+	}
+	slices.Sort(list)
+	return slices.Compact(list), nil
+}
+
+// rootHosts returns the hosts that a root lists as approved by the project's
+// owners, sorted.
+func rootHosts(u *unstructured.Unstructured) ([]string, error) {
+	list, _, err := unstructured.NestedStringSlice(u.Object, "spec", ApprovedHostsField)
+	if err != nil {
+		return nil, fmt.Errorf("spec.%s of %s %s: %w", ApprovedHostsField, RootKind, u.GetName(), err)
 	}
 	slices.Sort(list)
 	return slices.Compact(list), nil

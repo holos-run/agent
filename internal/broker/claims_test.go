@@ -757,6 +757,8 @@ func TestHandlersAgainstAPIServer(t *testing.T) {
 
 	t.Run("an owner change carries what the owners enabled", w.testRootChoices)
 	t.Run("a project claimed in git holds what its owners enabled", w.testGitChoices)
+	t.Run("an owner change carries the hosts the owners approved", w.testRootHosts)
+	t.Run("a project claimed in git holds the hosts its owners approved", w.testGitHosts)
 
 	t.Run("a release that does not verify is dropped", func(t *testing.T) {
 		h, sub := w.handlers(true)

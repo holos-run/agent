@@ -202,10 +202,28 @@ fields.all(f, f in [
   "request_id", "state", "reason", "message", "purpose", "object",
   "object.project", "object.placement", "object.api_group", "object.kind",
   "object.name", "owners_generation", "answer_time", "placement_generation",
-  "enabled_capabilities"
+  "enabled_capabilities",
+  "host_approvals", "host_approvals.kind", "host_approvals.name",
+  "host_approvals.host",
+  "refused_host_approvals", "refused_host_approvals.reason",
+  "refused_host_approvals.approval", "refused_host_approvals.approval.kind",
+  "refused_host_approvals.approval.name",
+  "refused_host_approvals.approval.host"
 ]) &&
 message.enabled_capabilities.size() <= 200 &&
 message.enabled_capabilities.all(c, c.matches("^[a-z0-9-]{1,63}$")) &&
+message.host_approvals.size() <= 100 &&
+message.host_approvals.all(a,
+  a.kind.matches("^[A-Za-z0-9]{1,63}$") &&
+  a.name.matches("^[A-Za-z0-9._-]{1,253}$") &&
+  a.host.matches("^[a-z0-9.-]{1,253}$")
+) &&
+message.refused_host_approvals.size() <= 100 &&
+message.refused_host_approvals.all(r,
+  r.approval.kind.matches("^[A-Za-z0-9]{1,63}$") &&
+  r.approval.name.matches("^[A-Za-z0-9._-]{1,253}$") &&
+  r.approval.host.matches("^[a-z0-9.-]{1,253}$")
+) &&
 message.request_id.matches("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$") &&
 message.object.project.matches("^[a-z0-9-]{0,63}$") &&
 message.object.placement.matches("^[a-z0-9-]{0,63}$") &&
@@ -243,15 +261,16 @@ message.message in [
 
 **The claim policy**, which the console shows on the cluster's page. It also
 says which roles the broker gives people, and that it takes a project's name
-and description, what its owners enabled, and the changes of forms. It never
-holds any of them.
+and description, what its owners enabled, the changes of forms, and the hosts
+that owners approved. It never holds any of them.
 
 ```
 subject == "holos.console.broker.claimpolicy" &&
 fields.all(f, f in [
   "allowed_domains", "allowed_emails", "max_projects_per_person",
   "max_projects", "hold_duration", "report_time", "project_roles",
-  "project_details", "project_capabilities", "form_changes"
+  "project_details", "project_capabilities", "form_changes",
+  "host_approvals"
 ]) &&
 message.allowed_domains.all(d, d.matches("^[a-z0-9.-]{1,253}$")) &&
 message.allowed_emails.all(m, size(m) <= 254 && m.matches("^[^@[:space:][:cntrl:]]+@[^@[:space:][:cntrl:]]+$"))
@@ -570,10 +589,34 @@ to a project: only your platform team does that. It holds back nobody's access
 either, as with the name. The answer to an owner change has the list that the
 root holds, so the console shows a choice as made only once it is there.
 
+**The hosts the owners approved.** An owner of a project approves a host
+outside the cluster for one app or agent, or takes the approval back. The change
+carries the whole list for this cluster, and who approved each. The broker
+compares it with [what your platform team denies](#the-hosts-that-no-owner-can-approve)
+and sets the rest as `spec.approvedHosts`, which the root definition writes to
+the project's namespace, as the annotation `holos.run/approved-hosts`: each as
+`{kind}/{name}/{host}`, such as `EgressPolicy/payments/api.example.com`, with a
+comma between two. The platform's admission rule of outside hosts reads it
+there, and still refuses a host that you deny. The cluster keeps the approvals
+when the console cannot be reached.
+
+The answer to an owner change has the approvals that the root holds, and each
+other one with a reason: `DENIED`, `MODEL_PROVIDER`, `IN_CLUSTER` for a name in
+the cluster, `KIND` for a kind that takes no approval, and `NOT_TAKEN` when the
+cluster refused the list or the broker cannot read what you deny. An approval
+that is refused holds nothing else back.
+
+The log has a line for each approval that is applied, refused or taken back, with
+the fields `event.name`, `holos.project`, `client.service.name` and
+`client.service.kind` of the app, `server.address`, the host, and
+`holos.approver`, the ID of the owner in the console, never their email. The
+line of one that is taken back does not say who did it, since the change does
+not.
+
 **A project claimed in git** has no root and no claim. Of an owner change of
-one, the broker takes the enabled capabilities alone, and leaves its people and
-its name to git. It writes the list to the same annotation of the project's
-namespace, and the counter to `console.holos.run/enabled-capabilities-revision`
+one, the broker takes the enabled capabilities and the approved hosts alone, and
+leaves its people and its name to git. It writes the lists to the same
+annotations of the project's namespace, and the counter to `console.holos.run/enabled-capabilities-revision`
 beside it. It takes a new choice only from a person whom the file of
 [the projects claimed in git](#the-projects-claimed-in-git) names as an owner,
 and answers `NOT_AN_OWNER` for any other, whatever the console signed. A choice
@@ -593,7 +636,9 @@ They do not hold the project back. It reports the `ClaimPolicy` on
 `holos.console.broker.claimpolicy` at its start and whenever it changes, with
 the project roles it gives people beside owner, `project_details` and
 `project_capabilities`, since the console signs a name and description, and what
-the owners enabled, only for a broker that takes them.
+the owners enabled, only for a broker that takes them. `host_approvals` says the
+same of the hosts that owners approve, and is false where the broker has no file
+of the hosts that you deny.
 
 ## What the cluster offers
 
@@ -644,6 +689,34 @@ reports of claims and at a lower priority.
 The broker needs get, list and watch on `capabilities.api.holos.run` in the
 namespace of the Holos API. The distribution's package grants them.
 `holos-broker.yaml` does not, since that namespace may not exist.
+
+## The hosts that no owner can approve
+
+The broker takes an owner's approval of a host only where it can tell which
+hosts your platform team denies. It reads them from the file
+`HOLOS_BROKER_HOST_LISTS_FILE`, which the distribution's package renders from
+the lists in git and mounts in the pod. The file is JSON:
+
+```json
+{
+  "kinds": ["EgressPolicy", "Pod", "Workload"],
+  "inCluster": "^(.*[.]svc|.*[.]cluster[.]local)$",
+  "modelProviders": "^(api[.]models[.]example)$",
+  "denied": "^([-*a-z0-9_.]*[.]files[.]example[.]net)$",
+  "projects": {"shop": "^(packages[.]example[.]com)$"}
+}
+```
+
+`kinds` are the kinds of object that an owner can approve a host for. Each other
+field is a regular expression of a whole name, `^(...)$`, the same text as in
+the admission rule. `^()$` matches none. `projects` adds to `denied` for one
+project. The broker takes no new approval while it cannot read the file, or while
+a field is missing, and keeps the ones that are open.
+
+It reads the file again for each owner change, and the console signs each change
+again every few minutes. So once you deny a host in git, the broker takes the
+approval of it from the project within minutes, and says so to the console. The
+admission rule refuses the host as soon as the rule itself is on the cluster.
 
 ## The projects claimed in git
 
@@ -1097,6 +1170,7 @@ words of the platform engineer who installed the broker.
 | `HOLOS_BROKER_CONNECTOR_CLOUD_REACHABLE` | `true` where Claude's cloud can reach that address. Default `false`. |
 | `HOLOS_BROKER_HOLOS_API_NAMESPACE` | The namespace of the Holos API, whose `Capability` objects the broker reports. Default `holos-api`. |
 | `HOLOS_BROKER_GIT_PROJECTS_FILE` | The file of [the projects claimed in git](#the-projects-claimed-in-git), which the distribution's package mounts. Empty is none, and the broker then reports none. |
+| `HOLOS_BROKER_HOST_LISTS_FILE` | The file of [the hosts that no owner can approve](#the-hosts-that-no-owner-can-approve), which the distribution's package mounts. Empty is none, and the broker then takes no approval of a host. |
 | `HOLOS_BROKER_SITES_NAMESPACE` | The ingress gateway's namespace, where the broker deletes [the Secret of a deleted project's certificate](#releases-and-the-hold). It needs `delete` on Secrets there, which `holos-broker.yaml` does not grant and the distribution's package does, with an admission policy that holds it to those Secrets. Empty where the cluster has no static sites, and the broker then deletes none. |
 | `HOLOS_BROKER_CONSTRAINED_IMPERSONATION` | `false` where the cluster's API server has no constrained impersonation, so the broker creates a root as itself. Default `true`. |
 | `KUBECONFIG` | Read only outside a pod: the kubeconfig to reach the API with. In a pod the broker uses its ServiceAccount. |
