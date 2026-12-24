@@ -97,6 +97,30 @@ func (s *snapshots) sets(t *testing.T) [][]*consolev1.CapabilityReport {
 	return sets
 }
 
+// TestUseMethod: the Holos API of the cluster says how a capability is used, and
+// an older one leaves it to the instructions.
+func TestUseMethod(t *testing.T) {
+	const connector, kubectl = consolev1.Capability_USE_METHOD_CONNECTOR, consolev1.Capability_USE_METHOD_KUBECTL
+	for _, tc := range []struct {
+		said, instructions string
+		want               consolev1.Capability_UseMethod
+	}{
+		{"Connector", "x", connector},
+		{"Kubectl", "", kubectl},
+		{"", "x", kubectl},
+		{"", "", connector},
+		{"Telnet", "x", kubectl},
+	} {
+		u := capability("db", map[string]any{"instructions": tc.instructions})
+		if err := unstructured.SetNestedField(u.Object, tc.said, "status", "useMethod"); err != nil {
+			t.Fatal(err)
+		}
+		if got := reportedCapability(u, func(string) bool { return true }).GetUseMethod(); got != tc.want {
+			t.Errorf("status %q with instructions %q: got %v, want %v", tc.said, tc.instructions, got, tc.want)
+		}
+	}
+}
+
 // TestReportedCapability: what the broker says of an object, and what it
 // never says.
 func TestReportedCapability(t *testing.T) {
