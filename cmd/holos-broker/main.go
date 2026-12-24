@@ -129,6 +129,11 @@ const (
 	// distro's package mounts. It is empty where the package gives none.
 	gitProjectsEnv = "HOLOS_BROKER_GIT_PROJECTS_FILE"
 
+	// hostListsEnv is the file of the hosts outside the cluster that no owner
+	// of a project can approve, which the distro's package mounts. It is empty
+	// where the package gives none, and the broker then takes no approval.
+	hostListsEnv = "HOLOS_BROKER_HOST_LISTS_FILE"
+
 	// sitesNamespaceEnv is the ingress gateway's namespace, where the broker
 	// deletes the Secret of the certificate of a deleted project's static
 	// sites. It is empty where the cluster has no static sites.
@@ -418,6 +423,7 @@ func handlers(getenv func(string) string, client kubernetes.Interface, dyn dynam
 		Namespace:                namespace,
 		SitesNamespace:           getenv(sitesNamespaceEnv),
 		GitProjects:              broker.GitProjectsFile(getenv(gitProjectsEnv)),
+		HostLists:                broker.HostListsFile(getenv(hostListsEnv)),
 		Store:                    &broker.PlacementStore{Client: client, Namespace: namespace, Changed: make(chan struct{}, 1)},
 		Log:                      log.WithField("component", "holos_broker"),
 	}, nil

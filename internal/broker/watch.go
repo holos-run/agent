@@ -63,6 +63,8 @@ func (h *Handlers) Run(ctx context.Context) {
 		m := p.Proto()
 		// The console sends a form's change to such a broker alone.
 		m.FormChanges = h.Forms != nil
+		// And the hosts that owners approve.
+		m.HostApprovals = h.HostLists != nil
 		if last != nil && proto.Equal(m, last) {
 			return
 		}

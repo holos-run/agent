@@ -48,10 +48,28 @@ fields.all(f, f in [
   "request_id", "state", "reason", "message", "purpose", "object",
   "object.project", "object.placement", "object.api_group", "object.kind",
   "object.name", "owners_generation", "answer_time", "placement_generation",
-  "enabled_capabilities"
+  "enabled_capabilities",
+  "host_approvals", "host_approvals.kind", "host_approvals.name",
+  "host_approvals.host",
+  "refused_host_approvals", "refused_host_approvals.reason",
+  "refused_host_approvals.approval", "refused_host_approvals.approval.kind",
+  "refused_host_approvals.approval.name",
+  "refused_host_approvals.approval.host"
 ]) &&
 message.enabled_capabilities.size() <= 200 &&
 message.enabled_capabilities.all(c, c.matches("^[a-z0-9-]{1,63}$")) &&
+message.host_approvals.size() <= 100 &&
+message.host_approvals.all(a,
+  a.kind.matches("^[A-Za-z0-9]{1,63}$") &&
+  a.name.matches("^[A-Za-z0-9._-]{1,253}$") &&
+  a.host.matches("^[a-z0-9.-]{1,253}$")
+) &&
+message.refused_host_approvals.size() <= 100 &&
+message.refused_host_approvals.all(r,
+  r.approval.kind.matches("^[A-Za-z0-9]{1,63}$") &&
+  r.approval.name.matches("^[A-Za-z0-9._-]{1,253}$") &&
+  r.approval.host.matches("^[a-z0-9.-]{1,253}$")
+) &&
 message.request_id.matches("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$") &&
 message.object.project.matches("^[a-z0-9-]{0,63}$") &&
 message.object.placement.matches("^[a-z0-9-]{0,63}$") &&
@@ -65,13 +83,14 @@ message.message in [
 
 // ClaimPolicyRule allows a ClaimPolicy, which the console needs to show who
 // may claim, and to know which roles this broker gives people and whether it
-// takes a project's name and description, what its owners enabled, and the
-// changes of forms.
+// takes a project's name and description, what its owners enabled, the changes
+// of forms, and the hosts that owners approved.
 const ClaimPolicyRule = `subject == "holos.console.broker.claimpolicy" &&
 fields.all(f, f in [
   "allowed_domains", "allowed_emails", "max_projects_per_person",
   "max_projects", "hold_duration", "report_time", "project_roles",
-  "project_details", "project_capabilities", "form_changes"
+  "project_details", "project_capabilities", "form_changes",
+  "host_approvals"
 ]) &&
 message.allowed_domains.all(d, d.matches("^[a-z0-9.-]{1,253}$")) &&
 message.allowed_emails.all(m, size(m) <= 254 && m.matches("^[^@[:space:][:cntrl:]]+@[^@[:space:][:cntrl:]]+$"))`
@@ -302,6 +321,11 @@ func Samples() []Sample {
 			AnswerTime:          at,
 			PlacementGeneration: 2,
 			EnabledCapabilities: []string{"static-sites"},
+			HostApprovals:       []*delegationv1.HostApproval{{Kind: "EgressPolicy", Name: "payments", Host: "api.example.com"}},
+			RefusedHostApprovals: []*delegationv1.Answer_RefusedHostApproval{{
+				Approval: &delegationv1.HostApproval{Kind: "Workload", Name: "web", Host: "files.example.net"},
+				Reason:   delegationv1.Answer_RefusedHostApproval_REASON_DENIED,
+			}},
 		}},
 		{delegation.ClaimPolicySubject, &consolev1.ClaimPolicy{
 			AllowedDomains:       []string{"example.com"},
@@ -314,6 +338,7 @@ func Samples() []Sample {
 			ProjectDetails:       true,
 			ProjectCapabilities:  true,
 			FormChanges:          true,
+			HostApprovals:        true,
 		}},
 		{delegation.CapabilitiesSubject, &consolev1.CapabilityReport{
 			SetNumber: at.GetSeconds(),

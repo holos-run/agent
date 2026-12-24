@@ -52,16 +52,6 @@ func (w *world) testRootChoices(t *testing.T) {
 			t.Fatalf("the root holds %q and viewers %q at %d (%v), want %q and %q at %d", got, m.Viewers, rev, err, want, viewers, gen)
 		}
 	}
-	served := func(want bool) {
-		t.Helper()
-		eventually(t, "the root definition is served", func() bool {
-			u := w.root(project)
-			_ = unstructured.SetNestedStringSlice(u.Object, []string{"x"}, "spec", EnabledCapabilitiesField)
-			_, err := w.adminDyn.Resource(RootResourceVersion).Update(ctx, u, metav1.UpdateOptions{DryRun: []string{metav1.DryRunAll}, FieldValidation: metav1.FieldValidationStrict})
-			return (err == nil) == want
-		})
-	}
-
 	two := []string{"cache", "database"}
 	apply(1, nil, nil, nil)
 	apply(2, nil, two, two)
@@ -82,7 +72,7 @@ func (w *world) testRootChoices(t *testing.T) {
 	props := schema.OpenAPIV3Schema.Properties["spec"].Properties
 	props[ViewersField], props[DisplayNameField] = props[OwnersField], apiextensionsv1.JSONSchemaProps{Type: "string"}
 	w.setRootSchema(schema)
-	served(false)
+	w.rootFieldServed(t, project, EnabledCapabilitiesField, false)
 	bob := []string{"bob@example.com"}
 	apply(5, bob, two, nil)
 	apply(5, bob, two, nil)
@@ -90,8 +80,20 @@ func (w *world) testRootChoices(t *testing.T) {
 		t.Fatalf("the root has the name %q: the refused list held it back", name)
 	}
 	w.setRootSchema(openSchema())
-	served(true)
+	w.rootFieldServed(t, project, EnabledCapabilitiesField, true)
 	apply(5, bob, two, two)
+}
+
+// rootFieldServed waits until the root definition has the list field, or has it
+// no more.
+func (w *world) rootFieldServed(t *testing.T, project, field string, want bool) {
+	t.Helper()
+	eventually(t, "the root definition is served", func() bool {
+		u := w.root(project)
+		_ = unstructured.SetNestedStringSlice(u.Object, []string{"x"}, "spec", field)
+		_, err := w.adminDyn.Resource(RootResourceVersion).Update(t.Context(), u, metav1.UpdateOptions{DryRun: []string{metav1.DryRunAll}, FieldValidation: metav1.FieldValidationStrict})
+		return (err == nil) == want
+	})
 }
 
 // testGitChoices is a part of TestHandlersAgainstAPIServer: a project the
