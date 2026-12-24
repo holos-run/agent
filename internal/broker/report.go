@@ -31,8 +31,8 @@ const (
 	submissionPriority = 2
 )
 
-// The submissions of a set of capabilities, and of the projects claimed in
-// git, wait at most SnapshotTTL, since a newer one replaces it, at the priority snapshotPriority. Machine Room's
+// The submissions of a set of capabilities, of the projects claimed in git, and
+// of the counts of each day wait at most SnapshotTTL, since a newer one replaces it, at the priority snapshotPriority. Machine Room's
 // spool holds a number of messages for each priority, so they take no room
 // there from the reports of claims. Past the spool they wait with those in
 // one stream, so neither is submitted while the uplink is down.
@@ -63,7 +63,8 @@ type Submitter interface {
 // made from what the report says, not when: a handler that acts on a
 // replayed record and reports the same outcome again sends a duplicate the
 // streams drop. A set of capabilities, a report of the projects claimed in
-// git and one of what a project made are the exceptions: their IDs come from their number, so that an equal
+// git, one of what a project made and one of the counts of a day are the
+// exceptions: their IDs come from their number or their time, so that an equal
 // one an hour later is not dropped.
 //
 // Everything passes the outbound allowlist first. A message it denies is
@@ -73,8 +74,8 @@ type Submitter interface {
 // work, such as the end of a hold. The condition Publishing says so.
 type Reporter struct {
 	Submitter Submitter
-	// Snapshots submits the sets of capabilities and the projects claimed in
-	// git.
+	// Snapshots submits the sets of capabilities, the projects claimed in git
+	// and the counts of each day.
 	Snapshots Submitter
 	// Objects submits what each project made.
 	Objects Submitter
@@ -185,6 +186,14 @@ func (r *Reporter) ReportGitProjects(m *consolev1.GitProjectsReport) error {
 func (r *Reporter) ReportProjectObjects(m *consolev1.ProjectObjectsReport) error {
 	id := "objects/" + m.GetProjectId() + "/" + strconv.FormatInt(m.GetReportNumber(), 10)
 	return r.publish(r.Objects, delegation.ProjectObjectsSubject, id, m)
+}
+
+// ReportCapabilityUsage sends the counts of a day, the part-th message of them, on
+// delegation.CapabilityUsageSubject. Its ID is made from the day, the time and
+// the part, and it returns the allowlist's error too.
+func (r *Reporter) ReportCapabilityUsage(m *consolev1.CapabilityUsageReport, part int) error {
+	id := fmt.Sprintf("usage/%s/%d/%d", m.GetDay(), m.GetReportTime().AsTime().UnixNano(), part)
+	return r.publish(r.Snapshots, delegation.CapabilityUsageSubject, id, m)
 }
 
 func (r *Reporter) submit(subject, id string, m proto.Message) error {

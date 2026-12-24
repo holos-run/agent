@@ -24,6 +24,7 @@ import (
 	"github.com/sirupsen/logrus"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/metadata"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 
@@ -56,18 +57,10 @@ const APITimeout = 15 * time.Second
 // by APITimeout. The dynamic client has no such bound, since a watch is
 // meant to last.
 func KubeClients(userAgent string) (kubernetes.Interface, dynamic.Interface, error) {
-	cfg, err := rest.InClusterConfig()
-	if errors.Is(err, rest.ErrNotInCluster) {
-		path := os.Getenv(clientcmd.RecommendedConfigPathEnvVar)
-		if path == "" {
-			return nil, nil, fmt.Errorf("not in a Kubernetes pod, and %s is not set", clientcmd.RecommendedConfigPathEnvVar)
-		}
-		cfg, err = clientcmd.BuildConfigFromFlags("", path)
-	}
+	cfg, err := kubeConfig(userAgent)
 	if err != nil {
-		return nil, nil, fmt.Errorf("configure the Kubernetes client: %w", err)
+		return nil, nil, err
 	}
-	cfg.UserAgent = userAgent
 	dyn, err := dynamic.NewForConfig(cfg)
 	if err != nil {
 		return nil, nil, fmt.Errorf("configure the Kubernetes client: %w", err)
@@ -78,6 +71,36 @@ func KubeClients(userAgent string) (kubernetes.Interface, dynamic.Interface, err
 		return nil, nil, fmt.Errorf("configure the Kubernetes client: %w", err)
 	}
 	return client, dyn, nil
+}
+
+// KubeMetadata returns a client of the API that KubeClients reaches which asks for
+// the metadata of objects alone.
+func KubeMetadata(userAgent string) (metadata.Interface, error) {
+	cfg, err := kubeConfig(userAgent)
+	if err != nil {
+		return nil, err
+	}
+	client, err := metadata.NewForConfig(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("configure the Kubernetes client: %w", err)
+	}
+	return client, nil
+}
+
+func kubeConfig(userAgent string) (*rest.Config, error) {
+	cfg, err := rest.InClusterConfig()
+	if errors.Is(err, rest.ErrNotInCluster) {
+		path := os.Getenv(clientcmd.RecommendedConfigPathEnvVar)
+		if path == "" {
+			return nil, fmt.Errorf("not in a Kubernetes pod, and %s is not set", clientcmd.RecommendedConfigPathEnvVar)
+		}
+		cfg, err = clientcmd.BuildConfigFromFlags("", path)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("configure the Kubernetes client: %w", err)
+	}
+	cfg.UserAgent = userAgent
+	return cfg, nil
 }
 
 // CheckConfigDir returns an error if Machine Room cannot use dir as its

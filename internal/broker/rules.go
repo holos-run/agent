@@ -212,6 +212,35 @@ message.lists.all(l,
 // the largest report, of catalog.MaxReportBytes.
 const projectObjectsCost = 20_000_000
 
+// CapabilityUsageRule allows a CapabilityUsageReport: numbers, for the names of
+// the kinds that the platform team's capabilities offer and the IDs of projects.
+const CapabilityUsageRule = `subject == "holos.console.broker.usage" &&
+fields.all(f, f in [
+  "day", "report_time",
+  "kinds", "kinds.capability_id", "kinds.group", "kinds.resource",
+  "not_counted", "not_counted.capability_id", "not_counted.group",
+  "not_counted.resource",
+  "projects", "projects.project_id", "projects.source",
+  "projects.counts", "projects.counts.kind_number", "projects.counts.count",
+  "projects.not_counted_kind_numbers"
+]) &&
+message.day.matches("^[0-9]{4}-[0-9]{2}-[0-9]{2}$") &&
+message.kinds.all(k,
+  k.capability_id.matches("^[a-z0-9-]{1,63}$") &&
+  k.group.matches("^[a-z0-9.-]{1,253}$") &&
+  k.resource.matches("^[a-z0-9-]{1,63}$")
+) &&
+message.not_counted.all(k,
+  k.capability_id.matches("^[a-z0-9-]{1,63}$") &&
+  k.group.matches("^[a-z0-9.-]{1,253}$") &&
+  k.resource.matches("^[a-z0-9-]{1,63}$")
+) &&
+message.projects.all(p, p.project_id.matches("^[a-z0-9-]{1,63}$"))`
+
+// capabilityUsageCost is the most that CapabilityUsageRule may cost: enough for
+// the largest report, of catalog.MaxUsageBytes.
+const capabilityUsageCost = 20_000_000
+
 // quoteWords returns the sentences as the entries of a CEL list, the empty
 // one first, one on each line.
 func quoteWords(words []string) string {
@@ -226,7 +255,7 @@ func quoteWords(words []string) string {
 func Publisher() allowlist.Publisher {
 	return allowlist.Publisher{
 		Name:     "holos_broker",
-		Messages: []proto.Message{&consolev1.PlacementReport{}, &delegationv1.Answer{}, &consolev1.ClaimPolicy{}, &consolev1.CapabilityReport{}, &consolev1.GitProjectsReport{}, &consolev1.ProjectObjectsReport{}},
+		Messages: []proto.Message{&consolev1.PlacementReport{}, &delegationv1.Answer{}, &consolev1.ClaimPolicy{}, &consolev1.CapabilityReport{}, &consolev1.GitProjectsReport{}, &consolev1.ProjectObjectsReport{}, &consolev1.CapabilityUsageReport{}},
 		Rules: []allowlist.Rule{
 			{Name: "placement-report", Expression: PlacementRule},
 			{Name: "answer", Expression: AnswerRule},
@@ -234,6 +263,7 @@ func Publisher() allowlist.Publisher {
 			{Name: "capability-report", Expression: CapabilityRule, CostLimit: capabilityCost},
 			{Name: "git-projects-report", Expression: GitProjectsRule, CostLimit: gitProjectsCost},
 			{Name: "project-objects-report", Expression: ProjectObjectsRule, CostLimit: projectObjectsCost},
+			{Name: "capability-usage-report", Expression: CapabilityUsageRule, CostLimit: capabilityUsageCost},
 		},
 	}
 }
@@ -357,6 +387,22 @@ func Samples() []Sample {
 				}},
 			}, {
 				CapabilityId: "database", Group: "api.example.com", Resource: "databases", Unreadable: true,
+			}},
+			ReportTime: at,
+		}},
+		{delegation.CapabilityUsageSubject, &consolev1.CapabilityUsageReport{
+			Day: "2026-01-02",
+			Kinds: []*consolev1.CapabilityUsageReport_ReportedKind{
+				{CapabilityId: "caches", Group: "api.example.com", Resource: "caches"},
+				{CapabilityId: "static-sites", Group: "api.example.com", Resource: "sites"},
+			},
+			NotCounted: []*consolev1.CapabilityUsageReport_ReportedKind{{CapabilityId: "database", Group: "api.example.com", Resource: "databases"}},
+			Projects: []*consolev1.CapabilityUsageReport_ReportedProject{{
+				ProjectId: "my-project",
+				Source:    consolev1.ProjectObjectsReport_SOURCE_CONSOLE,
+				Counts:    []*consolev1.CapabilityUsageReport_ReportedCount{{KindNumber: 2, Count: 3}},
+
+				NotCountedKindNumbers: []int32{1},
 			}},
 			ReportTime: at,
 		}},

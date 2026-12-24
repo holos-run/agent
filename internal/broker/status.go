@@ -65,6 +65,7 @@ func InitialConditions() []status.Condition {
 		{Type: Reported, Status: status.Unknown, Reason: status.Starting, Message: "the broker has not read what the cluster offers its projects yet"},
 		{Type: GitProjectsReported, Status: status.Unknown, Reason: status.Starting, Message: "the broker has not read the projects claimed in git yet"},
 		{Type: ProjectObjectsReported, Status: status.Unknown, Reason: status.Starting, Message: "the broker has not read what the projects made yet"},
+		{Type: UsageReported, Status: status.Unknown, Reason: status.Starting, Message: "the broker has not counted what the projects made yet"},
 	}
 }
 
@@ -123,6 +124,9 @@ func brokerRemedies() map[status.Reason]string {
 		ProjectObjectsWaiting:           "",
 		ProjectObjectsUnreadable:        "let the broker's ServiceAccount get, list and watch the kinds that the condition names, with the ClusterRole that the package of the capability brings, or take the list out of the Capability object; until then the console says that it cannot read them",
 		ProjectObjectsNotSent:           "read the conditions UplinkConnected and Publishing and the broker's log: " + logs + "; until then the console keeps the last report of each project, and calls it old after two hours",
+		UsageNotCounted:                 "let the broker's ServiceAccount list the kinds that the condition names, with the ClusterRole that the package of the capability brings, or take the kind out of the Capability object; until then the console has no count of it",
+		UsageNotKept:                    "check the broker's volume and its log: " + logs + "; until then a restart of the broker can lose the highest count of the day",
+		UsageNotSent:                    "read the conditions UplinkConnected and Publishing and the broker's log: " + logs + "; each report has the last seven days, so a shorter gap is made good",
 		Pinned:                          "",
 		EmergencyUpdateOff:              "",
 		EmergencyUpdateDeclined:         "update the broker's pin in git to the release the update names, or later",

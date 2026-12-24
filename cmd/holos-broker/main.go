@@ -198,6 +198,10 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	meta, err := site.KubeMetadata("holos-broker/" + version)
+	if err != nil {
+		return err
+	}
 	releaseKey, err := brokerReleaseKey(os.Getenv)
 	if err != nil {
 		return err
@@ -305,8 +309,20 @@ func run() error {
 			Log:         log.WithField("component", "holos_project_objects"),
 		}
 		go objects.Run(ctx)
+		usage := &broker.Usage{
+			Metadata:    meta,
+			Discovery:   catalog.Discovery,
+			Store:       catalog.Store,
+			GitProjects: catalog.GitProjects,
+			File:        filepath.Join(configDir, layout.UsageFile),
+			Conditions:  conditions,
+			Reporter:    r,
+			UplinkDown:  catalog.UplinkDown,
+			Log:         log.WithField("component", "holos_usage"),
+		}
+		go usage.Run(ctx)
 		c := *catalog
-		c.Reporter, c.OnRead = r, objects.Offer
+		c.Reporter, c.OnRead, c.OnKinds = r, objects.Offer, usage.Offer
 		c.Run(ctx)
 	}
 	bopts.Start = report
