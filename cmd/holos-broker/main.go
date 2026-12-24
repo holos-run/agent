@@ -134,6 +134,12 @@ const (
 	// where the package gives none, and the broker then takes no approval.
 	hostListsEnv = "HOLOS_BROKER_HOST_LISTS_FILE"
 
+	// limitsEnv is the file of the limits of a project and the maximums that an
+	// owner may raise them to, which the distro's package mounts. It is empty
+	// where the package gives none, and the broker then takes no raise and
+	// reports no limit.
+	limitsEnv = "HOLOS_BROKER_LIMITS_FILE"
+
 	// sitesNamespaceEnv is the ingress gateway's namespace, where the broker
 	// deletes the Secret of the certificate of a deleted project's static
 	// sites. It is empty where the cluster has no static sites.
@@ -307,6 +313,7 @@ func run() error {
 			Discovery:   catalog.Discovery,
 			Store:       catalog.Store,
 			GitProjects: catalog.GitProjects,
+			Limits:      broker.LimitsFile(os.Getenv(limitsEnv)),
 			File:        filepath.Join(configDir, layout.ProjectObjectsFile),
 			Conditions:  conditions,
 			Reporter:    r,
@@ -424,6 +431,7 @@ func handlers(getenv func(string) string, client kubernetes.Interface, dyn dynam
 		SitesNamespace:           getenv(sitesNamespaceEnv),
 		GitProjects:              broker.GitProjectsFile(getenv(gitProjectsEnv)),
 		HostLists:                broker.HostListsFile(getenv(hostListsEnv)),
+		Limits:                   broker.LimitsFile(getenv(limitsEnv)),
 		Store:                    &broker.PlacementStore{Client: client, Namespace: namespace, Changed: make(chan struct{}, 1)},
 		Log:                      log.WithField("component", "holos_broker"),
 	}, nil

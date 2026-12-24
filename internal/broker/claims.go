@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -77,6 +78,10 @@ type Handlers struct {
 	// does. Nil where the broker's package gives it none, and the broker then
 	// takes no approval of a host, and says so to the console.
 	HostLists func() (*HostLists, error)
+	// Limits returns the maximums that an owner may raise a limit to, as
+	// LimitsFile does. Nil where the broker's package gives it none, and the
+	// broker then takes no raise, and says so to the console.
+	Limits func() (*Limits, error)
 	// Forms makes the changes that people fill in in the console's forms. Nil
 	// where the broker's package gives it no Backend for them, and the broker
 	// then takes none.
@@ -112,6 +117,9 @@ type Handlers struct {
 	// refusedHosts are the approvals of hosts that the cluster did not take of
 	// each project, with the reason, so the log has each once.
 	refusedHosts map[string]map[string]string
+	// refusedLimits are the raises that the cluster did not take of each
+	// project, for the same reason.
+	refusedLimits map[string]map[string]string
 }
 
 // sentReport is the last report sent of a project.
@@ -424,6 +432,11 @@ func (h *Handlers) HandleOwners(ctx context.Context, r Record) error {
 		return err
 	}
 	hosts := h.hostApprovals(c, open)
+	raised, err := rootLimits(root)
+	if err != nil {
+		return err
+	}
+	limits := h.limitRaises(c, raised)
 	apply, err := c.CheckOwnerChange(rev, members)
 	switch {
 	case errors.Is(err, delegation.ErrCounterStale):
@@ -437,12 +450,17 @@ func (h *Handlers) HandleOwners(ctx context.Context, r Record) error {
 		if root, enabled, err = h.fillCapabilities(ctx, c, root, enabled); err != nil {
 			return err
 		}
-		held, err := h.fillHosts(ctx, c, root, open, hosts.want)
+		root, held, err := h.fillHosts(ctx, c, root, open, hosts.want)
 		if err != nil {
 			return err
 		}
 		h.recordHosts(c, hosts, open, held)
-		return h.applied(c, wordsOwnersHeld, enabled, hosts, held)
+		raisedNow, err := h.fillLimits(ctx, c, root, raised, limits.want)
+		if err != nil {
+			return err
+		}
+		h.recordLimits(c, limits, raised, raisedNow)
+		return h.applied(c, wordsOwnersHeld, enabled, hosts, held, limits, raisedNow)
 	}
 
 	first := ""
@@ -459,12 +477,22 @@ func (h *Handlers) HandleOwners(ctx context.Context, r Record) error {
 
 		EnabledCapabilitiesField: orNull(c.EnabledCapabilities),
 		ApprovedHostsField:       orNull(hosts.want),
+		LimitsField:              limitsPatch(raised, limits.want),
 	}
-	kept, openNow := c.EnabledCapabilities, hosts.want
+	kept, openNow, raisedNow := c.EnabledCapabilities, hosts.want, limits.want
 	_, err = h.patchRoot(ctx, root, spec)
+	if refusedByCluster(err) && len(limits.want) != 0 {
+		// Who may use the project never waits for the limits its owners
+		// raised.
+		detail := err
+		delete(spec, LimitsField)
+		raisedNow = raised
+		if _, err = h.patchRoot(ctx, root, spec); err == nil {
+			h.Log.Warnf("The cluster refused the limits %v that the owners of project %s raised, so its root keeps the ones it had: %v", limits.want, project, detail)
+		}
+	}
 	if refusedByCluster(err) && len(hosts.want) != 0 {
-		// Who may use the project never waits for the hosts its owners
-		// approved.
+		// Nor for the hosts its owners approved.
 		detail := err
 		delete(spec, ApprovedHostsField)
 		openNow = open
@@ -500,7 +528,8 @@ func (h *Handlers) HandleOwners(ctx context.Context, r Record) error {
 	}
 	h.Log.Infof("Applied owner change %d to the root of project %s: owners %q, editors %q, viewers %q, enabled capabilities %q", c.OwnersGeneration, project, c.Owners, c.Editors, c.Viewers, kept)
 	h.recordHosts(c, hosts, open, openNow)
-	return h.applied(c, wordsOwnersHeld, kept, hosts, openNow)
+	h.recordLimits(c, limits, raised, raisedNow)
+	return h.applied(c, wordsOwnersHeld, kept, hosts, openNow, limits, raisedNow)
 }
 
 // fillDetails sets the project's name and description on a root that holds
@@ -563,19 +592,39 @@ func (h *Handlers) fillCapabilities(ctx context.Context, c delegation.Claims, ro
 // fillHosts sets the approved hosts want on a root that holds the owner change c
 // already and lists others, held: the platform team changed the hosts it denies,
 // or the root's definition had no field for them when the change applied. It
-// returns the ones the root lists then. A refusal by the cluster holds nothing
-// back, and is logged alone.
-func (h *Handlers) fillHosts(ctx context.Context, c delegation.Claims, root *unstructured.Unstructured, held, want []string) ([]string, error) {
+// returns the ones the root lists then, and the root as the cluster has it. A
+// refusal by the cluster holds nothing back, and is logged alone.
+func (h *Handlers) fillHosts(ctx context.Context, c delegation.Claims, root *unstructured.Unstructured, held, want []string) (*unstructured.Unstructured, []string, error) {
 	if slices.Equal(held, want) {
-		return held, nil
+		return root, held, nil
 	}
-	_, err := h.patchRoot(ctx, root, map[string]any{ApprovedHostsField: orNull(want)})
+	patched, err := h.patchRoot(ctx, root, map[string]any{ApprovedHostsField: orNull(want)})
 	if refusedByCluster(err) {
 		h.Log.Warnf("The cluster refused the hosts %q that the owners of project %s approved: %v", want, c.Project, err)
+		return root, held, nil
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("set the approved hosts of the root of project %s: %w", c.Project, err)
+	}
+	return patched, want, nil
+}
+
+// fillLimits sets the limits want on a root that holds the owner change c
+// already and holds others: the platform team changed a maximum, or the root's
+// definition had no field for them when the change applied. It returns the ones
+// the root holds then. A refusal by the cluster holds nothing back, and is
+// logged alone.
+func (h *Handlers) fillLimits(ctx context.Context, c delegation.Claims, root *unstructured.Unstructured, held, want map[string]int64) (map[string]int64, error) {
+	if maps.Equal(held, want) {
+		return held, nil
+	}
+	_, err := h.patchRoot(ctx, root, map[string]any{LimitsField: limitsPatch(held, want)})
+	if refusedByCluster(err) {
+		h.Log.Warnf("The cluster refused the limits %v that the owners of project %s raised: %v", want, c.Project, err)
 		return held, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("set the approved hosts of the root of project %s: %w", c.Project, err)
+		return nil, fmt.Errorf("set the limits of the root of project %s: %w", c.Project, err)
 	}
 	return want, nil
 }
@@ -772,10 +821,11 @@ func (h *Handlers) answer(c delegation.Claims, state delegationv1.Answer_State, 
 // applied answers an owner change that is on the cluster, with the
 // capabilities that the cluster holds as enabled by the project's owners, and
 // what became of the hosts they approved, of which the cluster holds held.
-func (h *Handlers) applied(c delegation.Claims, msg string, enabled []string, hosts hostApprovals, held []string) error {
+func (h *Handlers) applied(c delegation.Claims, msg string, enabled []string, hosts hostApprovals, held []string, limits limitRaises, raised map[string]int64) error {
 	a := answerTo(c, delegationv1.Answer_STATE_APPLIED, 0, msg)
 	a.EnabledCapabilities = enabled
 	hosts.answer(a, c, held)
+	limits.answer(a, c, raised)
 	return h.Reporter.Answer(a)
 }
 

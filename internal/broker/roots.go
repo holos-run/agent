@@ -65,6 +65,12 @@ const EnabledCapabilitiesField = "enabledCapabilities"
 // namespace.
 const ApprovedHostsField = "approvedHosts"
 
+// LimitsField is the spec field of a root that holds the limits the project's
+// owners raised, a map from the figure to its amount as delegation.ParseLimit
+// gives it, which the broker writes from an owner change too. KRO sets them on
+// the ResourceQuota of the project's namespace, and never above the maximum.
+const LimitsField = "limits"
+
 // The states KRO writes to an instance's status.state, and the condition it
 // is ready by.
 const (
@@ -132,6 +138,24 @@ func rootHosts(u *unstructured.Unstructured) ([]string, error) {
 	}
 	slices.Sort(list)
 	return slices.Compact(list), nil
+}
+
+// rootLimits returns the limits that a root holds as raised by the project's
+// owners.
+func rootLimits(u *unstructured.Unstructured) (map[string]int64, error) {
+	m, _, err := unstructured.NestedMap(u.Object, "spec", LimitsField)
+	if err != nil {
+		return nil, fmt.Errorf("spec.%s of %s %s: %w", LimitsField, RootKind, u.GetName(), err)
+	}
+	out := map[string]int64{}
+	for f, v := range m {
+		n, ok := v.(int64)
+		if !ok {
+			return nil, fmt.Errorf("spec.%s of %s %s: %s is %T, not a whole number", LimitsField, RootKind, u.GetName(), f, v)
+		}
+		out[f] = n
+	}
+	return out, nil
 }
 
 // pendingMembers returns the people of the root with no account in the

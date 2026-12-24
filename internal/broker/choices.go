@@ -41,7 +41,8 @@ const (
 // of. When the project is claimed in git, it writes what the change enables,
 // and the hosts it approves, to the annotations of the project's namespace, and
 // nothing else: git says who the project's people are and what it is called,
-// whatever the change says of them. Of any other project it does nothing.
+// whatever the change says of them. Git sets its limits too, so the broker takes
+// no raise. Of any other project it does nothing.
 //
 // The change names the person who made the last choice. The broker takes a new
 // choice only from a person that git names as an owner, in the file that the
@@ -96,7 +97,7 @@ func (h *Handlers) gitOwnerChange(ctx context.Context, c delegation.Claims) erro
 			fmt.Sprintf("the namespace holds the choices of owner change %d, and the record is %d", rev, c.OwnersGeneration))
 	case same && slices.Equal(open, hosts.want):
 		h.recordHosts(c, hosts, open, open)
-		return h.applied(c, wordsChoicesHeld, enabled, hosts, open)
+		return h.applied(c, wordsChoicesHeld, enabled, hosts, open, limitRaises{}, nil)
 	case !same && !owner:
 		return h.refuseRecord(c, delegationv1.Answer_REASON_NOT_AN_OWNER, wordsNotGitOwner,
 			fmt.Sprintf("%s is not among the owners that git gives the project", c.Email))
@@ -129,7 +130,7 @@ func (h *Handlers) gitOwnerChange(ctx context.Context, c delegation.Claims) erro
 	}
 	h.Log.Infof("Applied owner change %d by %s to the namespace of project %s, which git claims: enabled capabilities %q", c.OwnersGeneration, c.Email, project, c.EnabledCapabilities)
 	h.recordHosts(c, hosts, open, openNow)
-	return h.applied(c, wordsChoicesHeld, c.EnabledCapabilities, hosts, openNow)
+	return h.applied(c, wordsChoicesHeld, c.EnabledCapabilities, hosts, openNow, limitRaises{}, nil)
 }
 
 // gitOwners returns the owners of a project claimed in git, in lower case, and
