@@ -141,10 +141,10 @@ func TestObjectsAgainstAPIServer(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	allow := func(name, resource string) {
+	allow := func(name, group, resource string) {
 		t.Helper()
 		if _, err := adminCS.RbacV1().ClusterRoles().Create(ctx, &rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: name}, Rules: []rbacv1.PolicyRule{
-			{APIGroups: []string{sitesKind.Group}, Resources: []string{resource}, Verbs: []string{"get", "list", "watch"}},
+			{APIGroups: []string{group}, Resources: []string{resource}, Verbs: []string{"get", "list", "watch"}},
 		}}, metav1.CreateOptions{}); err != nil {
 			t.Fatal(err)
 		}
@@ -173,6 +173,7 @@ func TestObjectsAgainstAPIServer(t *testing.T) {
 		},
 		Reporter: &Reporter{Objects: sub, Gate: newGate(t, ""), Conditions: cond},
 		Tick:     50 * time.Millisecond,
+		Limits:   func() (*Limits, error) { return parseLimits([]byte(testLimits)) },
 	}
 	go o.Run(ctx)
 	latest := func(project string) *consolev1.ProjectObjectsReport {
@@ -203,7 +204,7 @@ func TestObjectsAgainstAPIServer(t *testing.T) {
 		return c.Reason == ProjectObjectsUnreadable && c.Status == status.False && strings.Contains(c.Message, "sites.api.example.com")
 	})
 
-	allow("sites", "sites")
+	allow("sites", sitesKind.Group, "sites")
 	eventually(t, "the sites once the broker may read them", func() bool {
 		// The Catalog offers a set at each poll.
 		o.Offer(siteSet("sites", "vaults", "unknown"))
@@ -267,7 +268,10 @@ func TestObjectsAgainstAPIServer(t *testing.T) {
 	}
 	eventually(t, "the delete", func() bool { l := latest("alpha").GetLists()[0]; return l.GetObjectCount() == 0 && !l.GetUnreadable() })
 
-	allow("vaults", "vaults")
+	allow("quotas", "", "resourcequotas")
+	testLimitsRead(t, adminCS, func() { o.Offer(siteSet("sites", "vaults")) }, latest)
+
+	allow("vaults", sitesKind.Group, "vaults")
 	eventually(t, "the other kind", func() bool {
 		o.Offer(siteSet("sites", "vaults"))
 		return cond.last().Status == status.True && len(latest("alpha").GetLists()) == 2

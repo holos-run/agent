@@ -26,6 +26,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/dynamic"
@@ -53,6 +54,9 @@ const (
 	// and then one each objectsSpacing.
 	objectsBurst   = 10
 	objectsSpacing = 30 * time.Second
+	// A change of how much a project uses alone waits usageSpacing after its
+	// last report, since each start and end of a pod is one.
+	usageSpacing = time.Minute
 	// All reports together are at most objectsBytesPerSecond, after a first
 	// objectsBytesBurst, so that they do not fill the uplink or the part of
 	// the hub that keeps a broker's messages.
@@ -92,6 +96,9 @@ const byNamespace = cache.NamespaceIndex
 //
 // It drops every other field as it reads an object, before it keeps it. So no
 // part of the broker has a value that no list and no form names.
+//
+// The report has the project's limits too, from the ResourceQuota that the
+// platform puts in its namespace.
 type Objects struct {
 	Dynamic   dynamic.Interface
 	Discovery discovery.DiscoveryInterface
@@ -100,6 +107,9 @@ type Objects struct {
 	// GitProjects returns the projects claimed in git that the broker
 	// reports, as GitProjectsFile does. Nil is none.
 	GitProjects func() (*consolev1.GitProjectsReport, error)
+	// Limits returns the limits that the platform team sets, as LimitsFile
+	// does. Nil where the broker reports none.
+	Limits func() (*Limits, error)
 	// File keeps the highest number of a report, on the broker's volume.
 	File       string
 	Conditions Conditions
@@ -119,7 +129,11 @@ type Objects struct {
 	kinds    map[schema.GroupResource]*madeKind
 	projects map[string]*madeProject
 	git      []string
-	bytes    *rate.Limiter
+	// limits are the ones the platform team sets, and quota what the broker
+	// reads of the ResourceQuotas. Both are nil where it reports none.
+	limits *Limits
+	quota  *madeKind
+	bytes  *rate.Limiter
 	// number is the highest number of a report, which File keeps.
 	number int64
 	// said is the last condition.
@@ -128,8 +142,9 @@ type Objects struct {
 	mu sync.Mutex
 	// offered is the newest set of capabilities that the loop has not seen.
 	offered []*consolev1.CapabilityReport
-	// changed has the namespaces in which an object changed.
-	changed map[string]bool
+	// changed has the namespaces in which an object changed, and used those
+	// in which only the use of a limit did.
+	changed, used map[string]bool
 }
 
 // madeList is one list of one capability.
@@ -160,6 +175,8 @@ type madeKind struct {
 type madeObject struct {
 	metav1.ObjectMeta
 	fields map[catalog.NamedPath]*consolev1.ProjectObject_Field
+	// quota is set of a ResourceQuota alone.
+	quota *projectQuota
 }
 
 // madeProject is what the broker reported of one project.
@@ -167,6 +184,8 @@ type madeProject struct {
 	source consolev1.ProjectObjectsReport_Source
 	// dirty says that something may have changed since the last report.
 	dirty bool
+	// used says that the use of a limit may have changed since then.
+	used bool
 	// said is the hash of what the last report said, sent its time, and number
 	// one that no report of the project is above.
 	said   [sha256.Size]byte
@@ -203,6 +222,9 @@ func (o *Objects) Run(ctx context.Context) {
 		for _, k := range o.kinds {
 			k.close()
 		}
+		if o.quota != nil {
+			o.quota.close()
+		}
 	}()
 	t := time.NewTicker(cmp.Or(o.Tick, objectsTick))
 	defer t.Stop()
@@ -214,8 +236,8 @@ func (o *Objects) Run(ctx context.Context) {
 		case <-t.C:
 		}
 		o.mu.Lock()
-		set, changed := o.offered, o.changed
-		o.offered, o.changed = nil, nil
+		set, changed, used := o.offered, o.changed, o.used
+		o.offered, o.changed, o.used = nil, nil, nil
 		o.mu.Unlock()
 		if set != nil {
 			begun = true
@@ -227,6 +249,11 @@ func (o *Objects) Run(ctx context.Context) {
 		for ns := range changed {
 			if p := o.projects[ns]; p != nil {
 				p.dirty = true
+			}
+		}
+		for ns := range used {
+			if p := o.projects[ns]; p != nil {
+				p.used = true
 			}
 		}
 		if o.settled() {
@@ -262,6 +289,7 @@ func (o *Objects) define(ctx context.Context, set []*consolev1.CapabilityReport)
 			o.open(ctx, gr, k)
 		}
 	}
+	o.defineLimits(ctx)
 	if err := o.members(ctx); err != nil {
 		// The projects stay as they are until the next set.
 		o.Log.Warnf("Not reading the projects of the cluster again: %v", err)
@@ -350,6 +378,43 @@ func (o *Objects) touch() {
 	}
 }
 
+// defineLimits takes the limits that the platform team sets as they are now, and
+// reads the quotas of that name. While it cannot read the file, the limits stay
+// the last ones read.
+func (o *Objects) defineLimits(ctx context.Context) {
+	if o.Limits == nil {
+		return
+	}
+	l, err := o.Limits()
+	if err != nil {
+		o.Log.Warnf("Not reading the limits of the projects again: %v", err)
+		return
+	}
+	if o.limits == nil || l.quota != o.limits.quota {
+		if o.quota != nil {
+			o.quota.close()
+		}
+		o.quota = &madeKind{}
+	}
+	if o.limits == nil || !maps.Equal(l.figures, o.limits.figures) || l.quota != o.limits.quota {
+		o.limits = l
+		o.touch()
+	}
+	if o.quota.objects == nil {
+		o.watch(ctx, ResourceQuotaResource, o.quota, func(opts *metav1.ListOptions) {
+			opts.FieldSelector = fields.OneTermEqualSelector("metadata.name", l.quota).String()
+		}, func(v any) any {
+			u, ok := v.(*unstructured.Unstructured)
+			if !ok {
+				return v
+			}
+			m := metaOf(u)
+			m.quota = quotaOf(u)
+			return m
+		})
+	}
+}
+
 // open begins to read a kind. It sets why it cannot in k.
 func (o *Objects) open(ctx context.Context, gr schema.GroupResource, k *madeKind) {
 	version, err := servedVersion(o.Discovery, gr)
@@ -357,13 +422,19 @@ func (o *Objects) open(ctx context.Context, gr schema.GroupResource, k *madeKind
 		o.fail(k, err)
 		return
 	}
+	o.watch(ctx, gr.WithVersion(version), k, nil, func(v any) any { return keep(v, k.paths) })
+}
+
+// watch begins to read the objects of a resource that tweak selects, and keeps
+// of each what transform returns. It sets why it cannot in k.
+func (o *Objects) watch(ctx context.Context, gvr schema.GroupVersionResource, k *madeKind, tweak dynamicinformer.TweakListOptionsFunc, transform func(any) any) {
 	ctx, k.stop = context.WithCancel(ctx)
-	informer := dynamicinformer.NewFilteredDynamicInformer(o.Dynamic, gr.WithVersion(version), metav1.NamespaceAll, 0,
-		cache.Indexers{byNamespace: cache.MetaNamespaceIndexFunc}, nil).Informer()
+	informer := dynamicinformer.NewFilteredDynamicInformer(o.Dynamic, gvr, metav1.NamespaceAll, 0,
+		cache.Indexers{byNamespace: cache.MetaNamespaceIndexFunc}, tweak).Informer()
 	k.objects, k.synced, k.started, k.refused = informer.GetIndexer(), informer.HasSynced, o.now(), nil
 	stop := k.stop
-	err = errors.Join(
-		informer.SetTransform(func(v any) (any, error) { return keep(v, k.paths), nil }),
+	err := errors.Join(
+		informer.SetTransform(func(v any) (any, error) { return transform(v), nil }),
 		informer.SetWatchErrorHandlerWithContext(func(_ context.Context, _ *cache.Reflector, err error) {
 			// Any other error passes, and the informer tries again itself.
 			if !apierrors.IsForbidden(err) && !apierrors.IsNotFound(err) && !apierrors.IsMethodNotSupported(err) {
@@ -378,7 +449,7 @@ func (o *Objects) open(ctx context.Context, gr schema.GroupResource, k *madeKind
 	if err == nil {
 		_, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 			AddFunc:    o.mark,
-			UpdateFunc: func(_, v any) { o.mark(v) },
+			UpdateFunc: o.update,
 			DeleteFunc: o.mark,
 		})
 	}
@@ -452,7 +523,11 @@ func (o *Objects) fail(k *madeKind, err error) {
 // kind is not readable, and be wrong a moment later.
 func (o *Objects) settled() bool {
 	all := true
-	for _, k := range o.kinds {
+	kinds := slices.Collect(maps.Values(o.kinds))
+	if o.quota != nil {
+		kinds = append(kinds, o.quota)
+	}
+	for _, k := range kinds {
 		switch {
 		case k.objects == nil:
 		case k.refusal() != nil:
@@ -472,6 +547,26 @@ func (o *Objects) settled() bool {
 		}
 	}
 	return all
+}
+
+// update remembers that an object changed, and of a quota whether only what the
+// project uses did.
+func (o *Objects) update(before, after any) {
+	a, _ := before.(*madeObject)
+	b, _ := after.(*madeObject)
+	if a == nil || b == nil || a.quota == nil || b.quota == nil || !maps.Equal(a.quota.hard, b.quota.hard) {
+		o.mark(after)
+		return
+	}
+	if maps.Equal(a.quota.used, b.quota.used) {
+		return
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.used == nil {
+		o.used = map[string]bool{}
+	}
+	o.used[b.Namespace] = true
 }
 
 // mark remembers that an object of a namespace changed.
@@ -506,7 +601,8 @@ func (o *Objects) report() {
 	for _, id := range ids {
 		p := o.projects[id]
 		due := now.Sub(p.sent) >= cmp.Or(o.Interval, DefaultCatalogInterval)
-		if !p.dirty && !due || now.Before(p.after) {
+		used := p.used && now.Sub(p.sent) >= usageSpacing
+		if !p.dirty && !used && !due || now.Before(p.after) {
 			continue
 		}
 		if o.bytes.TokensAt(now) < 0 {
@@ -526,7 +622,7 @@ func (o *Objects) report() {
 			continue
 		}
 		if said == p.said && !due {
-			p.dirty = false
+			p.dirty, p.used = false, false
 			continue
 		}
 		err = o.send(p, r, now)
@@ -536,7 +632,7 @@ func (o *Objects) report() {
 		// A report the allowlist denied is denied again until it changes, so
 		// it waits for its next turn as one that was sent.
 		if err == nil || errors.Is(err, allowlist.ErrDenied) || errors.Is(err, allowlist.ErrRuleInvalid) {
-			p.dirty, p.said, p.sent = false, said, now
+			p.dirty, p.used, p.said, p.sent = false, false, said, now
 			continue
 		}
 		// Such as a spool that is full, which the other reports find too.
@@ -598,6 +694,17 @@ func (o *Objects) reportOf(project string, source consolev1.ProjectObjectsReport
 		}
 		m.ObjectCount = int32(min(len(m.Objects), math.MaxInt32))
 	}
+	if o.quota != nil && o.quota.objects != nil && o.quota.unreadable == nil {
+		held, err := o.quota.objects.ByIndex(byNamespace, project)
+		if err != nil {
+			return nil, 0, err
+		}
+		for _, v := range held {
+			if u, ok := v.(*madeObject); ok && u.quota != nil {
+				r.Limits = o.limits.report(u.quota)
+			}
+		}
+	}
 	size, err := cut(r, made)
 	return r, size, err
 }
@@ -630,8 +737,16 @@ func cut(r *consolev1.ProjectObjectsReport, made []map[string]time.Time) (int, e
 		}
 		total += len(b) + len(`, "objects": []`) + 2 + sums[i]
 	}
-	// The project, its source, the number and the time, with room.
+	// The project, its source, the number and the time, with room, and its
+	// limits.
 	total += 512
+	if len(r.GetLimits()) > 0 {
+		b, err := protojson.Marshal(&consolev1.ProjectObjectsReport{Limits: r.GetLimits()})
+		if err != nil {
+			return 0, err
+		}
+		total += len(b)
+	}
 	for total > catalog.MaxReportBytes {
 		i := 0
 		for j := range sums {
@@ -656,6 +771,14 @@ func cut(r *consolev1.ProjectObjectsReport, made []map[string]time.Time) (int, e
 	return total, nil
 }
 
+// metaOf returns the metadata that the broker keeps of an object it read.
+func metaOf(u *unstructured.Unstructured) *madeObject {
+	return &madeObject{ObjectMeta: metav1.ObjectMeta{
+		Namespace: u.GetNamespace(), Name: u.GetName(), UID: u.GetUID(),
+		ResourceVersion: u.GetResourceVersion(), CreationTimestamp: u.GetCreationTimestamp(),
+	}}
+}
+
 // keep returns what the broker keeps of an object it read: its name, when it
 // was made, and the fields of paths.
 func keep(v any, paths []catalog.NamedPath) any {
@@ -663,10 +786,8 @@ func keep(v any, paths []catalog.NamedPath) any {
 	if !ok {
 		return v
 	}
-	m := &madeObject{ObjectMeta: metav1.ObjectMeta{
-		Namespace: u.GetNamespace(), Name: u.GetName(), UID: u.GetUID(),
-		ResourceVersion: u.GetResourceVersion(), CreationTimestamp: u.GetCreationTimestamp(),
-	}, fields: map[catalog.NamedPath]*consolev1.ProjectObject_Field{}}
+	m := metaOf(u)
+	m.fields = map[catalog.NamedPath]*consolev1.ProjectObject_Field{}
 	for _, p := range paths {
 		if f := fieldOf(u.Object, p); f != nil {
 			m.fields[p] = f
@@ -762,6 +883,12 @@ func (o *Objects) outcome() {
 			if first == nil {
 				first = k.unreadable
 			}
+		}
+	}
+	if o.quota != nil && o.quota.unreadable != nil {
+		unreadable = append(unreadable, ResourceQuotaResource.Resource)
+		if first == nil {
+			first = o.quota.unreadable
 		}
 	}
 	var failure error

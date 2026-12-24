@@ -208,7 +208,11 @@ fields.all(f, f in [
   "refused_host_approvals", "refused_host_approvals.reason",
   "refused_host_approvals.approval", "refused_host_approvals.approval.kind",
   "refused_host_approvals.approval.name",
-  "refused_host_approvals.approval.host"
+  "refused_host_approvals.approval.host",
+  "limits", "limits.figure", "limits.value",
+  "refused_limits", "refused_limits.limit", "refused_limits.limit.figure",
+  "refused_limits.limit.value", "refused_limits.reason",
+  "refused_limits.maximum"
 ]) &&
 message.enabled_capabilities.size() <= 200 &&
 message.enabled_capabilities.all(c, c.matches("^[a-z0-9-]{1,63}$")) &&
@@ -223,6 +227,17 @@ message.refused_host_approvals.all(r,
   r.approval.kind.matches("^[A-Za-z0-9]{1,63}$") &&
   r.approval.name.matches("^[A-Za-z0-9._-]{1,253}$") &&
   r.approval.host.matches("^[a-z0-9.-]{1,253}$")
+) &&
+message.limits.size() <= 32 &&
+message.limits.all(l,
+  l.figure.matches("^[a-z0-9./-]{1,253}$") &&
+  l.value.matches("^[0-9]{1,16}(m|Mi|Gi)?$")
+) &&
+message.refused_limits.size() <= 32 &&
+message.refused_limits.all(r,
+  r.limit.figure.matches("^[a-z0-9./-]{1,253}$") &&
+  r.limit.value.matches("^[0-9]{1,16}(m|Mi|Gi)?$") &&
+  r.maximum.matches("^([0-9]{1,16}(m|Mi|Gi)?)?$")
 ) &&
 message.request_id.matches("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$") &&
 message.object.project.matches("^[a-z0-9-]{0,63}$") &&
@@ -270,7 +285,7 @@ fields.all(f, f in [
   "allowed_domains", "allowed_emails", "max_projects_per_person",
   "max_projects", "hold_duration", "report_time", "project_roles",
   "project_details", "project_capabilities", "form_changes",
-  "host_approvals"
+  "host_approvals", "project_limits"
 ]) &&
 message.allowed_domains.all(d, d.matches("^[a-z0-9.-]{1,253}$")) &&
 message.allowed_emails.all(m, size(m) <= 254 && m.matches("^[^@[:space:][:cntrl:]]+@[^@[:space:][:cntrl:]]+$"))
@@ -383,6 +398,8 @@ that: see [What the projects made](#what-the-projects-made).
 subject == "holos.console.broker.objects" &&
 fields.all(f, f in [
   "report_number", "project_id", "source", "report_time",
+  "limits", "limits.figure", "limits.used", "limits.limit",
+  "limits.default_limit", "limits.maximum",
   "lists", "lists.capability_id", "lists.group", "lists.resource",
   "lists.unreadable", "lists.object_count",
   "lists.objects", "lists.objects.object_id", "lists.objects.fields",
@@ -393,6 +410,11 @@ fields.all(f, f in [
   "lists.objects.fields.entry_count", "lists.objects.fields.truncated"
 ]) &&
 message.project_id.matches("^[a-z0-9-]{1,63}$") &&
+message.limits.size() <= 32 &&
+message.limits.all(l,
+  l.figure.matches("^[a-z0-9./-]{1,253}$") &&
+  [l.used, l.limit, l.default_limit, l.maximum].all(v, v.matches("^[0-9]{1,16}(m|Mi|Gi)?$"))
+) &&
 message.lists.all(l,
   l.capability_id.matches("^[a-z0-9-]{1,63}$") &&
   l.group.matches("^[a-z0-9.-]{1,253}$") &&
@@ -613,9 +635,31 @@ the fields `event.name`, `holos.project`, `client.service.name` and
 line of one that is taken back does not say who did it, since the change does
 not.
 
+**The limits the owners raised.** An owner of a project raises a limit of it on
+this cluster, such as its memory, or lowers one they raised. The change carries
+the whole list, and who raised each. The broker compares it with
+[the maximums that your platform team sets](#the-limits-of-a-project), which
+always win, and sets the rest as `spec.limits`, a map from the figure to a whole
+number: millicores for `requests.cpu`, MiB for memory and storage, and a count
+for the others. The root definition sets them on the ResourceQuota of the
+project's namespace. A limit that is gone from the list goes back to your
+default.
+
+A raise above the maximum changes nothing: the project keeps the limit it had.
+The answer has the limits that the root holds, and each raise that it does not
+hold as asked, with a reason: `ABOVE_MAXIMUM`, with the maximum,
+`NO_SUCH_FIGURE`, and `NOT_TAKEN` when the cluster refused the limits or the
+broker cannot read the maximums. Such a raise holds nothing else back.
+
+The log has a line for each limit that is raised, lowered or refused, with the
+fields `event.name`, `holos.project`, `holos.limit.figure`, `holos.limit.from`,
+`holos.limit.to`, and `holos.approver`, the ID in the console of the owner who
+raised it, never their email. The line of a limit that goes back to the default
+does not say who did it, since the change does not.
+
 **A project claimed in git** has no root and no claim. Of an owner change of
 one, the broker takes the enabled capabilities and the approved hosts alone, and
-leaves its people and its name to git. It writes the lists to the same
+leaves its people, its name and its limits to git. It writes the lists to the same
 annotations of the project's namespace, and the counter to `console.holos.run/enabled-capabilities-revision`
 beside it. It takes a new choice only from a person whom the file of
 [the projects claimed in git](#the-projects-claimed-in-git) names as an owner,
@@ -638,7 +682,8 @@ the project roles it gives people beside owner, `project_details` and
 `project_capabilities`, since the console signs a name and description, and what
 the owners enabled, only for a broker that takes them. `host_approvals` says the
 same of the hosts that owners approve, and is false where the broker has no file
-of the hosts that you deny.
+of the hosts that you deny, and `project_limits` of the limits that they raise,
+where it has no file of the maximums.
 
 ## What the cluster offers
 
@@ -718,6 +763,39 @@ again every few minutes. So once you deny a host in git, the broker takes the
 approval of it from the project within minutes, and says so to the console. The
 admission rule refuses the host as soon as the rule itself is on the cluster.
 
+## The limits of a project
+
+The platform puts a ResourceQuota in the namespace of each project. An owner of a
+project of the console raises its figures up to a maximum, and your platform team
+sets the default and the maximum in git. The broker reads both from the file
+`HOLOS_BROKER_LIMITS_FILE`, which the distribution's package renders and mounts
+in the pod. The file is JSON:
+
+```json
+{
+  "quota": "platform-quota",
+  "figures": {
+    "limits.memory": {"default": "8Gi", "maximum": "16Gi", "restore": "2Gi"},
+    "pods": {"default": "20", "maximum": "50", "restore": "2"}
+  }
+}
+```
+
+`quota` is the name of the ResourceQuota, and each figure has its name there. An
+amount is a whole number, with `m` or no unit for `requests.cpu`, `Mi` or `Gi`
+for memory and storage, and no unit for a count. `restore` is optional: the room
+that the platform adds to the quota for the restore of a database. The broker
+takes it off the limits that it reports. The broker takes no higher limit while
+it cannot read the file, or while a field is missing, and keeps the ones that
+projects have.
+
+It reads the file again for each owner change, and the console signs each change
+again every few minutes. So once you lower a maximum in git, the broker lowers
+the projects above it within minutes, and says so to the console. The root
+definition holds each limit to the maximum too, as soon as it is on the cluster.
+Kubernetes stops nothing that runs when a quota gets lower: the project starts
+nothing new until it is below the limit.
+
 ## The projects claimed in git
 
 A platform team claims projects in git too, beside the ones people claim in
@@ -768,6 +846,14 @@ and when, and the email addresses it is shared with. Of a field that only a
 column of the format `Count` names, the number of its entries leaves, and no
 entry. The broker drops everything else as it reads an object, before it keeps
 it. A field that holds an object is not reported.
+
+**The limits of the project** are in the report too, where the broker has
+[their file](#the-limits-of-a-project): for each figure what the project uses,
+the limit, your default and the maximum, of a project claimed in git as well. A
+change of what a project uses alone waits a minute after its last report. The
+broker reads the ResourceQuotas of the name in the file, and no other. It needs
+get, list and watch on ResourceQuotas for it, which `holos-broker.yaml` does not
+grant and the distribution's package does.
 
 **The projects** are the ones the broker manages, until their release, and the
 ones that it reports as claimed in git. A platform team that withholds those
@@ -1171,6 +1257,7 @@ words of the platform engineer who installed the broker.
 | `HOLOS_BROKER_HOLOS_API_NAMESPACE` | The namespace of the Holos API, whose `Capability` objects the broker reports. Default `holos-api`. |
 | `HOLOS_BROKER_GIT_PROJECTS_FILE` | The file of [the projects claimed in git](#the-projects-claimed-in-git), which the distribution's package mounts. Empty is none, and the broker then reports none. |
 | `HOLOS_BROKER_HOST_LISTS_FILE` | The file of [the hosts that no owner can approve](#the-hosts-that-no-owner-can-approve), which the distribution's package mounts. Empty is none, and the broker then takes no approval of a host. |
+| `HOLOS_BROKER_LIMITS_FILE` | The file of [the limits of a project](#the-limits-of-a-project), which the distribution's package mounts. Empty is none, and the broker then takes no raise of a limit and reports no limit. |
 | `HOLOS_BROKER_SITES_NAMESPACE` | The ingress gateway's namespace, where the broker deletes [the Secret of a deleted project's certificate](#releases-and-the-hold). It needs `delete` on Secrets there, which `holos-broker.yaml` does not grant and the distribution's package does, with an admission policy that holds it to those Secrets. Empty where the cluster has no static sites, and the broker then deletes none. |
 | `HOLOS_BROKER_CONSTRAINED_IMPERSONATION` | `false` where the cluster's API server has no constrained impersonation, so the broker creates a root as itself. Default `true`. |
 | `KUBECONFIG` | Read only outside a pod: the kubeconfig to reach the API with. In a pod the broker uses its ServiceAccount. |

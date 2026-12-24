@@ -65,6 +65,8 @@ func (h *Handlers) Run(ctx context.Context) {
 		m.FormChanges = h.Forms != nil
 		// And the hosts that owners approve.
 		m.HostApprovals = h.HostLists != nil
+		// And the limits that they raise.
+		m.ProjectLimits = h.Limits != nil
 		if last != nil && proto.Equal(m, last) {
 			return
 		}

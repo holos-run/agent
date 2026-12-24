@@ -54,7 +54,11 @@ fields.all(f, f in [
   "refused_host_approvals", "refused_host_approvals.reason",
   "refused_host_approvals.approval", "refused_host_approvals.approval.kind",
   "refused_host_approvals.approval.name",
-  "refused_host_approvals.approval.host"
+  "refused_host_approvals.approval.host",
+  "limits", "limits.figure", "limits.value",
+  "refused_limits", "refused_limits.limit", "refused_limits.limit.figure",
+  "refused_limits.limit.value", "refused_limits.reason",
+  "refused_limits.maximum"
 ]) &&
 message.enabled_capabilities.size() <= 200 &&
 message.enabled_capabilities.all(c, c.matches("^[a-z0-9-]{1,63}$")) &&
@@ -70,6 +74,17 @@ message.refused_host_approvals.all(r,
   r.approval.name.matches("^[A-Za-z0-9._-]{1,253}$") &&
   r.approval.host.matches("^[a-z0-9.-]{1,253}$")
 ) &&
+message.limits.size() <= 32 &&
+message.limits.all(l,
+  l.figure.matches("^[a-z0-9./-]{1,253}$") &&
+  l.value.matches("^[0-9]{1,16}(m|Mi|Gi)?$")
+) &&
+message.refused_limits.size() <= 32 &&
+message.refused_limits.all(r,
+  r.limit.figure.matches("^[a-z0-9./-]{1,253}$") &&
+  r.limit.value.matches("^[0-9]{1,16}(m|Mi|Gi)?$") &&
+  r.maximum.matches("^([0-9]{1,16}(m|Mi|Gi)?)?$")
+) &&
 message.request_id.matches("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$") &&
 message.object.project.matches("^[a-z0-9-]{0,63}$") &&
 message.object.placement.matches("^[a-z0-9-]{0,63}$") &&
@@ -84,13 +99,13 @@ message.message in [
 // ClaimPolicyRule allows a ClaimPolicy, which the console needs to show who
 // may claim, and to know which roles this broker gives people and whether it
 // takes a project's name and description, what its owners enabled, the changes
-// of forms, and the hosts that owners approved.
+// of forms, the hosts that owners approved and the limits they raised.
 const ClaimPolicyRule = `subject == "holos.console.broker.claimpolicy" &&
 fields.all(f, f in [
   "allowed_domains", "allowed_emails", "max_projects_per_person",
   "max_projects", "hold_duration", "report_time", "project_roles",
   "project_details", "project_capabilities", "form_changes",
-  "host_approvals"
+  "host_approvals", "project_limits"
 ]) &&
 message.allowed_domains.all(d, d.matches("^[a-z0-9.-]{1,253}$")) &&
 message.allowed_emails.all(m, size(m) <= 254 && m.matches("^[^@[:space:][:cntrl:]]+@[^@[:space:][:cntrl:]]+$"))`
@@ -201,6 +216,8 @@ const gitProjectsCost = 20_000_000
 const ProjectObjectsRule = `subject == "holos.console.broker.objects" &&
 fields.all(f, f in [
   "report_number", "project_id", "source", "report_time",
+  "limits", "limits.figure", "limits.used", "limits.limit",
+  "limits.default_limit", "limits.maximum",
   "lists", "lists.capability_id", "lists.group", "lists.resource",
   "lists.unreadable", "lists.object_count",
   "lists.objects", "lists.objects.object_id", "lists.objects.fields",
@@ -211,6 +228,11 @@ fields.all(f, f in [
   "lists.objects.fields.entry_count", "lists.objects.fields.truncated"
 ]) &&
 message.project_id.matches("^[a-z0-9-]{1,63}$") &&
+message.limits.size() <= 32 &&
+message.limits.all(l,
+  l.figure.matches("^[a-z0-9./-]{1,253}$") &&
+  [l.used, l.limit, l.default_limit, l.maximum].all(v, v.matches("^[0-9]{1,16}(m|Mi|Gi)?$"))
+) &&
 message.lists.all(l,
   l.capability_id.matches("^[a-z0-9-]{1,63}$") &&
   l.group.matches("^[a-z0-9.-]{1,253}$") &&
@@ -326,6 +348,12 @@ func Samples() []Sample {
 				Approval: &delegationv1.HostApproval{Kind: "Workload", Name: "web", Host: "files.example.net"},
 				Reason:   delegationv1.Answer_RefusedHostApproval_REASON_DENIED,
 			}},
+			Limits: []*delegationv1.LimitRaise{{Figure: "pods", Value: "30"}},
+			RefusedLimits: []*delegationv1.Answer_RefusedLimit{{
+				Limit:   &delegationv1.LimitRaise{Figure: "requests.memory", Value: "32Gi"},
+				Reason:  delegationv1.Answer_RefusedLimit_REASON_ABOVE_MAXIMUM,
+				Maximum: "16Gi",
+			}},
 		}},
 		{delegation.ClaimPolicySubject, &consolev1.ClaimPolicy{
 			AllowedDomains:       []string{"example.com"},
@@ -339,6 +367,7 @@ func Samples() []Sample {
 			ProjectCapabilities:  true,
 			FormChanges:          true,
 			HostApprovals:        true,
+			ProjectLimits:        true,
 		}},
 		{delegation.CapabilitiesSubject, &consolev1.CapabilityReport{
 			SetNumber: at.GetSeconds(),
@@ -413,6 +442,7 @@ func Samples() []Sample {
 			}, {
 				CapabilityId: "database", Group: "api.example.com", Resource: "databases", Unreadable: true,
 			}},
+			Limits:     []*consolev1.ProjectObjectsReport_ReportedLimit{{Figure: "requests.memory", Used: "2560Mi", Limit: "4Gi", DefaultLimit: "4Gi", Maximum: "16Gi"}},
 			ReportTime: at,
 		}},
 		{delegation.CapabilityUsageSubject, &consolev1.CapabilityUsageReport{
