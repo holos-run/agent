@@ -99,14 +99,22 @@ message.message in [
 // ClaimPolicyRule allows a ClaimPolicy, which the console needs to show who
 // may claim, and to know which roles this broker gives people and whether it
 // takes a project's name and description, what its owners enabled, the changes
-// of forms, the hosts that owners approved and the limits they raised.
+// of forms, the hosts that owners approved, the limits they raised and which
+// kinds of object it deletes for a person.
 const ClaimPolicyRule = `subject == "holos.console.broker.claimpolicy" &&
 fields.all(f, f in [
   "allowed_domains", "allowed_emails", "max_projects_per_person",
   "max_projects", "hold_duration", "report_time", "project_roles",
   "project_details", "project_capabilities", "form_changes",
-  "host_approvals", "project_limits"
+  "host_approvals", "project_limits",
+  "object_deletes", "object_deletes.group", "object_deletes.resource",
+  "object_deletes.owner_only"
 ]) &&
+message.object_deletes.size() <= 200 &&
+message.object_deletes.all(k,
+  k.group.matches("^[a-z0-9.-]{1,253}$") &&
+  k.resource.matches("^[a-z0-9-]{1,63}$")
+) &&
 message.allowed_domains.all(d, d.matches("^[a-z0-9.-]{1,253}$")) &&
 message.allowed_emails.all(m, size(m) <= 254 && m.matches("^[^@[:space:][:cntrl:]]+@[^@[:space:][:cntrl:]]+$"))`
 
@@ -225,7 +233,13 @@ fields.all(f, f in [
   "lists.objects.fields.integer_value", "lists.objects.fields.bool_value",
   "lists.objects.fields.list_value",
   "lists.objects.fields.list_value.entries",
-  "lists.objects.fields.entry_count", "lists.objects.fields.truncated"
+  "lists.objects.fields.entry_count", "lists.objects.fields.truncated",
+  "lists.objects.object_uid", "lists.objects.deleting",
+  "lists.objects.holder", "lists.objects.holder.git",
+  "lists.objects.holder.git.application",
+  "lists.objects.holder.git.repository", "lists.objects.holder.object",
+  "lists.objects.holder.object.kind", "lists.objects.holder.object.object_id",
+  "production"
 ]) &&
 message.project_id.matches("^[a-z0-9-]{1,63}$") &&
 message.limits.size() <= 32 &&
@@ -240,6 +254,13 @@ message.lists.all(l,
   l.objects.size() <= 500 &&
   l.objects.all(o,
     o.object_id.matches("^[a-z0-9.-]{1,253}$") &&
+    o.object_uid.matches("^[0-9a-f-]{0,36}$") &&
+    (!has(o.holder) ||
+      o.holder.git.application.matches("^[a-z0-9.-]{0,253}$") &&
+      o.holder.git.repository.size() <= 512 &&
+      o.holder.git.repository.matches("^(https://[A-Za-z0-9.:-]+/[A-Za-z0-9._~/%-]+)?$") &&
+      o.holder.object.kind.matches("^[A-Za-z0-9]{0,63}$") &&
+      o.holder.object.object_id.matches("^[a-z0-9.-]{0,253}$")) &&
     o.fields.all(f,
       f.path.matches("^(metadata|spec|status)[.][A-Za-z0-9._-]{1,246}$") &&
       f.string_value.size() <= 1024 &&
@@ -368,6 +389,7 @@ func Samples() []Sample {
 			FormChanges:          true,
 			HostApprovals:        true,
 			ProjectLimits:        true,
+			ObjectDeletes:        []*consolev1.ClaimPolicy_DeletableKind{{Group: "api.example.com", Resource: "sites", OwnerOnly: true}},
 		}},
 		{delegation.CapabilitiesSubject, &consolev1.CapabilityReport{
 			SetNumber: at.GetSeconds(),
@@ -428,9 +450,12 @@ func Samples() []Sample {
 			ProjectId:    "my-project",
 			Source:       consolev1.ProjectObjectsReport_SOURCE_CONSOLE,
 			Lists: []*consolev1.ProjectObjectsReport_ReportedList{{
-				CapabilityId: "static-sites", Group: "api.example.com", Resource: "sites", ObjectCount: 1,
+				CapabilityId: "static-sites", Group: "api.example.com", Resource: "sites", ObjectCount: 2,
 				Objects: []*consolev1.ProjectObjectsReport_ReportedObject{{
-					ObjectId: "handbook",
+					ObjectId: "handbook", ObjectUid: "5f0c7a44-6d9c-4f0b-9b1f-0d3b5d6b7a10", Deleting: true,
+					Holder: &consolev1.ProjectObject_Holder{Holder: &consolev1.ProjectObject_Holder_Git{Git: &consolev1.ProjectObject_Holder_GitSource{
+						Application: "my-project", Repository: "https://git.example.com/my-org/my-project",
+					}}},
 					Fields: []*consolev1.ProjectObject_Field{
 						{Path: "spec.replicas", Value: &consolev1.ProjectObject_Field_IntegerValue{IntegerValue: 2}},
 						{Path: "spec.viewers", Value: &consolev1.ProjectObject_Field_ListValue{ListValue: &consolev1.ProjectObject_TextList{Entries: []string{"ann@example.com"}}}},
@@ -438,11 +463,17 @@ func Samples() []Sample {
 						{Path: "status.public", Value: &consolev1.ProjectObject_Field_BoolValue{BoolValue: true}},
 						{Path: "status.uri", Value: &consolev1.ProjectObject_Field_StringValue{StringValue: "https://handbook.sites.example.com/"}, Truncated: true},
 					},
+				}, {
+					ObjectId: "preview",
+					Holder: &consolev1.ProjectObject_Holder{Holder: &consolev1.ProjectObject_Holder_Object{Object: &consolev1.ProjectObject_Holder_OwnerObject{
+						Kind: "Preview", ObjectId: "my-app-pr-1",
+					}}},
 				}},
 			}, {
 				CapabilityId: "database", Group: "api.example.com", Resource: "databases", Unreadable: true,
 			}},
 			Limits:     []*consolev1.ProjectObjectsReport_ReportedLimit{{Figure: "requests.memory", Used: "2560Mi", Limit: "4Gi", DefaultLimit: "4Gi", Maximum: "16Gi"}},
+			Production: true,
 			ReportTime: at,
 		}},
 		{delegation.CapabilityUsageSubject, &consolev1.CapabilityUsageReport{

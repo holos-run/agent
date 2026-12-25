@@ -67,6 +67,13 @@ func (h *Handlers) Run(ctx context.Context) {
 		m.HostApprovals = h.HostLists != nil
 		// And the limits that they raise.
 		m.ProjectLimits = h.Limits != nil
+		// And the kinds that they delete an object of.
+		if h.Forms != nil && h.Forms.Deletable != nil {
+			if m.ObjectDeletes, err = h.Forms.Deletable(); err != nil {
+				h.Log.Warnf("Taking no deletion of an object: %v", err)
+				m.ObjectDeletes = nil
+			}
+		}
 		if last != nil && proto.Equal(m, last) {
 			return
 		}

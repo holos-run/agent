@@ -140,6 +140,14 @@ const (
 	// reports no limit.
 	limitsEnv = "HOLOS_BROKER_LIMITS_FILE"
 
+	// deletesEnv is the file of the kinds whose objects the broker deletes for a
+	// person, which the distro's package mounts. It is empty where the package
+	// gives none, and the broker then deletes none.
+	deletesEnv = "HOLOS_BROKER_DELETES_FILE"
+
+	// argoCDNamespaceEnv is the namespace of Argo CD's own Applications.
+	argoCDNamespaceEnv = "HOLOS_BROKER_ARGOCD_NAMESPACE"
+
 	// sitesNamespaceEnv is the ingress gateway's namespace, where the broker
 	// deletes the Secret of the certificate of a deleted project's static
 	// sites. It is empty where the cluster has no static sites.
@@ -309,16 +317,17 @@ func run() error {
 			Log:        log.WithField("component", "holos_git_projects"),
 		}).Run(ctx)
 		objects := &broker.Objects{
-			Dynamic:     catalog.Dynamic,
-			Discovery:   catalog.Discovery,
-			Store:       catalog.Store,
-			GitProjects: catalog.GitProjects,
-			Limits:      broker.LimitsFile(os.Getenv(limitsEnv)),
-			File:        filepath.Join(configDir, layout.ProjectObjectsFile),
-			Conditions:  conditions,
-			Reporter:    r,
-			UplinkDown:  catalog.UplinkDown,
-			Log:         log.WithField("component", "holos_project_objects"),
+			Dynamic:         catalog.Dynamic,
+			Discovery:       catalog.Discovery,
+			Store:           catalog.Store,
+			GitProjects:     catalog.GitProjects,
+			ArgoCDNamespace: os.Getenv(argoCDNamespaceEnv),
+			Limits:          broker.LimitsFile(os.Getenv(limitsEnv)),
+			File:            filepath.Join(configDir, layout.ProjectObjectsFile),
+			Conditions:      conditions,
+			Reporter:        r,
+			UplinkDown:      catalog.UplinkDown,
+			Log:             log.WithField("component", "holos_project_objects"),
 		}
 		go objects.Run(ctx)
 		usage := &broker.Usage{
@@ -450,7 +459,9 @@ func forms(getenv func(string) string, client kubernetes.Interface, c *broker.Ca
 			return nil, fmt.Errorf("%s: %q is not an https URL; %s and %s go together", name, v, formsBackendEnv, holosAPIURLEnv)
 		}
 	}
-	return broker.NewForms(backend, holosAPI, &http.Client{Timeout: 10 * time.Second}, client.Discovery(), c), nil
+	f := broker.NewForms(backend, holosAPI, &http.Client{Timeout: 10 * time.Second}, client.Discovery(), c)
+	f.Deletable, f.ArgoCDNamespace = broker.DeletableKindsFile(getenv(deletesEnv)), getenv(argoCDNamespaceEnv)
+	return f, nil
 }
 
 // newCatalog returns the report of what the cluster offers its projects, with

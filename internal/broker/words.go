@@ -74,6 +74,12 @@ const (
 	wordsListFull       = "the list is full"
 	wordsFormValue      = "the cluster does not take a value of the change; the broker's log on the cluster says why"
 	wordsFormRefused    = "the cluster refused the change; the broker's log on the cluster says why"
+
+	// A deletion of an object.
+	wordsObjectDeleted    = "the object is gone, or the cluster is deleting it"
+	wordsDeleteNotOffered = "the broker deletes no object of the kind for the capability"
+	wordsObjectInGit      = "Argo CD makes the object from a Git repository, so it is deleted there"
+	wordsObjectOwned      = "another object made this one, and it goes when that one is deleted"
 )
 
 // placementWords and answerWords are every message a PlacementReport and an
@@ -93,6 +99,7 @@ var (
 		wordsOtherKind, wordsNoClaim, wordsObjectWritten, wordsObjectRefused,
 		wordsFormSaved, wordsNotAMember, wordsFormNotOffered, wordsNotUsable, wordsObjectNotFound, wordsObjectExists,
 		wordsListFull, wordsFormValue, wordsFormRefused,
+		wordsObjectDeleted, wordsDeleteNotOffered, wordsObjectInGit, wordsObjectOwned,
 	}
 )
 

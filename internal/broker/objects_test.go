@@ -226,6 +226,11 @@ func TestObjectsAgainstAPIServer(t *testing.T) {
 	}
 	got := proto.Clone(latest("alpha")).(*consolev1.ProjectObjectsReport)
 	got.ReportNumber, got.ReportTime = 0, nil
+	u, err := sites.Namespace("alpha").Get(ctx, "site-of-alpha", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want.Lists[0].Objects[0].ObjectUid = string(u.GetUID())
 	if !proto.Equal(got, want) {
 		t.Errorf("got  %v\nwant %v", got, want)
 	}
@@ -234,7 +239,7 @@ func TestObjectsAgainstAPIServer(t *testing.T) {
 	}
 
 	// A person takes a viewer away.
-	u, err := sites.Namespace("alpha").Get(ctx, "site-of-alpha", metav1.GetOptions{})
+	u, err = sites.Namespace("alpha").Get(ctx, "site-of-alpha", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -409,7 +414,7 @@ func TestObjectsLimits(t *testing.T) {
 		w.add(t, "large", fmt.Sprintf("site-%03d", 999-i), catalog.MaxText, reportTime.Add(time.Duration(i)*time.Minute))
 		w.add(t, "dense", strings.Repeat("a", 240)+fmt.Sprintf("%03d", i), 200, reportTime)
 	}
-	w.report()
+	w.report(t.Context())
 	w.outcome()
 	got := w.sub.reports(t)
 	if len(got) != 3 {
@@ -446,7 +451,7 @@ func TestObjectsLimits(t *testing.T) {
 	if err := w.kinds[w.lists[1].kind].objects.Add(&madeObject{ObjectMeta: metav1.ObjectMeta{Namespace: "large", Name: "first"}}); err != nil {
 		t.Fatal(err)
 	}
-	r, _, err := w.reportOf("large", consolev1.ProjectObjectsReport_SOURCE_GIT)
+	r, _, err := w.reportOf(t.Context(), "large", &madeProject{source: consolev1.ProjectObjectsReport_SOURCE_GIT})
 	if err != nil || len(r.GetLists()[1].GetObjects()) != 1 || len(r.GetLists()[0].GetObjects()) == 0 {
 		t.Errorf("the small list lost its object: %v, %v", r.GetLists()[1], err)
 	}
@@ -455,7 +460,7 @@ func TestObjectsLimits(t *testing.T) {
 	for i := range 3000 {
 		other.lists = append(other.lists, madeList{capability: fmt.Sprintf("c-%d", i), kind: schema.GroupResource{Group: "z", Resource: "none"}})
 	}
-	if _, _, err := other.reportOf("many", consolev1.ProjectObjectsReport_SOURCE_GIT); err == nil {
+	if _, _, err := other.reportOf(t.Context(), "many", &madeProject{source: consolev1.ProjectObjectsReport_SOURCE_GIT}); err == nil {
 		t.Error("a report of 3000 lists is no error")
 	}
 }
@@ -467,7 +472,7 @@ func TestObjectsPace(t *testing.T) {
 	w.project("alpha")
 	sent := func(want int, what string) {
 		t.Helper()
-		w.report()
+		w.report(t.Context())
 		w.outcome()
 		if got := len(w.sub.reports(t)); got != want {
 			t.Fatalf("%s: %d reports, want %d; %+v", what, got, want, w.cond.last())
@@ -498,7 +503,7 @@ func TestObjectsPace(t *testing.T) {
 	w.at = w.at.Add(time.Minute)
 	for i := range 3 * objectsBurst {
 		w.add(t, "alpha", fmt.Sprintf("s%d", i), 1, w.at)
-		w.report()
+		w.report(t.Context())
 	}
 	sent(3+objectsBurst, "a burst")
 	w.at = w.at.Add(objectsSpacing)
@@ -529,14 +534,14 @@ func TestObjectsPace(t *testing.T) {
 			w.add(t, id, fmt.Sprintf("s%d", j), catalog.MaxText, w.at)
 		}
 	}
-	w.report()
+	w.report(t.Context())
 	first := len(w.sub.reports(t))
 	if first < 2 || first > 4 {
 		t.Errorf("%d reports of the largest size at once", first)
 	}
 	for range 60 {
 		w.at = w.at.Add(time.Second)
-		w.report()
+		w.report(t.Context())
 	}
 	if n := len(w.sub.reports(t)); n != 20 {
 		t.Errorf("%d of 20 reports after a minute", n)
@@ -549,7 +554,7 @@ func TestObjectsDenied(t *testing.T) {
 	w := newObjectsWorld(t, `subject != "holos.console.broker.objects"`)
 	w.project("alpha")
 	for range 3 {
-		w.report()
+		w.report(t.Context())
 	}
 	w.outcome()
 	if n := len(w.sub.reports(t)); n != 0 || w.Reporter.Gate.Denied() != 1 {
