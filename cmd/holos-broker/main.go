@@ -152,6 +152,11 @@ const (
 	// model budget where it is empty.
 	shareKindsEnv = "HOLOS_BROKER_MODEL_SHARE_KINDS"
 
+	// pathListsEnv is the file of the paths of apps that no owner of a project can open
+	// to programs, which the distro's package mounts. It is empty where the package
+	// gives none, and the broker then takes no approval of a path.
+	pathListsEnv = "HOLOS_BROKER_PATH_LISTS_FILE"
+
 	// deletesEnv is the file of the kinds whose objects the broker deletes for a
 	// person, which the distro's package mounts. It is empty where the package
 	// gives none, and the broker then deletes none.
@@ -464,6 +469,7 @@ func handlers(getenv func(string) string, client kubernetes.Interface, dyn dynam
 		Limits:                   broker.LimitsFile(getenv(limitsEnv)),
 		StopKinds:                stopKinds,
 		ShareKinds:               shareKinds,
+		PathLists:                broker.PathListsFile(getenv(pathListsEnv)),
 		Store:                    &broker.PlacementStore{Client: client, Namespace: namespace, Changed: make(chan struct{}, 1)},
 		Log:                      log.WithField("component", "holos_broker"),
 	}, nil

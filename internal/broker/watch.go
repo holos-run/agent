@@ -71,6 +71,8 @@ func (h *Handlers) Run(ctx context.Context) {
 		m.StoppableKinds = h.StopKinds
 		// And the shares of a model budget, for the kinds that the gateway knows.
 		m.ModelShareKinds = h.ShareKinds
+		// And the paths that owners open to programs.
+		m.PathApprovals = h.PathLists != nil
 		// And the kinds that they delete an object of.
 		if h.Forms != nil && h.Forms.Deletable != nil {
 			if m.ObjectDeletes, err = h.Forms.Deletable(); err != nil {

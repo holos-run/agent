@@ -220,7 +220,16 @@ fields.all(f, f in [
   "model_shares", "model_shares.kind", "model_shares.name", "model_shares.amount",
   "refused_model_shares", "refused_model_shares.share",
   "refused_model_shares.share.kind", "refused_model_shares.share.name",
-  "refused_model_shares.share.amount", "refused_model_shares.reason"
+  "refused_model_shares.share.amount", "refused_model_shares.reason",
+  "path_approvals", "path_approvals.kind", "path_approvals.name",
+  "path_approvals.path", "path_approvals.way", "path_approvals.secret",
+  "path_approvals.key", "path_approvals.issuer", "path_approvals.subjects",
+  "refused_path_approvals", "refused_path_approvals.reason",
+  "refused_path_approvals.approval", "refused_path_approvals.approval.kind",
+  "refused_path_approvals.approval.name", "refused_path_approvals.approval.path",
+  "refused_path_approvals.approval.way", "refused_path_approvals.approval.secret",
+  "refused_path_approvals.approval.key", "refused_path_approvals.approval.issuer",
+  "refused_path_approvals.approval.subjects"
 ]) &&
 message.stops.size() <= 102 &&
 message.stops.all(s,
@@ -246,6 +255,30 @@ message.refused_model_shares.all(r,
   r.share.kind.matches("^[A-Za-z0-9]{1,63}$") &&
   r.share.name.matches("^[a-z0-9.-]{1,253}$") &&
   r.share.amount.matches("^[0-9]{1,5}[.][0-9]{2}$")
+) &&
+message.path_approvals.size() <= 100 &&
+message.path_approvals.all(a,
+  a.kind.matches("^[A-Za-z0-9]{1,63}$") &&
+  a.name.matches("^[a-z0-9.-]{1,253}$") &&
+  a.path.matches("^/[A-Za-z0-9._~/-]{1,199}$") &&
+  a.way in ["github", "standard-webhooks", "token", "cluster-token"] &&
+  a.secret.matches("^[a-z0-9.-]{0,253}$") &&
+  a.key.matches("^[A-Za-z0-9._-]{0,253}$") &&
+  a.issuer.matches("^(https://[A-Za-z0-9.:/_~-]{1,245})?$") &&
+  a.subjects.size() <= 10 &&
+  a.subjects.all(s, s.matches("^[A-Za-z0-9:/@._+=|~-]{1,252}[*]?$"))
+) &&
+message.refused_path_approvals.size() <= 100 &&
+message.refused_path_approvals.all(a,
+  a.approval.kind.matches("^[A-Za-z0-9]{1,63}$") &&
+  a.approval.name.matches("^[a-z0-9.-]{1,253}$") &&
+  a.approval.path.matches("^/[A-Za-z0-9._~/-]{1,199}$") &&
+  a.approval.way in ["github", "standard-webhooks", "token", "cluster-token"] &&
+  a.approval.secret.matches("^[a-z0-9.-]{0,253}$") &&
+  a.approval.key.matches("^[A-Za-z0-9._-]{0,253}$") &&
+  a.approval.issuer.matches("^(https://[A-Za-z0-9.:/_~-]{1,245})?$") &&
+  a.approval.subjects.size() <= 10 &&
+  a.approval.subjects.all(s, s.matches("^[A-Za-z0-9:/@._+=|~-]{1,252}[*]?$"))
 ) &&
 message.enabled_capabilities.size() <= 200 &&
 message.enabled_capabilities.all(c, c.matches("^[a-z0-9-]{1,63}$")) &&
@@ -314,7 +347,7 @@ message.message in [
 **The claim policy**, which the console shows on the cluster's page. It also
 says which roles the broker gives people, and that it takes a project's name
 and description, what its owners enabled, the changes of forms, the hosts
-that owners approved and the limits they raised. It names the kinds of object that
+and the paths that owners approved and the limits they raised. It names the kinds of object that
 the broker deletes for a person, and those of which it takes a stop or a share of the
 model budget. It never holds what a person chose.
 
@@ -327,7 +360,7 @@ fields.all(f, f in [
   "host_approvals", "project_limits",
   "object_deletes", "object_deletes.group", "object_deletes.resource",
   "object_deletes.owner_only", "stoppable_kinds",
-  "model_share_kinds"
+  "model_share_kinds", "path_approvals"
 ]) &&
 message.stoppable_kinds.size() <= 20 &&
 message.stoppable_kinds.all(k, k.matches("^[A-Za-z0-9]{1,63}$")) &&
@@ -747,6 +780,34 @@ app, `holos.model_share.from`, `holos.model_share.to`, and `holos.approver`, the
 the console of the owner who set it, never their email. The line of one that is taken
 back does not say who did it, since the change does not.
 
+**The paths the owners opened.** A program, such as a webhook or a scheduled job, cannot
+sign in at the URL of an app. The app names a path for it, and the way that the program
+proves who it is, and an owner of the project approves that. The change carries the
+whole list for this cluster, and who approved each. The broker compares it with
+[what your platform team denies](#the-paths-that-no-owner-can-open) and sets the rest as
+`spec.approvedPaths`, which the root definition writes to the project's namespace, as
+the annotation `holos.run/approved-paths`, with a comma between two. An entry is the
+app, the path and the way, and then what the way needs:
+
+```
+Workload/web/hooks/github github hook/secret
+Workload/web/jobs/nightly cluster-token
+Workload/web/ci token https://ci.example.com repo:example/app:*
+```
+
+The controller that runs the app opens a path only while all of it is the same as an
+entry, so a change of any part needs a new approval.
+
+The answer has the approvals that the root holds, and each other one with a reason:
+`DENIED`, `ISSUER` for an issuer that you do not list, `KIND` for a kind that opens no
+path, and `NOT_TAKEN` when the cluster refused the list or the broker cannot read what
+you deny. Such an approval holds nothing else back. The log has a line for each approval
+that is applied, refused or taken back, with the fields `event.name`, `holos.project`,
+`client.service.name` and `client.service.kind` of the app, `url.path`,
+`holos.path_approval`, the whole entry, and `holos.approver`, the ID of the owner in the
+console, never their email. The line of one that is taken back does not say who did it,
+since the change does not.
+
 **What is stopped.** An owner of a project, or your platform team, stops one
 agent, one workload or everything in the project from the console. The change
 carries each stop with the kind and the name of what it stops, who made it, when,
@@ -795,8 +856,8 @@ lifts a stop in git, and the broker writes nothing to that list. It reads the fi
 has.
 
 **A project claimed in git** has no root and no claim. Of an owner change of
-one, the broker takes the stops, the enabled capabilities, the approved hosts and the
-model shares alone, and leaves its people, its name and its limits to git. It writes the lists to the same
+one, the broker takes the stops, the enabled capabilities, the approved hosts and
+paths and the model shares alone, and leaves its people, its name and its limits to git. It writes the lists to the same
 annotations of the project's namespace, and the counter to `console.holos.run/enabled-capabilities-revision`
 beside it. It takes a new choice only from a person whom the file of
 [the projects claimed in git](#the-projects-claimed-in-git) names as an owner,
@@ -827,7 +888,8 @@ of the hosts that you deny, and `project_limits` of the limits that they raise,
 where it has no file of the maximums. `stoppable_kinds` names the kinds of which it
 takes a stop, and is empty where nothing on the cluster obeys one. `model_share_kinds`
 names those of which it takes a share of the model budget, and is empty where the
-cluster counts no budget.
+cluster counts no budget. `path_approvals` is false where the broker has no file of the
+paths that you deny.
 
 ## What the cluster offers
 
@@ -906,6 +968,29 @@ It reads the file again for each owner change, and the console signs each change
 again every few minutes. So once you deny a host in git, the broker takes the
 approval of it from the project within minutes, and says so to the console. The
 admission rule refuses the host as soon as the rule itself is on the cluster.
+
+## The paths that no owner can open
+
+The broker takes an owner's approval of a path only where it can tell which paths your
+platform team denies. It reads them from the file `HOLOS_BROKER_PATH_LISTS_FILE`, which
+the distribution's package renders from the lists in git and mounts in the pod. The file
+is JSON, and the controller that serves the paths reads the same lists:
+
+```json
+{
+  "kinds": ["Workload"],
+  "issuers": [{"url": "https://ci.example.com"}],
+  "deny": [{"path": "/admin/*"}, {"project": "shop", "way": "standard-webhooks"}]
+}
+```
+
+`kinds` are the kinds of app that an owner can open a path of, and `issuers` those whose
+tokens a path can take. An entry of `deny` has a `project`, the `name` of an app, a
+`path` and a `way`. One that it does not have stands for any, and a path that ends in `*`
+is the start of one. As with the hosts, the broker reads the file again for each owner
+change, takes no new approval while it cannot read it, and takes the approval of a path
+that you deny from the project within minutes. The controller closes the path as soon as
+it has the list.
 
 ## The limits of a project
 
@@ -1453,6 +1538,7 @@ words of the platform engineer who installed the broker.
 | `HOLOS_BROKER_STOP_KINDS` | The kinds of object whose controllers on the cluster obey [a stop](#claims-owners-and-reports), joined with commas, such as `Agent,Workload`. Empty is none, and the broker then takes no stop. It does not start with a kind in another form. |
 | `HOLOS_BROKER_STOPS_FILE` | The file of the stops in git, which the distribution's package mounts. Empty is none, and the broker's log then has none of them. |
 | `HOLOS_BROKER_MODEL_SHARE_KINDS` | The kinds of app and agent whose names the cluster's model gateway knows at a call, for [the shares of the model budget](#claims-owners-and-reports), joined with commas, such as `Agent,Workload`. Empty is none, and the broker then takes no share. It does not start with a kind in another form. |
+| `HOLOS_BROKER_PATH_LISTS_FILE` | The file of [the paths that no owner can open](#the-paths-that-no-owner-can-open), which the distribution's package mounts. Empty is none, and the broker then takes no approval of a path. |
 | `HOLOS_BROKER_SITES_NAMESPACE` | The ingress gateway's namespace, where the broker deletes [the Secret of a deleted project's certificate](#releases-and-the-hold). It needs `delete` on Secrets there, which `holos-broker.yaml` does not grant and the distribution's package does, with an admission policy that holds it to those Secrets. Empty where the cluster has no static sites, and the broker then deletes none. |
 | `HOLOS_BROKER_CONSTRAINED_IMPERSONATION` | `false` where the cluster's API server has no constrained impersonation, so the broker creates a root as itself. Default `true`. |
 | `KUBECONFIG` | Read only outside a pod: the kubeconfig to reach the API with. In a pod the broker uses its ServiceAccount. |

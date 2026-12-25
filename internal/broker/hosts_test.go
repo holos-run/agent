@@ -130,6 +130,15 @@ func TestLargestHostAnswer(t *testing.T) {
 		a.ModelShares = append(a.ModelShares, s)
 		a.RefusedModelShares = append(a.RefusedModelShares, &delegationv1.Answer_RefusedModelShare{Share: s, Reason: delegationv1.Answer_RefusedModelShare_REASON_KIND})
 	}
+	for i := range delegation.MaxPathApprovals {
+		// The approvals together have a size of their own, which many subjects reach.
+		p := &delegationv1.PathApproval{Kind: "Workload", Name: "web", Path: fmt.Sprintf("/ci/%03d", i), Way: "token", Issuer: "https://ci.example.com"}
+		for j := range delegation.MaxPathSubjects {
+			p.Subjects = append(p.Subjects, fmt.Sprintf("repo:a/%d:*", j))
+		}
+		a.PathApprovals = append(a.PathApprovals, p)
+		a.RefusedPathApprovals = append(a.RefusedPathApprovals, &delegationv1.Answer_RefusedPathApproval{Approval: p, Reason: delegationv1.Answer_RefusedPathApproval_REASON_DENIED})
+	}
 	gate := newGate(t, "")
 	if err := (&Reporter{Submitter: &lockedSubmitter{}, Gate: gate}).Answer(a); err != nil {
 		t.Fatal(err)

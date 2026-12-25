@@ -77,6 +77,12 @@ const LimitsField = "limits"
 // annotation ModelSharesAnnotation of the project's namespace.
 const ModelSharesField = "modelShares"
 
+// ApprovedPathsField is the spec field of a root that lists the paths of the project's
+// apps that its owners opened to programs, each as delegation.PathApproval.String and
+// sorted, which the broker writes from the owner changes too. KRO copies it to the
+// annotation ApprovedPathsAnnotation of the project's namespace.
+const ApprovedPathsField = "approvedPaths"
+
 // StopsField is the spec field of a root that lists what an owner of the project
 // or the platform team stopped in the console, each as stops.Stop.Format, which the
 // broker writes from an owner change too. KRO joins them in the annotation
