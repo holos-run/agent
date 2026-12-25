@@ -69,6 +69,8 @@ func (h *Handlers) Run(ctx context.Context) {
 		m.ProjectLimits = h.Limits != nil
 		// And the stops of the kinds that something on the cluster obeys.
 		m.StoppableKinds = h.StopKinds
+		// And the shares of a model budget, for the kinds that the gateway knows.
+		m.ModelShareKinds = h.ShareKinds
 		// And the kinds that they delete an object of.
 		if h.Forms != nil && h.Forms.Deletable != nil {
 			if m.ObjectDeletes, err = h.Forms.Deletable(); err != nil {

@@ -147,6 +147,11 @@ const (
 	stopKindsEnv = "HOLOS_BROKER_STOP_KINDS"
 	stopsEnv     = "HOLOS_BROKER_STOPS_FILE"
 
+	// shareKindsEnv are the kinds of app and agent whose names the cluster's model
+	// gateway knows, joined with commas. The broker takes no share of a project's
+	// model budget where it is empty.
+	shareKindsEnv = "HOLOS_BROKER_MODEL_SHARE_KINDS"
+
 	// deletesEnv is the file of the kinds whose objects the broker deletes for a
 	// person, which the distro's package mounts. It is empty where the package
 	// gives none, and the broker then deletes none.
@@ -437,9 +442,13 @@ func handlers(getenv func(string) string, client kubernetes.Interface, dyn dynam
 	if err != nil {
 		return nil, err
 	}
-	stopKinds, err := broker.StopKinds(getenv(stopKindsEnv))
+	stopKinds, err := broker.AppKinds(getenv(stopKindsEnv))
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", stopKindsEnv, err)
+	}
+	shareKinds, err := broker.AppKinds(getenv(shareKindsEnv))
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", shareKindsEnv, err)
 	}
 	return &broker.Handlers{
 		Issuer:                   issuer,
@@ -454,6 +463,7 @@ func handlers(getenv func(string) string, client kubernetes.Interface, dyn dynam
 		HostLists:                broker.HostListsFile(getenv(hostListsEnv)),
 		Limits:                   broker.LimitsFile(getenv(limitsEnv)),
 		StopKinds:                stopKinds,
+		ShareKinds:               shareKinds,
 		Store:                    &broker.PlacementStore{Client: client, Namespace: namespace, Changed: make(chan struct{}, 1)},
 		Log:                      log.WithField("component", "holos_broker"),
 	}, nil

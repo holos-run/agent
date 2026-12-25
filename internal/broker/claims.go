@@ -83,9 +83,14 @@ type Handlers struct {
 	// broker then takes no raise, and says so to the console.
 	Limits func() (*Limits, error)
 	// StopKinds are the kinds of object whose controllers on the cluster obey a
-	// stop, sorted, as the function StopKinds reads them. The broker takes a stop
+	// stop, sorted, as the function AppKinds reads them. The broker takes a stop
 	// of these alone, and a lift of any.
 	StopKinds []string
+	// ShareKinds are the kinds of app and agent whose names the cluster's model
+	// gateway knows at a call, sorted, as AppKinds reads them. The broker takes a
+	// share of a project's model budget for these alone. Empty where the cluster
+	// counts no budget, and the broker then changes no share.
+	ShareKinds []string
 	// Forms makes the changes that people fill in in the console's forms. Nil
 	// where the broker's package gives it no Backend for them, and the broker
 	// then takes none.
@@ -127,6 +132,9 @@ type Handlers struct {
 	// refusedStops are the stops and the lifts that the cluster did not take of
 	// each project, for the same reason.
 	refusedStops map[string]map[string]string
+	// refusedShares are the shares of a model budget that the cluster did not take
+	// of each project, for the same reason.
+	refusedShares map[string]map[string]string
 }
 
 // sentReport is the last report sent of a project.
@@ -459,6 +467,11 @@ func (h *Handlers) HandleOwners(ctx context.Context, r Record) error {
 		return err
 	}
 	limits := h.limitRaises(c, raised)
+	split, err := rootShares(root)
+	if err != nil {
+		return err
+	}
+	shares := h.modelShares(c, split)
 	if !apply {
 		if root, err = h.fillDetails(ctx, c, root); err != nil {
 			return err
@@ -471,12 +484,16 @@ func (h *Handlers) HandleOwners(ctx context.Context, r Record) error {
 			return err
 		}
 		h.recordHosts(c, hosts, open, held)
+		if root, shares, err = h.fillShares(ctx, c, root, shares); err != nil {
+			return err
+		}
+		h.recordShares(c, shares)
 		raisedNow, err := h.fillLimits(ctx, c, root, raised, limits.want)
 		if err != nil {
 			return err
 		}
 		h.recordLimits(c, limits, raised, raisedNow)
-		return h.applied(c, wordsOwnersHeld, stopped, enabled, hosts, held, limits, raisedNow)
+		return h.applied(c, wordsOwnersHeld, stopped, enabled, hosts, held, limits, raisedNow, shares)
 	}
 
 	first := ""
@@ -494,12 +511,23 @@ func (h *Handlers) HandleOwners(ctx context.Context, r Record) error {
 		EnabledCapabilitiesField: orNull(c.EnabledCapabilities),
 		ApprovedHostsField:       orNull(hosts.want),
 		LimitsField:              limitsPatch(raised, limits.want),
+		ModelSharesField:         orNull(shares.want),
 	}
 	kept, openNow, raisedNow := c.EnabledCapabilities, hosts.want, limits.want
+	shares.held = shares.want
 	_, err = h.patchRoot(ctx, root, spec)
+	if refusedByCluster(err) && len(shares.want) != 0 {
+		// Who may use the project never waits for how its owners split its
+		// model budget.
+		detail := err
+		delete(spec, ModelSharesField)
+		shares.held = shares.before
+		if _, err = h.patchRoot(ctx, root, spec); err == nil {
+			h.Log.Warnf("The cluster refused the shares %q of the model budget that the owners of project %s set, so its root keeps the ones it had: %v", shares.want, project, detail)
+		}
+	}
 	if refusedByCluster(err) && len(limits.want) != 0 {
-		// Who may use the project never waits for the limits its owners
-		// raised.
+		// Nor for the limits its owners raised.
 		detail := err
 		delete(spec, LimitsField)
 		raisedNow = raised
@@ -545,7 +573,8 @@ func (h *Handlers) HandleOwners(ctx context.Context, r Record) error {
 	h.Log.Infof("Applied owner change %d to the root of project %s: owners %q, editors %q, viewers %q, enabled capabilities %q", c.OwnersGeneration, project, c.Owners, c.Editors, c.Viewers, kept)
 	h.recordHosts(c, hosts, open, openNow)
 	h.recordLimits(c, limits, raised, raisedNow)
-	return h.applied(c, wordsOwnersHeld, stopped, kept, hosts, openNow, limits, raisedNow)
+	h.recordShares(c, shares)
+	return h.applied(c, wordsOwnersHeld, stopped, kept, hosts, openNow, limits, raisedNow, shares)
 }
 
 // fillDetails sets the project's name and description on a root that holds
@@ -845,14 +874,15 @@ func (h *Handlers) answer(c delegation.Claims, state delegationv1.Answer_State, 
 
 // applied answers an owner change that is on the cluster, with the
 // capabilities that the cluster holds as enabled by the project's owners, and
-// what became of the stops and of the hosts they approved, of which the cluster
-// holds held.
-func (h *Handlers) applied(c delegation.Claims, msg string, stopped stopChange, enabled []string, hosts hostApprovals, held []string, limits limitRaises, raised map[string]int64) error {
+// what became of the stops, of the hosts they approved, of which the cluster
+// holds held, of the limits they raised and of the shares of the model budget.
+func (h *Handlers) applied(c delegation.Claims, msg string, stopped stopChange, enabled []string, hosts hostApprovals, held []string, limits limitRaises, raised map[string]int64, shares modelShares) error {
 	a := answerTo(c, delegationv1.Answer_STATE_APPLIED, 0, msg)
 	stopped.answer(a, c)
 	a.EnabledCapabilities = enabled
 	hosts.answer(a, c, held)
 	limits.answer(a, c, raised)
+	shares.answer(a, c)
 	return h.Reporter.Answer(a)
 }
 

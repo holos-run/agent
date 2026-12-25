@@ -62,7 +62,11 @@ fields.all(f, f in [
   "stops", "stops.kind", "stops.name", "stops.authority", "stops.reason",
   "stops.person", "stops.stop_time", "stops_known",
   "refused_stops", "refused_stops.kind", "refused_stops.name",
-  "refused_stops.authority", "refused_stops.lift", "refused_stops.reason"
+  "refused_stops.authority", "refused_stops.lift", "refused_stops.reason",
+  "model_shares", "model_shares.kind", "model_shares.name", "model_shares.amount",
+  "refused_model_shares", "refused_model_shares.share",
+  "refused_model_shares.share.kind", "refused_model_shares.share.name",
+  "refused_model_shares.share.amount", "refused_model_shares.reason"
 ]) &&
 message.stops.size() <= 102 &&
 message.stops.all(s,
@@ -76,6 +80,18 @@ message.refused_stops.size() <= 204 &&
 message.refused_stops.all(s,
   s.kind.matches("^[A-Za-z0-9]{1,63}$") &&
   s.name.matches("^[a-z0-9.-]{1,253}$")
+) &&
+message.model_shares.size() <= 50 &&
+message.model_shares.all(s,
+  s.kind.matches("^[A-Za-z0-9]{1,63}$") &&
+  s.name.matches("^[a-z0-9.-]{1,253}$") &&
+  s.amount.matches("^[0-9]{1,5}[.][0-9]{2}$")
+) &&
+message.refused_model_shares.size() <= 50 &&
+message.refused_model_shares.all(r,
+  r.share.kind.matches("^[A-Za-z0-9]{1,63}$") &&
+  r.share.name.matches("^[a-z0-9.-]{1,253}$") &&
+  r.share.amount.matches("^[0-9]{1,5}[.][0-9]{2}$")
 ) &&
 message.enabled_capabilities.size() <= 200 &&
 message.enabled_capabilities.all(c, c.matches("^[a-z0-9-]{1,63}$")) &&
@@ -117,7 +133,7 @@ message.message in [
 // may claim, and to know which roles this broker gives people and whether it
 // takes a project's name and description, what its owners enabled, the changes
 // of forms, the hosts that owners approved, the limits they raised, which kinds
-// of object it deletes for a person and which it takes a stop of.
+// of object it deletes for a person, and which it takes a stop or a model share of.
 const ClaimPolicyRule = `subject == "holos.console.broker.claimpolicy" &&
 fields.all(f, f in [
   "allowed_domains", "allowed_emails", "max_projects_per_person",
@@ -125,10 +141,13 @@ fields.all(f, f in [
   "project_details", "project_capabilities", "form_changes",
   "host_approvals", "project_limits",
   "object_deletes", "object_deletes.group", "object_deletes.resource",
-  "object_deletes.owner_only", "stoppable_kinds"
+  "object_deletes.owner_only", "stoppable_kinds",
+  "model_share_kinds"
 ]) &&
 message.stoppable_kinds.size() <= 20 &&
 message.stoppable_kinds.all(k, k.matches("^[A-Za-z0-9]{1,63}$")) &&
+message.model_share_kinds.size() <= 20 &&
+message.model_share_kinds.all(k, k.matches("^[A-Za-z0-9]{1,63}$")) &&
 message.object_deletes.size() <= 200 &&
 message.object_deletes.all(k,
   k.group.matches("^[a-z0-9.-]{1,253}$") &&
@@ -403,6 +422,10 @@ func Samples() []Sample {
 				Kind: "Project", Name: "my-project", Authority: delegationv1.StopAuthority_STOP_AUTHORITY_PLATFORM_TEAM,
 				Lift: true, Reason: delegationv1.Answer_RefusedStop_REASON_PLATFORM_TEAM,
 			}},
+			ModelShares: []*delegationv1.ModelShare{{Kind: "Agent", Name: "answers", Amount: "2.50"}},
+			RefusedModelShares: []*delegationv1.Answer_RefusedModelShare{{
+				Share: &delegationv1.ModelShare{Kind: "CronJob", Name: "nightly", Amount: "1.00"}, Reason: delegationv1.Answer_RefusedModelShare_REASON_KIND,
+			}},
 		}},
 		{delegation.ClaimPolicySubject, &consolev1.ClaimPolicy{
 			AllowedDomains:       []string{"example.com"},
@@ -419,6 +442,7 @@ func Samples() []Sample {
 			ProjectLimits:        true,
 			ObjectDeletes:        []*consolev1.ClaimPolicy_DeletableKind{{Group: "api.example.com", Resource: "sites", OwnerOnly: true}},
 			StoppableKinds:       []string{"Agent", "Workload"},
+			ModelShareKinds:      []string{"Agent", "Workload"},
 		}},
 		{delegation.CapabilitiesSubject, &consolev1.CapabilityReport{
 			SetNumber: at.GetSeconds(),

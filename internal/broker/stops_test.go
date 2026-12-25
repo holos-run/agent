@@ -83,14 +83,14 @@ func stopEvents(lines []map[string]any) []string {
 	return out
 }
 
-func TestStopKinds(t *testing.T) {
+func TestAppKinds(t *testing.T) {
 	for v, want := range map[string][]string{"": nil, "Workload,Agent": {"Agent", "Workload"}} {
-		if got, err := StopKinds(v); err != nil || !slices.Equal(got, want) {
+		if got, err := AppKinds(v); err != nil || !slices.Equal(got, want) {
 			t.Errorf("%q: %q, %v", v, got, err)
 		}
 	}
 	for _, v := range []string{"agent", "Agent, Workload", "Project"} {
-		if _, err := StopKinds(v); err == nil {
+		if _, err := AppKinds(v); err == nil {
 			t.Errorf("%q: no error", v)
 		}
 	}
