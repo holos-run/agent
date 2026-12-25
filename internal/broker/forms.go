@@ -54,6 +54,18 @@ type Forms struct {
 	Discovery discovery.DiscoveryInterface
 	// Capability returns the forms of one of the cluster's capabilities.
 	Capability func(ctx context.Context, name string) ([]*consolev1.Capability_Form, error)
+	// Lists returns the lists of one of them, which say what a person may
+	// delete.
+	Lists func(ctx context.Context, name string) ([]*consolev1.Capability_ObjectList, error)
+	// Deletable returns the kinds whose objects a person may delete, as
+	// DeletableKindsFile does. Nil is none.
+	Deletable func() ([]*consolev1.ClaimPolicy_DeletableKind, error)
+	// Objects is the broker's own client, which reads an object before the
+	// person deletes it, and the Application that holds it.
+	Objects dynamic.Interface
+	// ArgoCDNamespace is where Argo CD's own Applications are;
+	// DefaultArgoCDNamespace if empty.
+	ArgoCDNamespace string
 	// Kubernetes returns a client of the API server that acts as the person
 	// the record names, through the authenticator's Backend for forms.
 	Kubernetes func(record string) (dynamic.Interface, error)
@@ -78,6 +90,8 @@ func NewForms(backend, holosAPI string, hc *http.Client, d discovery.DiscoveryIn
 		MemberWait: 30 * time.Second,
 		Discovery:  d,
 		Capability: c.formsOf,
+		Lists:      c.listsOf,
+		Objects:    c.Dynamic,
 		Kubernetes: func(record string) (dynamic.Interface, error) {
 			// The record is the only credential, and a redirect to another host
 			// would carry it there.
@@ -109,16 +123,22 @@ func (b bearer) RoundTrip(req *http.Request) (*http.Response, error) {
 // formsOf returns the forms of the cluster's Capability name, none when the
 // cluster has no such capability.
 func (c *Catalog) formsOf(ctx context.Context, name string) ([]*consolev1.Capability_Form, error) {
+	_, forms, err := c.viewsOf(ctx, name)
+	return forms, err
+}
+
+// viewsOf returns the lists and the forms of the cluster's Capability name.
+func (c *Catalog) viewsOf(ctx context.Context, name string) ([]*consolev1.Capability_ObjectList, []*consolev1.Capability_Form, error) {
 	u, err := c.Dynamic.Resource(CapabilityResource).Namespace(c.Namespace).Get(ctx, name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("read the Capability %s: %w", name, err)
+		return nil, nil, fmt.Errorf("read the Capability %s: %w", name, err)
 	}
 	// Not the Catalog that reports: views keeps what it withheld.
-	_, forms := (&Catalog{Log: c.Log}).views(u)
-	return forms, nil
+	lists, forms := (&Catalog{Log: c.Log}).views(u)
+	return lists, forms, nil
 }
 
 // formRefusal is why a form's change is refused: the words for the console,
@@ -132,7 +152,7 @@ type formRefusal struct {
 func (r *formRefusal) Error() string { return r.detail }
 
 // HandleForm makes the change that a person filled in in a form of the console,
-// as that person. The broker checks for itself that the project is on the
+// or deletes the object that they chose there, as that person. The broker checks for itself that the project is on the
 // cluster, that the person is an owner or an editor of it here, and that the
 // cluster's own Capability has the form and the form allows the change. So the
 // console can ask for no more than a form of the platform team offers.
@@ -148,11 +168,20 @@ func (h *Handlers) HandleForm(ctx context.Context, r Record) error {
 		h.Log.WithField("key", r.Key).Warnf("Dropped the change of a form at %s, which is not a FormChangeRecord: %v", r.Key, err)
 		return nil
 	}
-	c, err := h.verify(rec.GetRecord(), delegation.PurposeFormWrite)
+	change, deletion := rec.GetChange(), rec.GetDeletion()
+	purpose, what := delegation.PurposeFormWrite, "the change of a form"
+	if deletion != nil {
+		purpose, what = delegation.PurposeObjectDelete, "the deletion of an object"
+	}
+	if change != nil && deletion != nil {
+		h.Log.WithField("key", r.Key).Warnf("Dropped the record at %s, which has both a change and a deletion", r.Key)
+		return nil
+	}
+	c, err := h.verify(rec.GetRecord(), purpose)
 	// The console signs this record once, and the broker may not have its key
 	// yet: it fetches the keys at most once a minute, and a fetch can fail.
 	if errors.Is(err, delegation.ErrBadSignature) && unverifiedLive(rec.GetRecord(), h.now()) {
-		return fmt.Errorf("the change of a form at %s: %w", r.Key, err)
+		return fmt.Errorf("%s at %s: %w", what, r.Key, err)
 	}
 	if errors.Is(err, delegation.ErrExpired) {
 		// Its answer may be the one that got lost. The log has only the IDs of
@@ -160,12 +189,12 @@ func (h *Handlers) HandleForm(ctx context.Context, r Record) error {
 		if id := unverifiedRequestID(rec.GetRecord()); id != "" {
 			if e, ok, _ := h.FormLog.get(id); ok {
 				return h.Reporter.Answer(&delegationv1.Answer{RequestId: id, State: e.State, Reason: e.Reason, Message: e.Words,
-					Purpose: delegationv1.Purpose_PURPOSE_FORM_WRITE})
+					Purpose: purpose.Proto()})
 			}
 		}
 	}
 	if err != nil {
-		return h.drop(rec.GetRecord(), delegation.PurposeFormWrite, err, "the change of a form at "+r.Key)
+		return h.drop(rec.GetRecord(), purpose, err, what+" at "+r.Key)
 	}
 	if e, ok, err := h.FormLog.get(c.RequestID); err != nil {
 		return err
@@ -180,8 +209,11 @@ func (h *Handlers) HandleForm(ctx context.Context, r Record) error {
 		}
 		return h.answer(c, state, reason, words)
 	}
-	change := rec.GetChange()
-	if key, err := delegation.FormChangeKey(c.ObjectRef, change); err != nil || key != r.Key {
+	key, err := delegation.FormChangeKey(c.ObjectRef, change)
+	if deletion != nil {
+		key, err = delegation.ObjectDeletionKey(c.ObjectRef)
+	}
+	if err != nil || key != r.Key {
 		return h.refuseRecord(c, delegationv1.Answer_REASON_OBJECT_MISMATCH, wordsOtherKey,
 			fmt.Sprintf("the record names %s %s/%s, and sits at the key %s", c.Kind, c.Project, c.Name, r.Key))
 	}
@@ -194,18 +226,26 @@ func (h *Handlers) HandleForm(ctx context.Context, r Record) error {
 			"the broker's package gives it no Backend for forms")
 	}
 	err = h.checkMember(ctx, c)
-	if err == nil {
+	switch {
+	case err != nil:
+	case deletion != nil:
+		err = h.Forms.remove(ctx, rec.GetRecord(), c, deletion)
+	default:
 		err = h.Forms.apply(ctx, rec.GetRecord(), c, change)
 	}
 	var ref *formRefusal
 	switch {
 	case errors.Is(err, errNotYet) && h.now().Sub(c.IssueTime()) < h.Forms.MemberWait:
-		return fmt.Errorf("the change of %s %s of project %s by a form: %w", c.Kind, c.Name, c.Project, err)
+		return fmt.Errorf("%s: %s %s of project %s: %w", what, c.Kind, c.Name, c.Project, err)
 	case errors.As(err, &ref):
 		h.Log.Warnf("Refused the %s record %s of project %s: %s: %s", c.Purpose, c.RequestID, c.Project, ref.reason, ref.detail)
 		return end(delegationv1.Answer_STATE_REFUSED, ref.reason, ref.words)
 	case err != nil:
-		return fmt.Errorf("the change of %s %s of project %s by a form: %w", c.Kind, c.Name, c.Project, err)
+		return fmt.Errorf("%s: %s %s of project %s: %w", what, c.Kind, c.Name, c.Project, err)
+	}
+	if deletion != nil {
+		h.Log.Infof("Deleted %s %s of project %s as %s, of the capability %s", c.Kind, c.Name, c.Project, c.Email, deletion.GetCapabilityId())
+		return end(delegationv1.Answer_STATE_APPLIED, 0, wordsObjectDeleted)
 	}
 	h.Log.Infof("Changed %s %s of project %s as %s, by the form %s of the capability %s", c.Kind, c.Name, c.Project, c.Email, change.GetFormId(), change.GetCapabilityId())
 	return end(delegationv1.Answer_STATE_APPLIED, 0, wordsFormSaved)

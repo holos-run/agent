@@ -281,7 +281,7 @@ func TestLimitsReports(t *testing.T) {
 		last = q
 		w.projects["alpha"].dirty = w.projects["alpha"].dirty || w.changed["alpha"]
 		w.projects["alpha"].used = w.projects["alpha"].used || w.used["alpha"]
-		w.report()
+		w.report(t.Context())
 	}
 	check := func(n int, want string) {
 		t.Helper()
@@ -299,7 +299,7 @@ func TestLimitsReports(t *testing.T) {
 	set(quota("22", "2"))
 	check(1, "1 of 20")
 	w.at = w.at.Add(usageSpacing)
-	w.report()
+	w.report(t.Context())
 	check(2, "2 of 20")
 	set(quota("32", "2"))
 	check(3, "2 of 30")

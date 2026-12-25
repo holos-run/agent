@@ -107,6 +107,9 @@ type Objects struct {
 	// GitProjects returns the projects claimed in git that the broker
 	// reports, as GitProjectsFile does. Nil is none.
 	GitProjects func() (*consolev1.GitProjectsReport, error)
+	// ArgoCDNamespace is where Argo CD's own Applications are;
+	// DefaultArgoCDNamespace if empty.
+	ArgoCDNamespace string
 	// Limits returns the limits that the platform team sets, as LimitsFile
 	// does. Nil where the broker reports none.
 	Limits func() (*Limits, error)
@@ -133,7 +136,9 @@ type Objects struct {
 	// reads of the ResourceQuotas. Both are nil where it reports none.
 	limits *Limits
 	quota  *madeKind
-	bytes  *rate.Limiter
+	// sources is what the broker read of each Application since the last set.
+	sources map[string]*consolev1.ProjectObject_Holder_GitSource
+	bytes   *rate.Limiter
 	// number is the highest number of a report, which File keeps.
 	number int64
 	// said is the last condition.
@@ -175,6 +180,8 @@ type madeKind struct {
 type madeObject struct {
 	metav1.ObjectMeta
 	fields map[catalog.NamedPath]*consolev1.ProjectObject_Field
+	// madeBy is what makes the object again when it is deleted.
+	madeBy madeBy
 	// quota is set of a ResourceQuota alone.
 	quota *projectQuota
 }
@@ -182,6 +189,8 @@ type madeObject struct {
 // madeProject is what the broker reported of one project.
 type madeProject struct {
 	source consolev1.ProjectObjectsReport_Source
+	// production is whether only the project's Git repository changes it.
+	production bool
 	// dirty says that something may have changed since the last report.
 	dirty bool
 	// used says that the use of a limit may have changed since then.
@@ -257,7 +266,7 @@ func (o *Objects) Run(ctx context.Context) {
 			}
 		}
 		if o.settled() {
-			o.report()
+			o.report(ctx)
 		}
 		o.outcome()
 	}
@@ -290,10 +299,55 @@ func (o *Objects) define(ctx context.Context, set []*consolev1.CapabilityReport)
 		}
 	}
 	o.defineLimits(ctx)
+	// An Application can name another repository now.
+	o.sources = nil
 	if err := o.members(ctx); err != nil {
 		// The projects stay as they are until the next set.
 		o.Log.Warnf("Not reading the projects of the cluster again: %v", err)
 	}
+	o.marks(ctx)
+}
+
+// marks reads which projects are production, from the label that the platform
+// keeps on their namespaces. A namespace that it cannot read stays as it was.
+func (o *Objects) marks(ctx context.Context) {
+	for id, p := range o.projects {
+		u, err := o.Dynamic.Resource(namespaceResource).Get(ctx, id, metav1.GetOptions{})
+		if err != nil {
+			if !apierrors.IsNotFound(err) {
+				o.Log.Warnf("Not reading whether project %s is production: %v", id, err)
+			}
+			continue
+		}
+		if marked := u.GetLabels()[productionLabel] == "true"; marked != p.production {
+			p.production, p.dirty = marked, true
+		}
+	}
+}
+
+// holderOf returns what the report says of what makes an object again.
+func (o *Objects) holderOf(ctx context.Context, m madeBy) *consolev1.ProjectObject_Holder {
+	switch {
+	case m.kind != "":
+		return &consolev1.ProjectObject_Holder{Holder: &consolev1.ProjectObject_Holder_Object{Object: &consolev1.ProjectObject_Holder_OwnerObject{Kind: m.kind, ObjectId: m.name}}}
+	case m.app == "":
+		return nil
+	}
+	s, ok := o.sources[m.app]
+	if !ok {
+		var err error
+		if s, err = (applications{o.Dynamic, o.ArgoCDNamespace}).source(ctx, m.app); err != nil {
+			o.Log.Warnf("Not reporting the repository of objects of the projects: %v", err)
+		}
+		if o.sources == nil {
+			o.sources = map[string]*consolev1.ProjectObject_Holder_GitSource{}
+		}
+		o.sources[m.app] = s
+	}
+	if s == nil {
+		return nil
+	}
+	return &consolev1.ProjectObject_Holder{Holder: &consolev1.ProjectObject_Holder_Git{Git: s}}
 }
 
 // listsOf returns the lists of a set, by capability, group and resource, and
@@ -588,7 +642,7 @@ func (o *Objects) mark(v any) {
 
 // report sends the report of each project that changed, or whose last one is
 // an hour old, as far as the limits allow.
-func (o *Objects) report() {
+func (o *Objects) report(ctx context.Context) {
 	if o.UplinkDown != nil && o.UplinkDown() {
 		return
 	}
@@ -611,7 +665,7 @@ func (o *Objects) report() {
 		if p.turns.TokensAt(now) < 1 {
 			continue
 		}
-		r, size, err := o.reportOf(id, p.source)
+		r, size, err := o.reportOf(ctx, id, p)
 		if err != nil {
 			p.err, p.after = err, now.Add(cmp.Or(o.Retry, objectsRetry))
 			continue
@@ -660,8 +714,8 @@ func (o *Objects) send(p *madeProject, r *consolev1.ProjectObjectsReport, now ti
 
 // reportOf returns the report of a project as the cluster is now, with no
 // number and no time, and its size.
-func (o *Objects) reportOf(project string, source consolev1.ProjectObjectsReport_Source) (*consolev1.ProjectObjectsReport, int, error) {
-	r := &consolev1.ProjectObjectsReport{ProjectId: project, Source: source}
+func (o *Objects) reportOf(ctx context.Context, project string, p *madeProject) (*consolev1.ProjectObjectsReport, int, error) {
+	r := &consolev1.ProjectObjectsReport{ProjectId: project, Source: p.source, Production: p.production}
 	// made has when each object of each list was made, to leave out the
 	// oldest.
 	made := make([]map[string]time.Time, len(o.lists))
@@ -683,7 +737,9 @@ func (o *Objects) reportOf(project string, source consolev1.ProjectObjectsReport
 			if !ok {
 				continue
 			}
-			c := &consolev1.ProjectObjectsReport_ReportedObject{ObjectId: u.Name}
+			c := &consolev1.ProjectObjectsReport_ReportedObject{
+				ObjectId: u.Name, ObjectUid: string(u.UID), Holder: o.holderOf(ctx, u.madeBy), Deleting: u.DeletionTimestamp != nil,
+			}
 			for _, path := range l.paths {
 				if f := u.fields[path]; f != nil {
 					c.Fields = append(c.Fields, f)
@@ -775,18 +831,19 @@ func cut(r *consolev1.ProjectObjectsReport, made []map[string]time.Time) (int, e
 func metaOf(u *unstructured.Unstructured) *madeObject {
 	return &madeObject{ObjectMeta: metav1.ObjectMeta{
 		Namespace: u.GetNamespace(), Name: u.GetName(), UID: u.GetUID(),
-		ResourceVersion: u.GetResourceVersion(), CreationTimestamp: u.GetCreationTimestamp(),
+		ResourceVersion: u.GetResourceVersion(), CreationTimestamp: u.GetCreationTimestamp(), DeletionTimestamp: u.GetDeletionTimestamp(),
 	}}
 }
 
 // keep returns what the broker keeps of an object it read: its name, when it
-// was made, and the fields of paths.
+// was made, what made it, and the fields of paths.
 func keep(v any, paths []catalog.NamedPath) any {
 	u, ok := v.(*unstructured.Unstructured)
 	if !ok {
 		return v
 	}
 	m := metaOf(u)
+	m.madeBy = madeByOf(u)
 	m.fields = map[catalog.NamedPath]*consolev1.ProjectObject_Field{}
 	for _, p := range paths {
 		if f := fieldOf(u.Object, p); f != nil {

@@ -41,6 +41,8 @@ type fakeSites struct {
 	mu  sync.Mutex
 	got []string
 	err error
+	// deleting is called for each deletion.
+	deleting func()
 }
 
 func (f *fakeSites) call(h http.Header, what string) (*connect.Response[apiv1.StaticSite], error) {

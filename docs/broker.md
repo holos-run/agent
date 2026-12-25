@@ -122,7 +122,7 @@ and Machine Room copies them down:
 | `holos.console.placements.{project}` | `placement`: a claim or a release |
 | `holos.console.owners.{project}` | `owners`: an owner change |
 | `holos.console.delegations.{project}.{api_group}.{kind}.{name}` | `delegation`: a delegated write |
-| `holos.console.forms.{project}.{digest}` | `form`: a change that a person filled in in a form |
+| `holos.console.forms.{project}.{digest}` | `form`: a change that a person filled in in a form, or an object that they delete |
 | `holos.console.broker.update` | `emergency-update`: the emergency update directive |
 | `holos.console.broker.renewal` | `renewal`: a token to renew the broker's own identity |
 
@@ -270,14 +270,19 @@ message.message in [
   "an object of the name exists on the cluster",
   "the list is full",
   "the cluster does not take a value of the change; the broker's log on the cluster says why",
-  "the cluster refused the change; the broker's log on the cluster says why"
+  "the cluster refused the change; the broker's log on the cluster says why",
+  "the object is gone, or the cluster is deleting it",
+  "the broker deletes no object of the kind for the capability",
+  "Argo CD makes the object from a Git repository, so it is deleted there",
+  "another object made this one, and it goes when that one is deleted"
 ]
 ```
 
 **The claim policy**, which the console shows on the cluster's page. It also
 says which roles the broker gives people, and that it takes a project's name
-and description, what its owners enabled, the changes of forms, and the hosts
-that owners approved. It never holds any of them.
+and description, what its owners enabled, the changes of forms, the hosts
+that owners approved and the limits they raised. It names the kinds of object that
+the broker deletes for a person. It never holds what a person chose.
 
 ```
 subject == "holos.console.broker.claimpolicy" &&
@@ -285,8 +290,15 @@ fields.all(f, f in [
   "allowed_domains", "allowed_emails", "max_projects_per_person",
   "max_projects", "hold_duration", "report_time", "project_roles",
   "project_details", "project_capabilities", "form_changes",
-  "host_approvals", "project_limits"
+  "host_approvals", "project_limits",
+  "object_deletes", "object_deletes.group", "object_deletes.resource",
+  "object_deletes.owner_only"
 ]) &&
+message.object_deletes.size() <= 200 &&
+message.object_deletes.all(k,
+  k.group.matches("^[a-z0-9.-]{1,253}$") &&
+  k.resource.matches("^[a-z0-9-]{1,63}$")
+) &&
 message.allowed_domains.all(d, d.matches("^[a-z0-9.-]{1,253}$")) &&
 message.allowed_emails.all(m, size(m) <= 254 && m.matches("^[^@[:space:][:cntrl:]]+@[^@[:space:][:cntrl:]]+$"))
 ```
@@ -407,7 +419,13 @@ fields.all(f, f in [
   "lists.objects.fields.integer_value", "lists.objects.fields.bool_value",
   "lists.objects.fields.list_value",
   "lists.objects.fields.list_value.entries",
-  "lists.objects.fields.entry_count", "lists.objects.fields.truncated"
+  "lists.objects.fields.entry_count", "lists.objects.fields.truncated",
+  "lists.objects.object_uid", "lists.objects.deleting",
+  "lists.objects.holder", "lists.objects.holder.git",
+  "lists.objects.holder.git.application",
+  "lists.objects.holder.git.repository", "lists.objects.holder.object",
+  "lists.objects.holder.object.kind", "lists.objects.holder.object.object_id",
+  "production"
 ]) &&
 message.project_id.matches("^[a-z0-9-]{1,63}$") &&
 message.limits.size() <= 32 &&
@@ -422,6 +440,13 @@ message.lists.all(l,
   l.objects.size() <= 500 &&
   l.objects.all(o,
     o.object_id.matches("^[a-z0-9.-]{1,253}$") &&
+    o.object_uid.matches("^[0-9a-f-]{0,36}$") &&
+    (!has(o.holder) ||
+      o.holder.git.application.matches("^[a-z0-9.-]{0,253}$") &&
+      o.holder.git.repository.size() <= 512 &&
+      o.holder.git.repository.matches("^(https://[A-Za-z0-9.:-]+/[A-Za-z0-9._~/%-]+)?$") &&
+      o.holder.object.kind.matches("^[A-Za-z0-9]{0,63}$") &&
+      o.holder.object.object_id.matches("^[a-z0-9.-]{0,253}$")) &&
     o.fields.all(f,
       f.path.matches("^(metadata|spec|status)[.][A-Za-z0-9._-]{1,246}$") &&
       f.string_value.size() <= 1024 &&
@@ -847,6 +872,21 @@ column of the format `Count` names, the number of its entries leaves, and no
 entry. The broker drops everything else as it reads an object, before it keeps
 it. A field that holds an object is not reported.
 
+With each object goes what the console needs to offer its deletion:
+
+- Its UID, so that a deletion is of the object that the person saw.
+- Whether the cluster deletes it now.
+- What makes it again when it is deleted by itself. That is its controller by the
+  owner reference, the KRO instance that its labels name, or the Argo CD
+  Application that its tracking annotation names. Of an Application the report has
+  the name and the URL of the Git repository, without a user, a password or a
+  query. It needs get on `applications.argoproj.io` for it. Without the right the
+  report has the name alone. Argo CD's own Applications are in the namespace
+  `HOLOS_BROKER_ARGOCD_NAMESPACE`, or `argocd`.
+
+The report also says whether the project is production, from the label
+`holos.run/production` of its namespace, which the broker reads each minute.
+
 **The limits of the project** are in the report too, where the broker has
 [their file](#the-limits-of-a-project): for each figure what the project uses,
 the limit, your default and the maximum, of a project claimed in git as well. A
@@ -1077,6 +1117,39 @@ To share, a change names one person to add or to remove, and never the whole
 list. The broker reads the object, changes the one entry, and writes it with the
 version that it read, so two people who share at the same time both keep their
 change.
+
+### The deletion of an object
+
+An owner or an editor of a project can delete an object that the project made,
+also while the capability is off. The console signs an `object-delete` record for
+that person and that one object, and writes it with an `ObjectDeletion` in the
+same `FormChangeRecord`, at a key of its own. The broker checks the project and the
+person as for a form, and then:
+
+- Your platform team's package lets the broker delete the kind. The file
+  `HOLOS_BROKER_DELETES_FILE` names the kinds, and the broker reports them to the
+  console as `object_deletes`. Without the file it deletes nothing.
+- The cluster's own `Capability` object lists the kind.
+- Nothing makes the object again: no Argo CD Application and no other object holds
+  it. The broker reads this from the object itself, not from its last report.
+
+The person deletes the object by its name and its UID, through the Backend for
+forms, or a static site through `DeleteStaticSite` of the Holos API. The broker
+has no right of its own to delete one. An object that is gone counts as deleted,
+and a newer one of its name stays. Finalizers and the data of the object can
+take minutes more.
+
+The file is JSON. `ownerOnly` says that the cluster lets an owner alone delete the
+kind, so that the console offers it to no editor:
+
+```json
+{
+  "kinds": [
+    {"group": "capabilities.example.com", "resource": "databases"},
+    {"group": "capabilities.example.com", "resource": "namespaces", "ownerOnly": true}
+  ]
+}
+```
 
 The broker takes changes of forms where both `HOLOS_BROKER_FORMS_BACKEND` and
 `HOLOS_BROKER_HOLOS_API_URL` are set, and says so in the claim policy it reports
