@@ -140,6 +140,13 @@ const (
 	// reports no limit.
 	limitsEnv = "HOLOS_BROKER_LIMITS_FILE"
 
+	// stopKindsEnv are the kinds whose controllers on the cluster obey a stop,
+	// joined with commas, and stopsEnv is the file of the stops in Git, which the
+	// distro's package mounts. The broker takes no stop where the first is empty,
+	// and writes no stop of Git to its log where the second is.
+	stopKindsEnv = "HOLOS_BROKER_STOP_KINDS"
+	stopsEnv     = "HOLOS_BROKER_STOPS_FILE"
+
 	// deletesEnv is the file of the kinds whose objects the broker deletes for a
 	// person, which the distro's package mounts. It is empty where the package
 	// gives none, and the broker then deletes none.
@@ -330,6 +337,7 @@ func run() error {
 			Log:             log.WithField("component", "holos_project_objects"),
 		}
 		go objects.Run(ctx)
+		go (&broker.GitStops{Source: os.Getenv(stopsEnv), Log: log.WithField("component", "holos_git_stops")}).Run(ctx)
 		usage := &broker.Usage{
 			Metadata:    meta,
 			Discovery:   catalog.Discovery,
@@ -429,6 +437,10 @@ func handlers(getenv func(string) string, client kubernetes.Interface, dyn dynam
 	if err != nil {
 		return nil, err
 	}
+	stopKinds, err := broker.StopKinds(getenv(stopKindsEnv))
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", stopKindsEnv, err)
+	}
 	return &broker.Handlers{
 		Issuer:                   issuer,
 		Audience:                 audience,
@@ -441,6 +453,7 @@ func handlers(getenv func(string) string, client kubernetes.Interface, dyn dynam
 		GitProjects:              broker.GitProjectsFile(getenv(gitProjectsEnv)),
 		HostLists:                broker.HostListsFile(getenv(hostListsEnv)),
 		Limits:                   broker.LimitsFile(getenv(limitsEnv)),
+		StopKinds:                stopKinds,
 		Store:                    &broker.PlacementStore{Client: client, Namespace: namespace, Changed: make(chan struct{}, 1)},
 		Log:                      log.WithField("component", "holos_broker"),
 	}, nil

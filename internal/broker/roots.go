@@ -71,6 +71,12 @@ const ApprovedHostsField = "approvedHosts"
 // the ResourceQuota of the project's namespace, and never above the maximum.
 const LimitsField = "limits"
 
+// StopsField is the spec field of a root that lists what an owner of the project
+// or the platform team stopped in the console, each as stops.Stop.Format, which the
+// broker writes from an owner change too. KRO joins them in the annotation
+// stops.Annotation of the project's namespace.
+const StopsField = "stops"
+
 // The states KRO writes to an instance's status.state, and the condition it
 // is ready by.
 const (

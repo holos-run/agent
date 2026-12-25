@@ -38,15 +38,17 @@ const (
 )
 
 // gitOwnerChange acts on an owner change of a project the broker holds no claim
-// of. When the project is claimed in git, it writes what the change enables,
-// and the hosts it approves, to the annotations of the project's namespace, and
+// of. When the project is claimed in git, it writes what the change stops, what it
+// enables and the hosts it approves to the annotations of the project's namespace, and
 // nothing else: git says who the project's people are and what it is called,
 // whatever the change says of them. Git sets its limits too, so the broker takes
 // no raise. Of any other project it does nothing.
 //
 // The change names the person who made the last choice. The broker takes a new
 // choice only from a person that git names as an owner, in the file that the
-// platform team's package mounts, so the console's word is not enough.
+// platform team's package mounts, so the console's word is not enough. A stop of
+// the platform team is the one that needs only the console's: the console knows
+// who the platform team is, and git does not.
 func (h *Handlers) gitOwnerChange(ctx context.Context, c delegation.Claims) error {
 	project := c.Project
 	owners, ok, err := h.gitOwners(project)
@@ -73,16 +75,21 @@ func (h *Handlers) gitOwnerChange(ctx context.Context, c delegation.Claims) erro
 				ProjectLabel, ns.GetLabels()[ProjectLabel], RootNamespaceLabel, ns.GetLabels()[RootNamespaceLabel]))
 	}
 
+	rev := h.revision(ns, EnabledCapabilitiesRevisionAnnotation)
+	if held := max(rev, h.revision(ns, StopsRevisionAnnotation)); c.OwnersGeneration < held {
+		return h.refuseRecord(c, delegationv1.Answer_REASON_COUNTER_STALE, wordsStale,
+			fmt.Sprintf("the namespace holds the choices of owner change %d, and the record is %d", held, c.OwnersGeneration))
+	}
+	// The stops come first: nothing else of the change holds one back, and the
+	// platform team stops a project that git gives to others.
+	ns, stopped, err := h.takeGitStops(ctx, c, ns, owners)
+	if err != nil {
+		return err
+	}
+
 	enabled := splitList(ns.GetAnnotations()[EnabledCapabilitiesAnnotation])
 	open := splitList(ns.GetAnnotations()[ApprovedHostsAnnotation])
 	hosts := h.hostApprovals(c, open)
-	var rev int64
-	if v := ns.GetAnnotations()[EnabledCapabilitiesRevisionAnnotation]; v != "" {
-		if rev, err = strconv.ParseInt(v, 10, 64); err != nil {
-			h.Log.Warnf("Reading the annotation %s of the namespace %s as 0: %v", EnabledCapabilitiesRevisionAnnotation, project, err)
-			rev = 0
-		}
-	}
 	owner := slices.Contains(owners, strings.ToLower(c.Email))
 	// same is whether the change was applied already. A person who is an owner
 	// no more made it while they were one, so it stands, and the lists of the
@@ -92,14 +99,11 @@ func (h *Handlers) gitOwnerChange(ctx context.Context, c delegation.Claims) erro
 		hosts.want = slices.DeleteFunc(hosts.want, func(k string) bool { return !slices.Contains(open, k) })
 	}
 	switch {
-	case c.OwnersGeneration < rev:
-		return h.refuseRecord(c, delegationv1.Answer_REASON_COUNTER_STALE, wordsStale,
-			fmt.Sprintf("the namespace holds the choices of owner change %d, and the record is %d", rev, c.OwnersGeneration))
 	case same && slices.Equal(open, hosts.want):
 		h.recordHosts(c, hosts, open, open)
-		return h.applied(c, wordsChoicesHeld, enabled, hosts, open, limitRaises{}, nil)
+		return h.applied(c, wordsChoicesHeld, stopped, enabled, hosts, open, limitRaises{}, nil)
 	case !same && !owner:
-		return h.refuseRecord(c, delegationv1.Answer_REASON_NOT_AN_OWNER, wordsNotGitOwner,
+		return h.refuseRest(c, stopped, delegationv1.Answer_REASON_NOT_AN_OWNER, wordsNotGitOwner,
 			fmt.Sprintf("%s is not among the owners that git gives the project", c.Email))
 	}
 
@@ -124,13 +128,13 @@ func (h *Handlers) gitOwnerChange(ctx context.Context, c delegation.Claims) erro
 	switch {
 	case err == nil:
 	case refusedByCluster(err):
-		return h.refuseRecord(c, delegationv1.Answer_REASON_ADMISSION_REFUSED, wordsOwnersRefused, err.Error())
+		return h.refuseRest(c, stopped, delegationv1.Answer_REASON_ADMISSION_REFUSED, wordsOwnersRefused, err.Error())
 	default:
 		return fmt.Errorf("annotate the namespace %s: %w", project, err)
 	}
 	h.Log.Infof("Applied owner change %d by %s to the namespace of project %s, which git claims: enabled capabilities %q", c.OwnersGeneration, c.Email, project, c.EnabledCapabilities)
 	h.recordHosts(c, hosts, open, openNow)
-	return h.applied(c, wordsChoicesHeld, c.EnabledCapabilities, hosts, openNow, limitRaises{}, nil)
+	return h.applied(c, wordsChoicesHeld, stopped, c.EnabledCapabilities, hosts, openNow, limitRaises{}, nil)
 }
 
 // gitOwners returns the owners of a project claimed in git, in lower case, and
