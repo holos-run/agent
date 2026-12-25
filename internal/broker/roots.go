@@ -71,6 +71,12 @@ const ApprovedHostsField = "approvedHosts"
 // the ResourceQuota of the project's namespace, and never above the maximum.
 const LimitsField = "limits"
 
+// ModelSharesField is the spec field of a root that lists the shares of the project's
+// model budget that its owners set, each as delegation.ModelShare.String and sorted by
+// app, which the broker writes from the owner changes too. KRO copies it to the
+// annotation ModelSharesAnnotation of the project's namespace.
+const ModelSharesField = "modelShares"
+
 // StopsField is the spec field of a root that lists what an owner of the project
 // or the platform team stopped in the console, each as stops.Stop.Format, which the
 // broker writes from an owner change too. KRO joins them in the annotation

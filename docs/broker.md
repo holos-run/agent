@@ -216,7 +216,11 @@ fields.all(f, f in [
   "stops", "stops.kind", "stops.name", "stops.authority", "stops.reason",
   "stops.person", "stops.stop_time", "stops_known",
   "refused_stops", "refused_stops.kind", "refused_stops.name",
-  "refused_stops.authority", "refused_stops.lift", "refused_stops.reason"
+  "refused_stops.authority", "refused_stops.lift", "refused_stops.reason",
+  "model_shares", "model_shares.kind", "model_shares.name", "model_shares.amount",
+  "refused_model_shares", "refused_model_shares.share",
+  "refused_model_shares.share.kind", "refused_model_shares.share.name",
+  "refused_model_shares.share.amount", "refused_model_shares.reason"
 ]) &&
 message.stops.size() <= 102 &&
 message.stops.all(s,
@@ -230,6 +234,18 @@ message.refused_stops.size() <= 204 &&
 message.refused_stops.all(s,
   s.kind.matches("^[A-Za-z0-9]{1,63}$") &&
   s.name.matches("^[a-z0-9.-]{1,253}$")
+) &&
+message.model_shares.size() <= 50 &&
+message.model_shares.all(s,
+  s.kind.matches("^[A-Za-z0-9]{1,63}$") &&
+  s.name.matches("^[a-z0-9.-]{1,253}$") &&
+  s.amount.matches("^[0-9]{1,5}[.][0-9]{2}$")
+) &&
+message.refused_model_shares.size() <= 50 &&
+message.refused_model_shares.all(r,
+  r.share.kind.matches("^[A-Za-z0-9]{1,63}$") &&
+  r.share.name.matches("^[a-z0-9.-]{1,253}$") &&
+  r.share.amount.matches("^[0-9]{1,5}[.][0-9]{2}$")
 ) &&
 message.enabled_capabilities.size() <= 200 &&
 message.enabled_capabilities.all(c, c.matches("^[a-z0-9-]{1,63}$")) &&
@@ -299,8 +315,8 @@ message.message in [
 says which roles the broker gives people, and that it takes a project's name
 and description, what its owners enabled, the changes of forms, the hosts
 that owners approved and the limits they raised. It names the kinds of object that
-the broker deletes for a person, and those of which it takes a stop. It never holds
-what a person chose.
+the broker deletes for a person, and those of which it takes a stop or a share of the
+model budget. It never holds what a person chose.
 
 ```
 subject == "holos.console.broker.claimpolicy" &&
@@ -310,10 +326,13 @@ fields.all(f, f in [
   "project_details", "project_capabilities", "form_changes",
   "host_approvals", "project_limits",
   "object_deletes", "object_deletes.group", "object_deletes.resource",
-  "object_deletes.owner_only", "stoppable_kinds"
+  "object_deletes.owner_only", "stoppable_kinds",
+  "model_share_kinds"
 ]) &&
 message.stoppable_kinds.size() <= 20 &&
 message.stoppable_kinds.all(k, k.matches("^[A-Za-z0-9]{1,63}$")) &&
+message.model_share_kinds.size() <= 20 &&
+message.model_share_kinds.all(k, k.matches("^[A-Za-z0-9]{1,63}$")) &&
 message.object_deletes.size() <= 200 &&
 message.object_deletes.all(k,
   k.group.matches("^[a-z0-9.-]{1,253}$") &&
@@ -702,6 +721,32 @@ fields `event.name`, `holos.project`, `holos.limit.figure`, `holos.limit.from`,
 raised it, never their email. The line of a limit that goes back to the default
 does not say who did it, since the change does not.
 
+**The shares of the model budget.** Your platform team sets in git what a project
+may spend on models in a day. An owner of the project splits that among its apps and
+agents: each share names the kind and the name of one, and an amount in US dollars
+for a day. The change carries the whole list for this cluster, and who set each. The
+broker sets them as `spec.modelShares`, which the root definition writes to the
+project's namespace, as the annotation `holos.run/model-shares`: each as
+`{kind}/{name}/{amount}`, such as `Agent/answers/2.50`, sorted by the app and with a
+comma between two. The controller that writes the budgets of the model gateway reads
+it there.
+
+A share is a limit and not a reserve. The project's budget holds over all of them, so
+the broker does not compare the two: a share above the budget changes nothing, and the
+shares may add up to more. One for an app that does not exist waits for it.
+
+The answer has the shares that the root holds, and each other one with a reason:
+`KIND` for a kind whose names the model gateway does not know, and `NOT_TAKEN` when
+the cluster refused the shares. Such a share holds nothing else back. The kinds are in
+`HOLOS_BROKER_MODEL_SHARE_KINDS`, which the distribution's package sets. While it is
+empty the broker takes no share, and leaves those that the root holds as they are.
+
+The log has a line for each share that is set, refused or taken back, with the fields
+`event.name`, `holos.project`, `client.service.name` and `client.service.kind` of the
+app, `holos.model_share.from`, `holos.model_share.to`, and `holos.approver`, the ID in
+the console of the owner who set it, never their email. The line of one that is taken
+back does not say who did it, since the change does not.
+
 **What is stopped.** An owner of a project, or your platform team, stops one
 agent, one workload or everything in the project from the console. The change
 carries each stop with the kind and the name of what it stops, who made it, when,
@@ -750,8 +795,8 @@ lifts a stop in git, and the broker writes nothing to that list. It reads the fi
 has.
 
 **A project claimed in git** has no root and no claim. Of an owner change of
-one, the broker takes the stops, the enabled capabilities and the approved hosts
-alone, and leaves its people, its name and its limits to git. It writes the lists to the same
+one, the broker takes the stops, the enabled capabilities, the approved hosts and the
+model shares alone, and leaves its people, its name and its limits to git. It writes the lists to the same
 annotations of the project's namespace, and the counter to `console.holos.run/enabled-capabilities-revision`
 beside it. It takes a new choice only from a person whom the file of
 [the projects claimed in git](#the-projects-claimed-in-git) names as an owner,
@@ -780,7 +825,9 @@ the owners enabled, only for a broker that takes them. `host_approvals` says the
 same of the hosts that owners approve, and is false where the broker has no file
 of the hosts that you deny, and `project_limits` of the limits that they raise,
 where it has no file of the maximums. `stoppable_kinds` names the kinds of which it
-takes a stop, and is empty where nothing on the cluster obeys one.
+takes a stop, and is empty where nothing on the cluster obeys one. `model_share_kinds`
+names those of which it takes a share of the model budget, and is empty where the
+cluster counts no budget.
 
 ## What the cluster offers
 
@@ -1405,6 +1452,7 @@ words of the platform engineer who installed the broker.
 | `HOLOS_BROKER_LIMITS_FILE` | The file of [the limits of a project](#the-limits-of-a-project), which the distribution's package mounts. Empty is none, and the broker then takes no raise of a limit and reports no limit. |
 | `HOLOS_BROKER_STOP_KINDS` | The kinds of object whose controllers on the cluster obey [a stop](#claims-owners-and-reports), joined with commas, such as `Agent,Workload`. Empty is none, and the broker then takes no stop. It does not start with a kind in another form. |
 | `HOLOS_BROKER_STOPS_FILE` | The file of the stops in git, which the distribution's package mounts. Empty is none, and the broker's log then has none of them. |
+| `HOLOS_BROKER_MODEL_SHARE_KINDS` | The kinds of app and agent whose names the cluster's model gateway knows at a call, for [the shares of the model budget](#claims-owners-and-reports), joined with commas, such as `Agent,Workload`. Empty is none, and the broker then takes no share. It does not start with a kind in another form. |
 | `HOLOS_BROKER_SITES_NAMESPACE` | The ingress gateway's namespace, where the broker deletes [the Secret of a deleted project's certificate](#releases-and-the-hold). It needs `delete` on Secrets there, which `holos-broker.yaml` does not grant and the distribution's package does, with an admission policy that holds it to those Secrets. Empty where the cluster has no static sites, and the broker then deletes none. |
 | `HOLOS_BROKER_CONSTRAINED_IMPERSONATION` | `false` where the cluster's API server has no constrained impersonation, so the broker creates a root as itself. Default `true`. |
 | `KUBECONFIG` | Read only outside a pod: the kubeconfig to reach the API with. In a pod the broker uses its ServiceAccount. |

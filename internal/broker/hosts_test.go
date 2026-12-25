@@ -125,6 +125,11 @@ func TestLargestHostAnswer(t *testing.T) {
 		a.HostApprovals = append(a.HostApprovals, p)
 		a.RefusedHostApprovals = append(a.RefusedHostApprovals, &delegationv1.Answer_RefusedHostApproval{Approval: p, Reason: delegationv1.Answer_RefusedHostApproval_REASON_DENIED})
 	}
+	for i := range delegation.MaxModelShares {
+		s := &delegationv1.ModelShare{Kind: strings.Repeat("K", 63), Name: fmt.Sprintf("%s-%03d", strings.Repeat("s", 249), i), Amount: "40000.00"}
+		a.ModelShares = append(a.ModelShares, s)
+		a.RefusedModelShares = append(a.RefusedModelShares, &delegationv1.Answer_RefusedModelShare{Share: s, Reason: delegationv1.Answer_RefusedModelShare_REASON_KIND})
+	}
 	gate := newGate(t, "")
 	if err := (&Reporter{Submitter: &lockedSubmitter{}, Gate: gate}).Answer(a); err != nil {
 		t.Fatal(err)

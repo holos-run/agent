@@ -31,20 +31,22 @@ import (
 // stops of a change whose other choices it refuses.
 const StopsRevisionAnnotation = "console.holos.run/stops-revision"
 
-// maxStopKinds is the most kinds that a ClaimPolicy names as stoppable.
-const maxStopKinds = 20
+// maxAppKinds is the most kinds that a ClaimPolicy names as stoppable, or as those that
+// a model share is for.
+const maxAppKinds = 20
 
-var stopKind = regexp.MustCompile(`^[A-Z][A-Za-z0-9]{0,62}$`)
+var appKind = regexp.MustCompile(`^[A-Z][A-Za-z0-9]{0,62}$`)
 
-// StopKinds reads the kinds of object whose controllers on the cluster obey a
-// stop, joined with commas. Empty is none, and the broker then takes no stop.
-func StopKinds(v string) ([]string, error) {
+// AppKinds reads kinds of apps and agents, joined with commas: those whose controllers
+// on the cluster obey a stop, or those whose names the model gateway knows. Empty is
+// none, and the broker then takes no stop, or no model share.
+func AppKinds(v string) ([]string, error) {
 	kinds := splitList(v)
-	if len(kinds) > maxStopKinds {
-		return nil, fmt.Errorf("%d kinds, more than %d", len(kinds), maxStopKinds)
+	if len(kinds) > maxAppKinds {
+		return nil, fmt.Errorf("%d kinds, more than %d", len(kinds), maxAppKinds)
 	}
 	for _, k := range kinds {
-		if !stopKind.MatchString(k) || k == delegation.KindProject {
+		if !appKind.MatchString(k) || k == delegation.KindProject {
 			return nil, fmt.Errorf("%q is not the kind of an app or an agent", k)
 		}
 	}
