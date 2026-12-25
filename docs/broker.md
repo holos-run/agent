@@ -710,8 +710,10 @@ project's ID stops everything. A stop names an app and not one object, so it hol
 when the app is deleted and made again.
 
 The broker takes the stops before the rest of the change and in a write of their
-own, so nothing else of the change holds one back. It sets them as `spec.stops`,
-which the root definition writes to the project's namespace, as the annotation
+own, so nothing else of the change holds one back. The counter of the change goes
+with them, as `spec.stopsRevision`, so an older record brings no stop back and lifts
+none, also when the cluster refused the rest of the newer one. The broker sets them
+as `spec.stops`, which the root definition writes to the project's namespace, as the annotation
 `holos.run/stops`. The controllers that run apps and agents read it there, with the
 package `github.com/holos-run/api/stops`, and pause what is stopped. The cluster
 keeps the stops when the console cannot be reached.

@@ -156,7 +156,8 @@ func (h *Handlers) mergeStops(c delegation.Claims, held heldStops, owner func(em
 }
 
 // takeStops applies the stops and the lifts of the owner change c to entries, what
-// the cluster holds, as stops.Stop.Format writes each. write writes the new ones.
+// the cluster holds, as stops.Stop.Format writes each. write writes the new ones with
+// the counter of c, also when they are the same ones, unless it holds both already.
 // Its error is a refusal by the cluster, which holds back nothing else of c, or one
 // that the loop tries again.
 func (h *Handlers) takeStops(c delegation.Claims, held []stops.Stop, readErr error, owner func(email string) bool, write func(entries []string) error) (stopChange, error) {
@@ -187,11 +188,7 @@ func (h *Handlers) takeStops(c delegation.Claims, held []stops.Stop, readErr err
 	if err != nil {
 		return out, err
 	}
-	err = nil
-	if !maps.Equal(before, want) || owner != nil {
-		err = write(entries)
-	}
-	switch {
+	switch err = write(entries); {
 	case err == nil:
 		out.held = want
 	case refusedByCluster(err):
@@ -257,13 +254,23 @@ func rootStops(u *unstructured.Unstructured) ([]stops.Stop, error) {
 	return stops.Parse(u.GetName(), stops.Join(list))
 }
 
+// rootStopsRevision returns the counter of the owner change that the stops of a root
+// came from, 0 when it has none.
+func rootStopsRevision(u *unstructured.Unstructured) int64 {
+	rev, _, _ := unstructured.NestedInt64(u.Object, "spec", StopsRevisionField)
+	return rev
+}
+
 // takeRootStops applies the stops and the lifts of the owner change c to the
 // project's root, in a write of their own before the rest of c, so that nothing
-// else of c holds one back. It returns the root as the cluster has it then.
+// else of c holds one back. The counter of c goes with them. It returns the root as the cluster has it then.
 func (h *Handlers) takeRootStops(ctx context.Context, c delegation.Claims, root *unstructured.Unstructured) (*unstructured.Unstructured, stopChange, error) {
 	held, readErr := rootStops(root)
 	out, err := h.takeStops(c, held, readErr, nil, func(entries []string) error {
-		patched, err := h.patchRoot(ctx, root, map[string]any{StopsField: orNull(entries)})
+		if has, _, err := unstructured.NestedStringSlice(root.Object, "spec", StopsField); err == nil && slices.Equal(has, entries) && rootStopsRevision(root) == c.OwnersGeneration {
+			return nil
+		}
+		patched, err := h.patchRoot(ctx, root, map[string]any{StopsField: orNull(entries), StopsRevisionField: c.OwnersGeneration})
 		if err == nil {
 			root = patched
 		}

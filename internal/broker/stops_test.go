@@ -10,8 +10,10 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apiextensionsv1 "k8s.io/apiextensions-api/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
@@ -299,6 +301,42 @@ func (w *world) testRootStops(t *testing.T) {
 	w.rootFieldServed(t, project, StopsField, true)
 	send(6, bob, stopsOf(agent), nil, list(agent), nil, list("stop.made answers owner user_1"))
 
+	// The cluster takes the stops of a change and refuses its rest. The change before
+	// it, sent again, lifts nothing and stops nothing then.
+	schema = openSchema()
+	spec := schema.OpenAPIV3Schema.Properties["spec"]
+	spec.Properties = map[string]apiextensionsv1.JSONSchemaProps{OwnersRevisionField: {Type: "integer", Maximum: ptr(6.0)}}
+	schema.OpenAPIV3Schema.Properties["spec"] = spec
+	w.setRootSchema(schema)
+	record := func(gen int64, made []delegation.Stop, lifted []delegation.StopLift) *delegationv1.Answer {
+		t.Helper()
+		if err := h.HandleOwners(ctx, w.ownerChange(delegation.Claims{
+			ObjectRef: delegation.ObjectRef{Project: project}, OwnersGeneration: gen,
+			Owners: list("ann@example.com"), Stops: made, StopLifts: lifted,
+		}, w.key)); err != nil {
+			t.Fatal(err)
+		}
+		a := sub.answers(t)
+		return a[len(a)-1]
+	}
+	gen := int64(8)
+	for deadline := time.Now().Add(30 * time.Second); ; gen++ {
+		// The API server serves the new schema a moment later.
+		if a := record(gen, stopsOf(agent), nil); a.GetReason() == delegationv1.Answer_REASON_ADMISSION_REFUSED && a.GetStopsKnown() {
+			break
+		} else if time.Now().After(deadline) {
+			t.Fatalf("answer %v, want the rest refused", a)
+		}
+	}
+	w.setRootSchema(openSchema())
+	if a := record(gen-1, stopsOf(all), liftsOf("owner", agent)); a.GetReason() != delegationv1.Answer_REASON_COUNTER_STALE || a.GetStopsKnown() {
+		t.Fatalf("answer %v, want it stale", a)
+	}
+	if held, err := rootStops(w.root(project)); err != nil || len(held) != 1 || fromHeld(held[0]).String() != agent {
+		t.Fatalf("the root holds %v, %v after the older record", held, err)
+	}
+	lines(t)
+
 	// A list that cannot be read is not replaced.
 	u := w.root(project)
 	_ = unstructured.SetNestedStringSlice(u.Object, list("{"), "spec", StopsField)
@@ -306,7 +344,7 @@ func (w *world) testRootStops(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := h.HandleOwners(ctx, w.ownerChange(delegation.Claims{
-		ObjectRef: delegation.ObjectRef{Project: project}, OwnersGeneration: 7, Owners: list("ann@example.com"), StopLifts: liftsOf("owner", agent),
+		ObjectRef: delegation.ObjectRef{Project: project}, OwnersGeneration: gen + 1, Owners: list("ann@example.com"), StopLifts: liftsOf("owner", agent),
 	}, w.key)); err != nil {
 		t.Fatal(err)
 	}

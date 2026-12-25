@@ -430,9 +430,15 @@ func (h *Handlers) HandleOwners(ctx context.Context, r Record) error {
 	if err != nil {
 		return err
 	}
-	if c.OwnersGeneration < rev {
+	apply, err := c.CheckOwnerChange(rev, members)
+	switch stopsRev := rootStopsRevision(root); {
+	case errors.Is(err, delegation.ErrCounterStale):
+		return h.refuseRecord(c, delegationv1.Answer_REASON_COUNTER_STALE, wordsStale, err.Error())
+	case err != nil:
+		return err
+	case c.OwnersGeneration < stopsRev:
 		return h.refuseRecord(c, delegationv1.Answer_REASON_COUNTER_STALE, wordsStale,
-			fmt.Sprintf("the root holds owner change %d, and the record is %d", rev, c.OwnersGeneration))
+			fmt.Sprintf("the root holds the stops of owner change %d, and the record is %d", stopsRev, c.OwnersGeneration))
 	}
 	// The stops come first: nothing else of the change holds one back.
 	root, stopped, err := h.takeRootStops(ctx, c, root)
@@ -453,13 +459,7 @@ func (h *Handlers) HandleOwners(ctx context.Context, r Record) error {
 		return err
 	}
 	limits := h.limitRaises(c, raised)
-	apply, err := c.CheckOwnerChange(rev, members)
-	switch {
-	case errors.Is(err, delegation.ErrCounterStale):
-		return h.refuseRest(c, stopped, delegationv1.Answer_REASON_COUNTER_STALE, wordsStale, err.Error())
-	case err != nil:
-		return err
-	case !apply:
+	if !apply {
 		if root, err = h.fillDetails(ctx, c, root); err != nil {
 			return err
 		}

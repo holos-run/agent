@@ -77,6 +77,12 @@ const LimitsField = "limits"
 // stops.Annotation of the project's namespace.
 const StopsField = "stops"
 
+// StopsRevisionField is the spec field of a root that holds the counter of the
+// owner change that StopsField came from. It is not OwnersRevisionField, since the
+// broker can take the stops of a change whose rest the cluster refuses, and an older
+// record must then not bring one back or lift one.
+const StopsRevisionField = "stopsRevision"
+
 // The states KRO writes to an instance's status.state, and the condition it
 // is ready by.
 const (
