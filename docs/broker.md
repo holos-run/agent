@@ -229,7 +229,18 @@ fields.all(f, f in [
   "refused_path_approvals.approval.name", "refused_path_approvals.approval.path",
   "refused_path_approvals.approval.way", "refused_path_approvals.approval.secret",
   "refused_path_approvals.approval.key", "refused_path_approvals.approval.issuer",
-  "refused_path_approvals.approval.subjects"
+  "refused_path_approvals.approval.subjects",
+  "access_approvals", "access_approvals.project", "access_approvals.service_account",
+  "access_approvals.service", "access_approvals.methods", "access_approvals.paths",
+  "access_approvals.approve_time", "access_approvals.addresses",
+  "refused_access_approvals", "refused_access_approvals.reason",
+  "refused_access_approvals.approval", "refused_access_approvals.approval.project",
+  "refused_access_approvals.approval.service_account",
+  "refused_access_approvals.approval.service",
+  "refused_access_approvals.approval.methods",
+  "refused_access_approvals.approval.paths",
+  "refused_access_approvals.approval.approve_time",
+  "refused_access_approvals.approval.addresses"
 ]) &&
 message.stops.size() <= 102 &&
 message.stops.all(s,
@@ -279,6 +290,28 @@ message.refused_path_approvals.all(a,
   a.approval.issuer.matches("^(https://[A-Za-z0-9.:/_~-]{1,245})?$") &&
   a.approval.subjects.size() <= 10 &&
   a.approval.subjects.all(s, s.matches("^[A-Za-z0-9:/@._+=|~-]{1,252}[*]?$"))
+) &&
+message.access_approvals.size() <= 100 &&
+message.access_approvals.all(a,
+  a.project.matches("^[a-z0-9-]{0,63}$") &&
+  a.service_account.matches("^[a-z0-9.-]{0,253}$") &&
+  a.service.matches("^[a-z0-9-]{0,63}$") &&
+  a.methods.size() <= 7 &&
+  a.methods.all(m, m in ["DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT"]) &&
+  a.paths.size() <= 10 &&
+  a.paths.all(p, p.matches("^/[A-Za-z0-9._~:@+=/-]{0,198}[*]?$")) &&
+  a.addresses.matches("^([0-9a-f.:]{2,39}/[0-9]{1,3})?$")
+) &&
+message.refused_access_approvals.size() <= 100 &&
+message.refused_access_approvals.all(a,
+  a.approval.project.matches("^[a-z0-9-]{0,63}$") &&
+  a.approval.service_account.matches("^[a-z0-9.-]{0,253}$") &&
+  a.approval.service.matches("^[a-z0-9-]{0,63}$") &&
+  a.approval.methods.size() <= 7 &&
+  a.approval.methods.all(m, m in ["DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT"]) &&
+  a.approval.paths.size() <= 10 &&
+  a.approval.paths.all(p, p.matches("^/[A-Za-z0-9._~:@+=/-]{0,198}[*]?$")) &&
+  a.approval.addresses.matches("^([0-9a-f.:]{2,39}/[0-9]{1,3})?$")
 ) &&
 message.enabled_capabilities.size() <= 200 &&
 message.enabled_capabilities.all(c, c.matches("^[a-z0-9-]{1,63}$")) &&
@@ -347,7 +380,7 @@ message.message in [
 **The claim policy**, which the console shows on the cluster's page. It also
 says which roles the broker gives people, and that it takes a project's name
 and description, what its owners enabled, the changes of forms, the hosts
-and the paths that owners approved and the limits they raised. It names the kinds of object that
+and the paths that owners approved, that it takes the callers they let in, and the limits they raised. It names the kinds of object that
 the broker deletes for a person, and those of which it takes a stop or a share of the
 model budget. It never holds what a person chose.
 
@@ -360,7 +393,7 @@ fields.all(f, f in [
   "host_approvals", "project_limits",
   "object_deletes", "object_deletes.group", "object_deletes.resource",
   "object_deletes.owner_only", "stoppable_kinds",
-  "model_share_kinds", "path_approvals"
+  "model_share_kinds", "path_approvals", "access_approvals"
 ]) &&
 message.stoppable_kinds.size() <= 20 &&
 message.stoppable_kinds.all(k, k.matches("^[A-Za-z0-9]{1,63}$")) &&
@@ -808,6 +841,38 @@ that is applied, refused or taken back, with the fields `event.name`, `holos.pro
 console, never their email. The line of one that is taken back does not say who did it,
 since the change does not.
 
+**The callers the owners let in.** A project is closed to every other one. An owner lets in
+one app of another project at one service, or a block of addresses at the project's
+names, which closes the names to every other address. The change carries the whole list
+for this cluster, and who approved each. The broker sets it as `spec.approvedAccess`,
+which the root definition writes to the project's namespace, as the annotation
+`holos.run/approved-access`, with a comma between two. An entry is the calling project,
+its ServiceAccount and the service, when the owner approved it in seconds since the epoch,
+the methods, or `*` for each one, and the paths, where there are any:
+
+```
+Addresses/203.0.113.0/24
+App/billing/invoices/web 1767323045 GET /api/orders /api/orders/*
+```
+
+The broker judges none of them. A controller on the cluster does, which reads what your
+platform team denies in git and turns each approval that holds into an
+`AuthorizationPolicy` of the mesh. It writes what came of each to the annotation
+`holos.run/access-state` of the same namespace: the approvals that hold, and why each other
+one lets nobody in. The time is there for a project that took the name of the calling one
+after the approval: it is somebody else, so the controller does not let it in.
+
+The answer says the same, with a reason for each approval that lets nobody in: `DENIED` by
+your platform team, `CALLER_GONE`, `SIGN_IN` for a service behind the platform's sign-in,
+`NO_SERVICE`, `TOO_WIDE`, and `NOT_TAKEN` when the cluster refused the list or the
+controller has said nothing yet. After a change of the list the broker waits up to 15
+seconds for the controller. The console signs the record again every few minutes, and so
+it learns of a change that comes later. The log has a line for each approval that holds,
+lets nobody in or is taken back, with the fields `event.name`, `holos.project`, the
+project and the ServiceAccount that may call as `client.service.namespace` and
+`client.service.name`, `destination.service.name`, `holos.access_approval`, the whole
+entry, and `holos.approver`, the ID of the owner in the console, never their email.
+
 **What is stopped.** An owner of a project, or your platform team, stops one
 agent, one workload or everything in the project from the console. The change
 carries each stop with the kind and the name of what it stops, who made it, when,
@@ -856,8 +921,8 @@ lifts a stop in git, and the broker writes nothing to that list. It reads the fi
 has.
 
 **A project claimed in git** has no root and no claim. Of an owner change of
-one, the broker takes the stops, the enabled capabilities, the approved hosts and
-paths and the model shares alone, and leaves its people, its name and its limits to git. It writes the lists to the same
+one, the broker takes the stops, the enabled capabilities, the approved hosts,
+paths and callers and the model shares alone, and leaves its people, its name and its limits to git. It writes the lists to the same
 annotations of the project's namespace, and the counter to `console.holos.run/enabled-capabilities-revision`
 beside it. It takes a new choice only from a person whom the file of
 [the projects claimed in git](#the-projects-claimed-in-git) names as an owner,
@@ -889,7 +954,7 @@ where it has no file of the maximums. `stoppable_kinds` names the kinds of which
 takes a stop, and is empty where nothing on the cluster obeys one. `model_share_kinds`
 names those of which it takes a share of the model budget, and is empty where the
 cluster counts no budget. `path_approvals` is false where the broker has no file of the
-paths that you deny.
+paths that you deny, and `access_approvals` where no controller lets callers in.
 
 ## What the cluster offers
 
@@ -1129,7 +1194,8 @@ objects are in no namespace is not readable either.
 The platform team and the product teams want to know who relies on what. The
 broker counts, for each project, the objects of each kind that a capability
 offers, its `spec.resources`. It knows nothing else of the kind, so a count is the
-same for every capability.
+same for every capability, but for one: of Istio's `AuthorizationPolicy` it leaves out those
+that the platform wrote in the project.
 
 **A count.** The broker counts each minute, in the namespaces of the projects. It
 keeps the highest number of each day in UTC, by its own clock. An object that is
@@ -1539,6 +1605,7 @@ words of the platform engineer who installed the broker.
 | `HOLOS_BROKER_STOPS_FILE` | The file of the stops in git, which the distribution's package mounts. Empty is none, and the broker's log then has none of them. |
 | `HOLOS_BROKER_MODEL_SHARE_KINDS` | The kinds of app and agent whose names the cluster's model gateway knows at a call, for [the shares of the model budget](#claims-owners-and-reports), joined with commas, such as `Agent,Workload`. Empty is none, and the broker then takes no share. It does not start with a kind in another form. |
 | `HOLOS_BROKER_PATH_LISTS_FILE` | The file of [the paths that no owner can open](#the-paths-that-no-owner-can-open), which the distribution's package mounts. Empty is none, and the broker then takes no approval of a path. |
+| `HOLOS_BROKER_ACCESS_APPROVALS` | `true` where a controller of the cluster acts on [the callers the owners let in](#claims-owners-and-reports). The broker takes no approval of one otherwise. |
 | `HOLOS_BROKER_SITES_NAMESPACE` | The ingress gateway's namespace, where the broker deletes [the Secret of a deleted project's certificate](#releases-and-the-hold). It needs `delete` on Secrets there, which `holos-broker.yaml` does not grant and the distribution's package does, with an admission policy that holds it to those Secrets. Empty where the cluster has no static sites, and the broker then deletes none. |
 | `HOLOS_BROKER_CONSTRAINED_IMPERSONATION` | `false` where the cluster's API server has no constrained impersonation, so the broker creates a root as itself. Default `true`. |
 | `KUBECONFIG` | Read only outside a pod: the kubeconfig to reach the API with. In a pod the broker uses its ServiceAccount. |

@@ -73,6 +73,8 @@ func (h *Handlers) Run(ctx context.Context) {
 		m.ModelShareKinds = h.ShareKinds
 		// And the paths that owners open to programs.
 		m.PathApprovals = h.PathLists != nil
+		// And the callers that owners let in.
+		m.AccessApprovals = h.AccessApprovals
 		// And the kinds that they delete an object of.
 		if h.Forms != nil && h.Forms.Deletable != nil {
 			if m.ObjectDeletes, err = h.Forms.Deletable(); err != nil {

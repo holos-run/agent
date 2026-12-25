@@ -21,6 +21,7 @@ import (
 
 	"github.com/holos-run/api/delegation"
 	delegationv1 "github.com/holos-run/api/gen/holos/console/delegation/v1"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 // testHostLists is the file the distribution's package renders.
@@ -138,6 +139,14 @@ func TestLargestHostAnswer(t *testing.T) {
 		}
 		a.PathApprovals = append(a.PathApprovals, p)
 		a.RefusedPathApprovals = append(a.RefusedPathApprovals, &delegationv1.Answer_RefusedPathApproval{Approval: p, Reason: delegationv1.Answer_RefusedPathApproval_REASON_DENIED})
+	}
+	for i := range delegation.MaxAccessApprovals {
+		p := &delegationv1.AccessApproval{Project: "billing", ServiceAccount: "invoices", Service: fmt.Sprintf("web%03d", i), Methods: delegation.AccessMethods, ApproveTime: timestamppb.Now()}
+		for j := range delegation.MaxAccessPaths {
+			p.Paths = append(p.Paths, fmt.Sprintf("/api/%d/*", j))
+		}
+		a.AccessApprovals = append(a.AccessApprovals, p)
+		a.RefusedAccessApprovals = append(a.RefusedAccessApprovals, &delegationv1.Answer_RefusedAccessApproval{Approval: p, Reason: delegationv1.Answer_RefusedAccessApproval_REASON_CALLER_GONE})
 	}
 	gate := newGate(t, "")
 	if err := (&Reporter{Submitter: &lockedSubmitter{}, Gate: gate}).Answer(a); err != nil {
