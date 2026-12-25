@@ -665,3 +665,45 @@ func TestOfferedKinds(t *testing.T) {
 		t.Error("no capabilities are nil, which is not read yet")
 	}
 }
+
+// marked is a cluster whose policies the platform wrote but for the last one of each
+// namespace.
+type marked struct{ fakeCluster }
+
+func (m marked) Resource(gvr schema.GroupVersionResource) metadata.Getter {
+	m.kind = gvr.GroupResource()
+	return m
+}
+
+func (m marked) List(context.Context, metav1.ListOptions) (*metav1.PartialObjectMetadataList, error) {
+	out := &metav1.PartialObjectMetadataList{}
+	for _, ns := range []string{"acme", "acme-pay"} {
+		for _, o := range []metav1.ObjectMeta{
+			{Labels: map[string]string{"kro.run/owned": "true"}},
+			{Labels: map[string]string{"app.kubernetes.io/managed-by": "capabilities-access"}},
+			{Labels: map[string]string{"app.kubernetes.io/managed-by": "capabilities-access-waypoint"}},
+			{Annotations: map[string]string{"argocd.argoproj.io/tracking-id": "project-" + ns + ":security.istio.io/AuthorizationPolicy:" + ns + "/signin"}},
+			{Annotations: map[string]string{"argocd.argoproj.io/tracking-id": "repo-acme:x"}},
+		} {
+			o.Namespace = ns
+			out.Items = append(out.Items, metav1.PartialObjectMetadata{ObjectMeta: o})
+		}
+	}
+	return out, nil
+}
+
+// TestUsageLeavesThePlatformsPolicies counts the policies that a project's owners wrote,
+// and not those of the platform in the same project.
+func TestUsageLeavesThePlatformsPolicies(t *testing.T) {
+	other := schema.GroupResource{Group: "example.com", Resource: "things"}
+	m := marked{fakeCluster{objects: map[schema.GroupResource]map[string]int32{authorizationPolicies: {}, other: {}}}}
+	for gr, want := range map[schema.GroupResource]int32{authorizationPolicies: 1, other: 5} {
+		got, err := (&Usage{Metadata: m}).list(t.Context(), m, gr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got["acme"] != want || got["acme-pay"] != want {
+			t.Errorf("%s: %v, want %d in each", gr, got, want)
+		}
+	}
+}

@@ -1194,7 +1194,8 @@ objects are in no namespace is not readable either.
 The platform team and the product teams want to know who relies on what. The
 broker counts, for each project, the objects of each kind that a capability
 offers, its `spec.resources`. It knows nothing else of the kind, so a count is the
-same for every capability.
+same for every capability, but for one: of Istio's `AuthorizationPolicy` it leaves out those
+that the platform wrote in the project.
 
 **A count.** The broker counts each minute, in the namespaces of the projects. It
 keeps the highest number of each day in UTC, by its own clock. An object that is

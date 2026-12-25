@@ -387,11 +387,25 @@ func (s *Usage) list(ctx context.Context, served discovery.DiscoveryInterface, g
 	}
 	counts := map[string]int32{}
 	for i := range list.Items {
-		if ns := list.Items[i].Namespace; counts[ns] < math.MaxInt32 {
+		if ns := list.Items[i].Namespace; counts[ns] < math.MaxInt32 && (gr != authorizationPolicies || !platforms(&list.Items[i])) {
 			counts[ns]++
 		}
 	}
 	return counts, nil
+}
+
+// authorizationPolicies is a kind that a project's owners write, and that the platform
+// writes in each project too.
+var authorizationPolicies = schema.GroupResource{Group: "security.istio.io", Resource: "authorizationpolicies"}
+
+// platforms reports whether the platform wrote the object in the project: KRO, the
+// controller of who may call it, or Argo CD from the project's claim in git. Its
+// admission lets nobody else set these marks.
+func platforms(o *metav1.PartialObjectMetadata) bool {
+	_, owned := o.Labels["kro.run/owned"]
+	return owned ||
+		slices.Contains([]string{"kro", "capabilities-access", "capabilities-access-waypoint"}, o.Labels["app.kubernetes.io/managed-by"]) ||
+		strings.HasPrefix(o.Annotations["argocd.argoproj.io/tracking-id"], "project-"+o.Namespace+":")
 }
 
 // projects returns the projects of the cluster that the console knows: the
