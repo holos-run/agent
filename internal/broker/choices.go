@@ -39,8 +39,8 @@ const (
 
 // gitOwnerChange acts on an owner change of a project the broker holds no claim
 // of. When the project is claimed in git, it writes what the change stops, what it
-// enables, the hosts it approves and the model shares it sets to the annotations of the project's namespace, and
-// nothing else: git says who the project's people are and what it is called,
+// enables, the hosts and the paths it approves and the model shares it sets to the
+// annotations of the project's namespace, and nothing else: git says who the project's people are and what it is called,
 // whatever the change says of them. Git sets its limits too, so the broker takes
 // no raise. Of any other project it does nothing.
 //
@@ -91,20 +91,24 @@ func (h *Handlers) gitOwnerChange(ctx context.Context, c delegation.Claims) erro
 	open := splitList(ns.GetAnnotations()[ApprovedHostsAnnotation])
 	hosts := h.hostApprovals(c, open)
 	shares := h.modelShares(c, splitShares(ns.GetAnnotations()[ModelSharesAnnotation]))
+	paths := h.pathApprovals(c, splitList(ns.GetAnnotations()[ApprovedPathsAnnotation]))
 	owner := slices.Contains(owners, strings.ToLower(c.Email))
 	// same is whether the change was applied already. A person who is an owner
 	// no more made it while they were one, so it stands, and the lists of the
-	// platform team can close a host of it. It opens none then, and sets no share.
+	// platform team can close a host or a path of it. It opens none then, and sets no
+	// share.
 	same := c.OwnersGeneration == rev && slices.Equal(enabled, c.EnabledCapabilities)
 	if same && !owner {
 		hosts.want = slices.DeleteFunc(hosts.want, func(k string) bool { return !slices.Contains(open, k) })
 		shares.want = shares.before
+		paths.want = slices.DeleteFunc(slices.Clone(paths.want), func(k string) bool { return !slices.Contains(paths.before, k) })
 	}
 	switch {
-	case same && slices.Equal(open, hosts.want) && slices.Equal(shares.before, shares.want):
+	case same && slices.Equal(open, hosts.want) && slices.Equal(shares.before, shares.want) && slices.Equal(paths.before, paths.want):
 		h.recordHosts(c, hosts, open, open)
 		h.recordShares(c, shares)
-		return h.applied(c, wordsChoicesHeld, stopped, enabled, hosts, open, limitRaises{}, nil, shares)
+		h.recordPaths(c, paths)
+		return h.applied(c, wordsChoicesHeld, stopped, enabled, hosts, open, limitRaises{}, nil, shares, paths)
 	case !same && !owner:
 		return h.refuseRest(c, stopped, delegationv1.Answer_REASON_NOT_AN_OWNER, wordsNotGitOwner,
 			fmt.Sprintf("%s is not among the owners that git gives the project", c.Email))
@@ -122,6 +126,10 @@ func (h *Handlers) gitOwnerChange(ctx context.Context, c delegation.Claims) erro
 	if !slices.Equal(shares.before, shares.want) {
 		shares.held = shares.want
 		annotations[ModelSharesAnnotation] = textOrNull(strings.Join(shares.want, ","))
+	}
+	if !slices.Equal(paths.before, paths.want) {
+		paths.held = paths.want
+		annotations[ApprovedPathsAnnotation] = textOrNull(strings.Join(paths.want, ","))
 	}
 	patch, err := json.Marshal(map[string]any{"metadata": map[string]any{
 		"uid":             ns.GetUID(),
@@ -142,7 +150,8 @@ func (h *Handlers) gitOwnerChange(ctx context.Context, c delegation.Claims) erro
 	h.Log.Infof("Applied owner change %d by %s to the namespace of project %s, which git claims: enabled capabilities %q", c.OwnersGeneration, c.Email, project, c.EnabledCapabilities)
 	h.recordHosts(c, hosts, open, openNow)
 	h.recordShares(c, shares)
-	return h.applied(c, wordsChoicesHeld, stopped, c.EnabledCapabilities, hosts, openNow, limitRaises{}, nil, shares)
+	h.recordPaths(c, paths)
+	return h.applied(c, wordsChoicesHeld, stopped, c.EnabledCapabilities, hosts, openNow, limitRaises{}, nil, shares, paths)
 }
 
 // gitOwners returns the owners of a project claimed in git, in lower case, and

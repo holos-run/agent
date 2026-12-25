@@ -762,6 +762,8 @@ func TestHandlersAgainstAPIServer(t *testing.T) {
 	t.Run("an owner change carries the limits the owners raised", w.testRootLimits)
 	t.Run("an owner change carries the shares of the model budget", w.testRootShares)
 	t.Run("a project claimed in git holds the shares its owners set", w.testGitShares)
+	t.Run("an owner change carries the paths the owners opened", w.testRootPaths)
+	t.Run("a project claimed in git holds the paths its owners opened", w.testGitPaths)
 	t.Run("an owner change carries what is stopped", w.testRootStops)
 	t.Run("a project claimed in git holds what is stopped", w.testGitStops)
 

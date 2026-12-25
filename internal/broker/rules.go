@@ -66,7 +66,16 @@ fields.all(f, f in [
   "model_shares", "model_shares.kind", "model_shares.name", "model_shares.amount",
   "refused_model_shares", "refused_model_shares.share",
   "refused_model_shares.share.kind", "refused_model_shares.share.name",
-  "refused_model_shares.share.amount", "refused_model_shares.reason"
+  "refused_model_shares.share.amount", "refused_model_shares.reason",
+  "path_approvals", "path_approvals.kind", "path_approvals.name",
+  "path_approvals.path", "path_approvals.way", "path_approvals.secret",
+  "path_approvals.key", "path_approvals.issuer", "path_approvals.subjects",
+  "refused_path_approvals", "refused_path_approvals.reason",
+  "refused_path_approvals.approval", "refused_path_approvals.approval.kind",
+  "refused_path_approvals.approval.name", "refused_path_approvals.approval.path",
+  "refused_path_approvals.approval.way", "refused_path_approvals.approval.secret",
+  "refused_path_approvals.approval.key", "refused_path_approvals.approval.issuer",
+  "refused_path_approvals.approval.subjects"
 ]) &&
 message.stops.size() <= 102 &&
 message.stops.all(s,
@@ -92,6 +101,30 @@ message.refused_model_shares.all(r,
   r.share.kind.matches("^[A-Za-z0-9]{1,63}$") &&
   r.share.name.matches("^[a-z0-9.-]{1,253}$") &&
   r.share.amount.matches("^[0-9]{1,5}[.][0-9]{2}$")
+) &&
+message.path_approvals.size() <= 100 &&
+message.path_approvals.all(a,
+  a.kind.matches("^[A-Za-z0-9]{1,63}$") &&
+  a.name.matches("^[a-z0-9.-]{1,253}$") &&
+  a.path.matches("^/[A-Za-z0-9._~/-]{1,199}$") &&
+  a.way in ["github", "standard-webhooks", "token", "cluster-token"] &&
+  a.secret.matches("^[a-z0-9.-]{0,253}$") &&
+  a.key.matches("^[A-Za-z0-9._-]{0,253}$") &&
+  a.issuer.matches("^(https://[A-Za-z0-9.:/_~-]{1,245})?$") &&
+  a.subjects.size() <= 10 &&
+  a.subjects.all(s, s.matches("^[A-Za-z0-9:/@._+=|~-]{1,252}[*]?$"))
+) &&
+message.refused_path_approvals.size() <= 100 &&
+message.refused_path_approvals.all(a,
+  a.approval.kind.matches("^[A-Za-z0-9]{1,63}$") &&
+  a.approval.name.matches("^[a-z0-9.-]{1,253}$") &&
+  a.approval.path.matches("^/[A-Za-z0-9._~/-]{1,199}$") &&
+  a.approval.way in ["github", "standard-webhooks", "token", "cluster-token"] &&
+  a.approval.secret.matches("^[a-z0-9.-]{0,253}$") &&
+  a.approval.key.matches("^[A-Za-z0-9._-]{0,253}$") &&
+  a.approval.issuer.matches("^(https://[A-Za-z0-9.:/_~-]{1,245})?$") &&
+  a.approval.subjects.size() <= 10 &&
+  a.approval.subjects.all(s, s.matches("^[A-Za-z0-9:/@._+=|~-]{1,252}[*]?$"))
 ) &&
 message.enabled_capabilities.size() <= 200 &&
 message.enabled_capabilities.all(c, c.matches("^[a-z0-9-]{1,63}$")) &&
@@ -142,7 +175,7 @@ fields.all(f, f in [
   "host_approvals", "project_limits",
   "object_deletes", "object_deletes.group", "object_deletes.resource",
   "object_deletes.owner_only", "stoppable_kinds",
-  "model_share_kinds"
+  "model_share_kinds", "path_approvals"
 ]) &&
 message.stoppable_kinds.size() <= 20 &&
 message.stoppable_kinds.all(k, k.matches("^[A-Za-z0-9]{1,63}$")) &&
@@ -426,6 +459,11 @@ func Samples() []Sample {
 			RefusedModelShares: []*delegationv1.Answer_RefusedModelShare{{
 				Share: &delegationv1.ModelShare{Kind: "CronJob", Name: "nightly", Amount: "1.00"}, Reason: delegationv1.Answer_RefusedModelShare_REASON_KIND,
 			}},
+			PathApprovals: []*delegationv1.PathApproval{{Kind: "Workload", Name: "web", Path: "/hooks/github", Way: "github", Secret: "hook", Key: "secret"}},
+			RefusedPathApprovals: []*delegationv1.Answer_RefusedPathApproval{{
+				Approval: &delegationv1.PathApproval{Kind: "Workload", Name: "web", Path: "/ci", Way: "token", Issuer: "https://ci.example.com", Subjects: []string{"repo:example/app:*"}},
+				Reason:   delegationv1.Answer_RefusedPathApproval_REASON_ISSUER,
+			}},
 		}},
 		{delegation.ClaimPolicySubject, &consolev1.ClaimPolicy{
 			AllowedDomains:       []string{"example.com"},
@@ -443,6 +481,7 @@ func Samples() []Sample {
 			ObjectDeletes:        []*consolev1.ClaimPolicy_DeletableKind{{Group: "api.example.com", Resource: "sites", OwnerOnly: true}},
 			StoppableKinds:       []string{"Agent", "Workload"},
 			ModelShareKinds:      []string{"Agent", "Workload"},
+			PathApprovals:        true,
 		}},
 		{delegation.CapabilitiesSubject, &consolev1.CapabilityReport{
 			SetNumber: at.GetSeconds(),
