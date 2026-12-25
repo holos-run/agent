@@ -82,6 +82,10 @@ type Handlers struct {
 	// LimitsFile does. Nil where the broker's package gives it none, and the
 	// broker then takes no raise, and says so to the console.
 	Limits func() (*Limits, error)
+	// StopKinds are the kinds of object whose controllers on the cluster obey a
+	// stop, sorted, as the function StopKinds reads them. The broker takes a stop
+	// of these alone, and a lift of any.
+	StopKinds []string
 	// Forms makes the changes that people fill in in the console's forms. Nil
 	// where the broker's package gives it no Backend for them, and the broker
 	// then takes none.
@@ -120,6 +124,9 @@ type Handlers struct {
 	// refusedLimits are the raises that the cluster did not take of each
 	// project, for the same reason.
 	refusedLimits map[string]map[string]string
+	// refusedStops are the stops and the lifts that the cluster did not take of
+	// each project, for the same reason.
+	refusedStops map[string]map[string]string
 }
 
 // sentReport is the last report sent of a project.
@@ -423,6 +430,15 @@ func (h *Handlers) HandleOwners(ctx context.Context, r Record) error {
 	if err != nil {
 		return err
 	}
+	if c.OwnersGeneration < rev {
+		return h.refuseRecord(c, delegationv1.Answer_REASON_COUNTER_STALE, wordsStale,
+			fmt.Sprintf("the root holds owner change %d, and the record is %d", rev, c.OwnersGeneration))
+	}
+	// The stops come first: nothing else of the change holds one back.
+	root, stopped, err := h.takeRootStops(ctx, c, root)
+	if err != nil {
+		return err
+	}
 	enabled, err := rootCapabilities(root)
 	if err != nil {
 		return err
@@ -440,7 +456,7 @@ func (h *Handlers) HandleOwners(ctx context.Context, r Record) error {
 	apply, err := c.CheckOwnerChange(rev, members)
 	switch {
 	case errors.Is(err, delegation.ErrCounterStale):
-		return h.refuseRecord(c, delegationv1.Answer_REASON_COUNTER_STALE, wordsStale, err.Error())
+		return h.refuseRest(c, stopped, delegationv1.Answer_REASON_COUNTER_STALE, wordsStale, err.Error())
 	case err != nil:
 		return err
 	case !apply:
@@ -460,7 +476,7 @@ func (h *Handlers) HandleOwners(ctx context.Context, r Record) error {
 			return err
 		}
 		h.recordLimits(c, limits, raised, raisedNow)
-		return h.applied(c, wordsOwnersHeld, enabled, hosts, held, limits, raisedNow)
+		return h.applied(c, wordsOwnersHeld, stopped, enabled, hosts, held, limits, raisedNow)
 	}
 
 	first := ""
@@ -522,14 +538,14 @@ func (h *Handlers) HandleOwners(ctx context.Context, r Record) error {
 	switch {
 	case err == nil:
 	case refusedByCluster(err):
-		return h.refuseRecord(c, delegationv1.Answer_REASON_ADMISSION_REFUSED, wordsOwnersRefused, err.Error())
+		return h.refuseRest(c, stopped, delegationv1.Answer_REASON_ADMISSION_REFUSED, wordsOwnersRefused, err.Error())
 	default:
 		return fmt.Errorf("change the owners of the root of project %s: %w", project, err)
 	}
 	h.Log.Infof("Applied owner change %d to the root of project %s: owners %q, editors %q, viewers %q, enabled capabilities %q", c.OwnersGeneration, project, c.Owners, c.Editors, c.Viewers, kept)
 	h.recordHosts(c, hosts, open, openNow)
 	h.recordLimits(c, limits, raised, raisedNow)
-	return h.applied(c, wordsOwnersHeld, kept, hosts, openNow, limits, raisedNow)
+	return h.applied(c, wordsOwnersHeld, stopped, kept, hosts, openNow, limits, raisedNow)
 }
 
 // fillDetails sets the project's name and description on a root that holds
@@ -813,6 +829,15 @@ func (h *Handlers) refuseRecord(c delegation.Claims, reason delegationv1.Answer_
 	return h.answer(c, delegationv1.Answer_STATE_REFUSED, reason, words)
 }
 
+// refuseRest is refuseRecord for an owner change whose stops the broker looked at
+// before it refused the rest, so the answer says what became of them.
+func (h *Handlers) refuseRest(c delegation.Claims, stopped stopChange, reason delegationv1.Answer_Reason, words, detail string) error {
+	h.Log.Warnf("Refused the %s record %s of project %s: %s: %s", c.Purpose, c.RequestID, c.Project, reason, detail)
+	a := answerTo(c, delegationv1.Answer_STATE_REFUSED, reason, words)
+	stopped.answer(a, c)
+	return h.Reporter.Answer(a)
+}
+
 // answer answers a verified record.
 func (h *Handlers) answer(c delegation.Claims, state delegationv1.Answer_State, reason delegationv1.Answer_Reason, msg string) error {
 	return h.Reporter.Answer(answerTo(c, state, reason, msg))
@@ -820,9 +845,11 @@ func (h *Handlers) answer(c delegation.Claims, state delegationv1.Answer_State, 
 
 // applied answers an owner change that is on the cluster, with the
 // capabilities that the cluster holds as enabled by the project's owners, and
-// what became of the hosts they approved, of which the cluster holds held.
-func (h *Handlers) applied(c delegation.Claims, msg string, enabled []string, hosts hostApprovals, held []string, limits limitRaises, raised map[string]int64) error {
+// what became of the stops and of the hosts they approved, of which the cluster
+// holds held.
+func (h *Handlers) applied(c delegation.Claims, msg string, stopped stopChange, enabled []string, hosts hostApprovals, held []string, limits limitRaises, raised map[string]int64) error {
 	a := answerTo(c, delegationv1.Answer_STATE_APPLIED, 0, msg)
+	stopped.answer(a, c)
 	a.EnabledCapabilities = enabled
 	hosts.answer(a, c, held)
 	limits.answer(a, c, raised)

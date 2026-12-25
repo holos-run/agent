@@ -212,8 +212,25 @@ fields.all(f, f in [
   "limits", "limits.figure", "limits.value",
   "refused_limits", "refused_limits.limit", "refused_limits.limit.figure",
   "refused_limits.limit.value", "refused_limits.reason",
-  "refused_limits.maximum"
+  "refused_limits.maximum",
+  "stops", "stops.kind", "stops.name", "stops.authority", "stops.reason",
+  "stops.person", "stops.stop_time", "stops_known",
+  "refused_stops", "refused_stops.kind", "refused_stops.name",
+  "refused_stops.authority", "refused_stops.lift", "refused_stops.reason"
 ]) &&
+message.stops.size() <= 102 &&
+message.stops.all(s,
+  s.kind.matches("^[A-Za-z0-9]{1,63}$") &&
+  s.name.matches("^[a-z0-9.-]{1,253}$") &&
+  s.reason.size() <= 200 &&
+  s.reason.matches("^[^[:cntrl:]]*$") &&
+  s.person.matches("^[A-Za-z0-9_]{1,128}$")
+) &&
+message.refused_stops.size() <= 204 &&
+message.refused_stops.all(s,
+  s.kind.matches("^[A-Za-z0-9]{1,63}$") &&
+  s.name.matches("^[a-z0-9.-]{1,253}$")
+) &&
 message.enabled_capabilities.size() <= 200 &&
 message.enabled_capabilities.all(c, c.matches("^[a-z0-9-]{1,63}$")) &&
 message.host_approvals.size() <= 100 &&
@@ -282,7 +299,8 @@ message.message in [
 says which roles the broker gives people, and that it takes a project's name
 and description, what its owners enabled, the changes of forms, the hosts
 that owners approved and the limits they raised. It names the kinds of object that
-the broker deletes for a person. It never holds what a person chose.
+the broker deletes for a person, and those of which it takes a stop. It never holds
+what a person chose.
 
 ```
 subject == "holos.console.broker.claimpolicy" &&
@@ -292,8 +310,10 @@ fields.all(f, f in [
   "project_details", "project_capabilities", "form_changes",
   "host_approvals", "project_limits",
   "object_deletes", "object_deletes.group", "object_deletes.resource",
-  "object_deletes.owner_only"
+  "object_deletes.owner_only", "stoppable_kinds"
 ]) &&
+message.stoppable_kinds.size() <= 20 &&
+message.stoppable_kinds.all(k, k.matches("^[A-Za-z0-9]{1,63}$")) &&
 message.object_deletes.size() <= 200 &&
 message.object_deletes.all(k,
   k.group.matches("^[a-z0-9.-]{1,253}$") &&
@@ -682,14 +702,63 @@ fields `event.name`, `holos.project`, `holos.limit.figure`, `holos.limit.from`,
 raised it, never their email. The line of a limit that goes back to the default
 does not say who did it, since the change does not.
 
+**What is stopped.** An owner of a project, or your platform team, stops one
+agent, one workload or everything in the project from the console. The change
+carries each stop with the kind and the name of what it stops, who made it, when,
+why, and whether an owner or the platform team did. The kind `Project` with the
+project's ID stops everything. A stop names an app and not one object, so it holds
+when the app is deleted and made again.
+
+The broker takes the stops before the rest of the change and in a write of their
+own, so nothing else of the change holds one back. It sets them as `spec.stops`,
+which the root definition writes to the project's namespace, as the annotation
+`holos.run/stops`. The controllers that run apps and agents read it there, with the
+package `github.com/holos-run/api/stops`, and pause what is stopped. The cluster
+keeps the stops when the console cannot be reached.
+
+The lists of a change are not whole. A stop that the root holds stays until a
+change lifts it by name, so a record that leaves one out starts nothing. An owner
+and the platform team can each stop the same app, and it runs again once neither
+stop is left. The broker refuses an owner's lift of a stop of the platform team,
+as the console does.
+
+The answer has every stop that the root holds, with no email, and each stop or
+lift that the broker did not take, with a reason: `PLATFORM_TEAM`, `KIND` for a
+kind that nothing on the cluster obeys a stop of, `LIST_FULL` when the project has
+50 stops of apps by that authority, `NOT_AN_OWNER`, and `NOT_TAKEN` when the
+cluster refused them or the broker cannot read the ones it holds. A stop of
+everything always fits.
+
+The kinds that something obeys are in `HOLOS_BROKER_STOP_KINDS`, which the
+distribution's package sets. While it is empty the broker takes no stop, and still
+lifts one.
+
+The log has a line for each stop that is made, lifted or refused, with the fields
+`event.name`, `holos.project`, `client.service.name` and `client.service.kind` of
+the app, `holos.stop.by`, `owner` or `platform-team`, `holos.stop.source`,
+`console`, `holos.stop.time`, `holos.stop.reason` of a stop, and `holos.approver`,
+the ID in the console of the person, never their email.
+
+Your platform team also keeps a list of stops in git, which Argo CD syncs to a
+ConfigMap, and what is on either list is stopped. Nothing that the console signs
+lifts a stop in git, and the broker writes nothing to that list. It reads the file
+`HOLOS_BROKER_STOPS_FILE` to write the same lines to its log, with the
+`holos.stop.source` `git`: `stop.held` for each at its start, and `stop.made` and
+`stop.lifted` within about two minutes of a change. They name no person, whom git
+has.
+
 **A project claimed in git** has no root and no claim. Of an owner change of
-one, the broker takes the enabled capabilities and the approved hosts alone, and
-leaves its people, its name and its limits to git. It writes the lists to the same
+one, the broker takes the stops, the enabled capabilities and the approved hosts
+alone, and leaves its people, its name and its limits to git. It writes the lists to the same
 annotations of the project's namespace, and the counter to `console.holos.run/enabled-capabilities-revision`
 beside it. It takes a new choice only from a person whom the file of
 [the projects claimed in git](#the-projects-claimed-in-git) names as an owner,
 and answers `NOT_AN_OWNER` for any other, whatever the console signed. A choice
-stays when the person who made it is an owner no more. The broker does nothing
+stays when the person who made it is an owner no more. The stops have a counter of
+their own, `console.holos.run/stops-revision`. An owner's stop and an owner's lift
+need a person whom git names as an owner too. One of the platform team needs the
+console's word alone, since git does not say who the platform team is, and the
+broker takes it from a change whose other choices it refuses. The broker does nothing
 for a project that the file does not name, or while you withhold the projects.
 
 **Reports.** The broker watches the roots and reports each placement it
@@ -708,7 +777,8 @@ the project roles it gives people beside owner, `project_details` and
 the owners enabled, only for a broker that takes them. `host_approvals` says the
 same of the hosts that owners approve, and is false where the broker has no file
 of the hosts that you deny, and `project_limits` of the limits that they raise,
-where it has no file of the maximums.
+where it has no file of the maximums. `stoppable_kinds` names the kinds of which it
+takes a stop, and is empty where nothing on the cluster obeys one.
 
 ## What the cluster offers
 
@@ -1331,6 +1401,8 @@ words of the platform engineer who installed the broker.
 | `HOLOS_BROKER_GIT_PROJECTS_FILE` | The file of [the projects claimed in git](#the-projects-claimed-in-git), which the distribution's package mounts. Empty is none, and the broker then reports none. |
 | `HOLOS_BROKER_HOST_LISTS_FILE` | The file of [the hosts that no owner can approve](#the-hosts-that-no-owner-can-approve), which the distribution's package mounts. Empty is none, and the broker then takes no approval of a host. |
 | `HOLOS_BROKER_LIMITS_FILE` | The file of [the limits of a project](#the-limits-of-a-project), which the distribution's package mounts. Empty is none, and the broker then takes no raise of a limit and reports no limit. |
+| `HOLOS_BROKER_STOP_KINDS` | The kinds of object whose controllers on the cluster obey [a stop](#claims-owners-and-reports), joined with commas, such as `Agent,Workload`. Empty is none, and the broker then takes no stop. It does not start with a kind in another form. |
+| `HOLOS_BROKER_STOPS_FILE` | The file of the stops in git, which the distribution's package mounts. Empty is none, and the broker's log then has none of them. |
 | `HOLOS_BROKER_SITES_NAMESPACE` | The ingress gateway's namespace, where the broker deletes [the Secret of a deleted project's certificate](#releases-and-the-hold). It needs `delete` on Secrets there, which `holos-broker.yaml` does not grant and the distribution's package does, with an admission policy that holds it to those Secrets. Empty where the cluster has no static sites, and the broker then deletes none. |
 | `HOLOS_BROKER_CONSTRAINED_IMPERSONATION` | `false` where the cluster's API server has no constrained impersonation, so the broker creates a root as itself. Default `true`. |
 | `KUBECONFIG` | Read only outside a pod: the kubeconfig to reach the API with. In a pod the broker uses its ServiceAccount. |

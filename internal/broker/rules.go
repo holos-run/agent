@@ -58,8 +58,25 @@ fields.all(f, f in [
   "limits", "limits.figure", "limits.value",
   "refused_limits", "refused_limits.limit", "refused_limits.limit.figure",
   "refused_limits.limit.value", "refused_limits.reason",
-  "refused_limits.maximum"
+  "refused_limits.maximum",
+  "stops", "stops.kind", "stops.name", "stops.authority", "stops.reason",
+  "stops.person", "stops.stop_time", "stops_known",
+  "refused_stops", "refused_stops.kind", "refused_stops.name",
+  "refused_stops.authority", "refused_stops.lift", "refused_stops.reason"
 ]) &&
+message.stops.size() <= 102 &&
+message.stops.all(s,
+  s.kind.matches("^[A-Za-z0-9]{1,63}$") &&
+  s.name.matches("^[a-z0-9.-]{1,253}$") &&
+  s.reason.size() <= 200 &&
+  s.reason.matches("^[^[:cntrl:]]*$") &&
+  s.person.matches("^[A-Za-z0-9_]{1,128}$")
+) &&
+message.refused_stops.size() <= 204 &&
+message.refused_stops.all(s,
+  s.kind.matches("^[A-Za-z0-9]{1,63}$") &&
+  s.name.matches("^[a-z0-9.-]{1,253}$")
+) &&
 message.enabled_capabilities.size() <= 200 &&
 message.enabled_capabilities.all(c, c.matches("^[a-z0-9-]{1,63}$")) &&
 message.host_approvals.size() <= 100 &&
@@ -99,8 +116,8 @@ message.message in [
 // ClaimPolicyRule allows a ClaimPolicy, which the console needs to show who
 // may claim, and to know which roles this broker gives people and whether it
 // takes a project's name and description, what its owners enabled, the changes
-// of forms, the hosts that owners approved, the limits they raised and which
-// kinds of object it deletes for a person.
+// of forms, the hosts that owners approved, the limits they raised, which kinds
+// of object it deletes for a person and which it takes a stop of.
 const ClaimPolicyRule = `subject == "holos.console.broker.claimpolicy" &&
 fields.all(f, f in [
   "allowed_domains", "allowed_emails", "max_projects_per_person",
@@ -108,8 +125,10 @@ fields.all(f, f in [
   "project_details", "project_capabilities", "form_changes",
   "host_approvals", "project_limits",
   "object_deletes", "object_deletes.group", "object_deletes.resource",
-  "object_deletes.owner_only"
+  "object_deletes.owner_only", "stoppable_kinds"
 ]) &&
+message.stoppable_kinds.size() <= 20 &&
+message.stoppable_kinds.all(k, k.matches("^[A-Za-z0-9]{1,63}$")) &&
 message.object_deletes.size() <= 200 &&
 message.object_deletes.all(k,
   k.group.matches("^[a-z0-9.-]{1,253}$") &&
@@ -375,6 +394,15 @@ func Samples() []Sample {
 				Reason:  delegationv1.Answer_RefusedLimit_REASON_ABOVE_MAXIMUM,
 				Maximum: "16Gi",
 			}},
+			Stops: []*delegationv1.Stop{{
+				Kind: "Agent", Name: "answers", Authority: delegationv1.StopAuthority_STOP_AUTHORITY_OWNER,
+				Reason: "It answers with old prices.", Person: "user_01JABCDEFGHJKMNPQRSTVWXYZ0", StopTime: at,
+			}},
+			StopsKnown: true,
+			RefusedStops: []*delegationv1.Answer_RefusedStop{{
+				Kind: "Project", Name: "my-project", Authority: delegationv1.StopAuthority_STOP_AUTHORITY_PLATFORM_TEAM,
+				Lift: true, Reason: delegationv1.Answer_RefusedStop_REASON_PLATFORM_TEAM,
+			}},
 		}},
 		{delegation.ClaimPolicySubject, &consolev1.ClaimPolicy{
 			AllowedDomains:       []string{"example.com"},
@@ -390,6 +418,7 @@ func Samples() []Sample {
 			HostApprovals:        true,
 			ProjectLimits:        true,
 			ObjectDeletes:        []*consolev1.ClaimPolicy_DeletableKind{{Group: "api.example.com", Resource: "sites", OwnerOnly: true}},
+			StoppableKinds:       []string{"Agent", "Workload"},
 		}},
 		{delegation.CapabilitiesSubject, &consolev1.CapabilityReport{
 			SetNumber: at.GetSeconds(),
