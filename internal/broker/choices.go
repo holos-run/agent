@@ -39,9 +39,9 @@ const (
 
 // gitOwnerChange acts on an owner change of a project the broker holds no claim
 // of. When the project is claimed in git, it writes what the change stops, what it
-// enables, the hosts and the paths it approves and the model shares it sets to the
-// annotations of the project's namespace, and nothing else: git says who the project's people are and what it is called,
-// whatever the change says of them. Git sets its limits too, so the broker takes
+// enables, the hosts, the paths and the callers it approves and the model shares it sets
+// to the annotations of the project's namespace, and nothing else: git says who the
+// project's people are and what it is called, whatever the change says of them. Git sets its limits too, so the broker takes
 // no raise. Of any other project it does nothing.
 //
 // The change names the person who made the last choice. The broker takes a new
@@ -92,6 +92,7 @@ func (h *Handlers) gitOwnerChange(ctx context.Context, c delegation.Claims) erro
 	hosts := h.hostApprovals(c, open)
 	shares := h.modelShares(c, splitShares(ns.GetAnnotations()[ModelSharesAnnotation]))
 	paths := h.pathApprovals(c, splitList(ns.GetAnnotations()[ApprovedPathsAnnotation]))
+	access := h.accessApprovals(c, splitList(ns.GetAnnotations()[ApprovedAccessAnnotation]))
 	owner := slices.Contains(owners, strings.ToLower(c.Email))
 	// same is whether the change was applied already. A person who is an owner
 	// no more made it while they were one, so it stands, and the lists of the
@@ -102,13 +103,18 @@ func (h *Handlers) gitOwnerChange(ctx context.Context, c delegation.Claims) erro
 		hosts.want = slices.DeleteFunc(hosts.want, func(k string) bool { return !slices.Contains(open, k) })
 		shares.want = shares.before
 		paths.want = slices.DeleteFunc(slices.Clone(paths.want), func(k string) bool { return !slices.Contains(paths.before, k) })
+		access.want = slices.DeleteFunc(slices.Clone(access.want), func(k string) bool { return !slices.Contains(access.before, k) })
 	}
 	switch {
-	case same && slices.Equal(open, hosts.want) && slices.Equal(shares.before, shares.want) && slices.Equal(paths.before, paths.want):
+	case same && slices.Equal(open, hosts.want) && slices.Equal(shares.before, shares.want) && slices.Equal(paths.before, paths.want) && slices.Equal(access.before, access.want):
 		h.recordHosts(c, hosts, open, open)
 		h.recordShares(c, shares)
 		h.recordPaths(c, paths)
-		return h.applied(c, wordsChoicesHeld, stopped, enabled, hosts, open, limitRaises{}, nil, shares, paths)
+		if access, err = h.readAccess(ctx, project, access); err != nil {
+			return err
+		}
+		h.recordAccess(c, access)
+		return h.applied(c, wordsChoicesHeld, stopped, enabled, hosts, open, limitRaises{}, nil, shares, paths, access)
 	case !same && !owner:
 		return h.refuseRest(c, stopped, delegationv1.Answer_REASON_NOT_AN_OWNER, wordsNotGitOwner,
 			fmt.Sprintf("%s is not among the owners that git gives the project", c.Email))
@@ -131,6 +137,10 @@ func (h *Handlers) gitOwnerChange(ctx context.Context, c delegation.Claims) erro
 		paths.held = paths.want
 		annotations[ApprovedPathsAnnotation] = textOrNull(strings.Join(paths.want, ","))
 	}
+	if !slices.Equal(access.before, access.want) {
+		access.kept = access.want
+		annotations[ApprovedAccessAnnotation] = textOrNull(strings.Join(access.want, ","))
+	}
 	patch, err := json.Marshal(map[string]any{"metadata": map[string]any{
 		"uid":             ns.GetUID(),
 		"resourceVersion": ns.GetResourceVersion(),
@@ -151,7 +161,11 @@ func (h *Handlers) gitOwnerChange(ctx context.Context, c delegation.Claims) erro
 	h.recordHosts(c, hosts, open, openNow)
 	h.recordShares(c, shares)
 	h.recordPaths(c, paths)
-	return h.applied(c, wordsChoicesHeld, stopped, c.EnabledCapabilities, hosts, openNow, limitRaises{}, nil, shares, paths)
+	if access, err = h.readAccess(ctx, project, access); err != nil {
+		return err
+	}
+	h.recordAccess(c, access)
+	return h.applied(c, wordsChoicesHeld, stopped, c.EnabledCapabilities, hosts, openNow, limitRaises{}, nil, shares, paths, access)
 }
 
 // gitOwners returns the owners of a project claimed in git, in lower case, and

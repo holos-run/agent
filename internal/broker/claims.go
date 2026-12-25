@@ -95,6 +95,12 @@ type Handlers struct {
 	// programs, as PathListsFile reads them. Nil where the package gives no file, and
 	// the broker then changes no approval of a path.
 	PathLists func() (*PathLists, error)
+	// AccessApprovals is whether a controller on the cluster turns the approvals of
+	// callers into policies of the mesh, and says what came of each on the project's
+	// namespace. The broker changes none where it is false. AccessWait is
+	// DefaultAccessWait when it is 0.
+	AccessApprovals bool
+	AccessWait      time.Duration
 	// Forms makes the changes that people fill in in the console's forms. Nil
 	// where the broker's package gives it no Backend for them, and the broker
 	// then takes none.
@@ -142,6 +148,9 @@ type Handlers struct {
 	// refusedPaths are the approvals of a path that the cluster did not take of each
 	// project, for the same reason.
 	refusedPaths map[string]map[string]string
+	// refusedAccess are the approvals of a caller of each project that let nobody in,
+	// for the same reason.
+	refusedAccess map[string]map[string]string
 }
 
 // sentReport is the last report sent of a project.
@@ -484,6 +493,11 @@ func (h *Handlers) HandleOwners(ctx context.Context, r Record) error {
 		return err
 	}
 	paths := h.pathApprovals(c, opened)
+	letIn, err := rootAccess(root)
+	if err != nil {
+		return err
+	}
+	access := h.accessApprovals(c, letIn)
 	if !apply {
 		if root, err = h.fillDetails(ctx, c, root); err != nil {
 			return err
@@ -504,12 +518,19 @@ func (h *Handlers) HandleOwners(ctx context.Context, r Record) error {
 			return err
 		}
 		h.recordPaths(c, paths)
+		if root, access, err = h.fillAccess(ctx, c, root, access); err != nil {
+			return err
+		}
 		raisedNow, err := h.fillLimits(ctx, c, root, raised, limits.want)
 		if err != nil {
 			return err
 		}
 		h.recordLimits(c, limits, raised, raisedNow)
-		return h.applied(c, wordsOwnersHeld, stopped, enabled, hosts, held, limits, raisedNow, shares, paths)
+		if access, err = h.readAccess(ctx, project, access); err != nil {
+			return err
+		}
+		h.recordAccess(c, access)
+		return h.applied(c, wordsOwnersHeld, stopped, enabled, hosts, held, limits, raisedNow, shares, paths, access)
 	}
 
 	first := ""
@@ -529,12 +550,22 @@ func (h *Handlers) HandleOwners(ctx context.Context, r Record) error {
 		LimitsField:              limitsPatch(raised, limits.want),
 		ModelSharesField:         orNull(shares.want),
 		ApprovedPathsField:       orNull(paths.want),
+		ApprovedAccessField:      orNull(access.want),
 	}
 	kept, openNow, raisedNow := c.EnabledCapabilities, hosts.want, limits.want
-	shares.held, paths.held = shares.want, paths.want
+	shares.held, paths.held, access.kept = shares.want, paths.want, access.want
 	_, err = h.patchRoot(ctx, root, spec)
+	if refusedByCluster(err) && len(access.want) != 0 {
+		// Who may use the project never waits for the callers its owners let in.
+		detail := err
+		delete(spec, ApprovedAccessField)
+		access.kept = access.before
+		if _, err = h.patchRoot(ctx, root, spec); err == nil {
+			h.Log.Warnf("The cluster refused the callers %q that the owners of project %s approved, so its root keeps the ones it had: %v", access.want, project, detail)
+		}
+	}
 	if refusedByCluster(err) && len(paths.want) != 0 {
-		// Who may use the project never waits for the paths its owners opened.
+		// Nor for the paths its owners opened.
 		detail := err
 		delete(spec, ApprovedPathsField)
 		paths.held = paths.before
@@ -600,7 +631,11 @@ func (h *Handlers) HandleOwners(ctx context.Context, r Record) error {
 	h.recordLimits(c, limits, raised, raisedNow)
 	h.recordShares(c, shares)
 	h.recordPaths(c, paths)
-	return h.applied(c, wordsOwnersHeld, stopped, kept, hosts, openNow, limits, raisedNow, shares, paths)
+	if access, err = h.readAccess(ctx, project, access); err != nil {
+		return err
+	}
+	h.recordAccess(c, access)
+	return h.applied(c, wordsOwnersHeld, stopped, kept, hosts, openNow, limits, raisedNow, shares, paths, access)
 }
 
 // fillDetails sets the project's name and description on a root that holds
@@ -901,9 +936,9 @@ func (h *Handlers) answer(c delegation.Claims, state delegationv1.Answer_State, 
 // applied answers an owner change that is on the cluster, with the
 // capabilities that the cluster holds as enabled by the project's owners, and
 // what became of the stops, of the hosts they approved, of which the cluster
-// holds held, of the limits they raised, of the shares of the model budget and of the
-// paths they opened to programs.
-func (h *Handlers) applied(c delegation.Claims, msg string, stopped stopChange, enabled []string, hosts hostApprovals, held []string, limits limitRaises, raised map[string]int64, shares modelShares, paths pathApprovals) error {
+// holds held, of the limits they raised, of the shares of the model budget, of the
+// paths they opened to programs and of the callers they let in.
+func (h *Handlers) applied(c delegation.Claims, msg string, stopped stopChange, enabled []string, hosts hostApprovals, held []string, limits limitRaises, raised map[string]int64, shares modelShares, paths pathApprovals, access accessApprovals) error {
 	a := answerTo(c, delegationv1.Answer_STATE_APPLIED, 0, msg)
 	stopped.answer(a, c)
 	a.EnabledCapabilities = enabled
@@ -911,6 +946,7 @@ func (h *Handlers) applied(c delegation.Claims, msg string, stopped stopChange, 
 	limits.answer(a, c, raised)
 	shares.answer(a, c)
 	paths.answer(a, c)
+	access.answer(a, c)
 	return h.Reporter.Answer(a)
 }
 

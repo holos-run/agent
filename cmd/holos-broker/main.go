@@ -157,6 +157,11 @@ const (
 	// gives none, and the broker then takes no approval of a path.
 	pathListsEnv = "HOLOS_BROKER_PATH_LISTS_FILE"
 
+	// accessApprovalsEnv is "true" where a controller of the cluster turns the callers
+	// that a project's owners let in into policies of the mesh. The broker takes no such
+	// approval elsewhere.
+	accessApprovalsEnv = "HOLOS_BROKER_ACCESS_APPROVALS"
+
 	// deletesEnv is the file of the kinds whose objects the broker deletes for a
 	// person, which the distro's package mounts. It is empty where the package
 	// gives none, and the broker then deletes none.
@@ -470,6 +475,7 @@ func handlers(getenv func(string) string, client kubernetes.Interface, dyn dynam
 		StopKinds:                stopKinds,
 		ShareKinds:               shareKinds,
 		PathLists:                broker.PathListsFile(getenv(pathListsEnv)),
+		AccessApprovals:          getenv(accessApprovalsEnv) == "true",
 		Store:                    &broker.PlacementStore{Client: client, Namespace: namespace, Changed: make(chan struct{}, 1)},
 		Log:                      log.WithField("component", "holos_broker"),
 	}, nil
