@@ -343,9 +343,13 @@ fields.all(f, f in [
   "lists.objects.holder.git.application",
   "lists.objects.holder.git.repository", "lists.objects.holder.object",
   "lists.objects.holder.object.kind", "lists.objects.holder.object.object_id",
-  "production"
+  "production",
+  "model_budget", "model_budget.daily_amount", "model_budget.dashboard_uri"
 ]) &&
 message.project_id.matches("^[a-z0-9-]{1,63}$") &&
+message.model_budget.daily_amount.matches("^([0-9]{1,5}[.][0-9]{2})?$") &&
+message.model_budget.dashboard_uri.size() <= 512 &&
+message.model_budget.dashboard_uri.matches("^(https://[a-z0-9.:-]+/[A-Za-z0-9._~/%?&=+-]*)?$") &&
 message.limits.size() <= 32 &&
 message.limits.all(l,
   l.figure.matches("^[a-z0-9./-]{1,253}$") &&
@@ -608,6 +612,9 @@ func Samples() []Sample {
 			}},
 			Limits:     []*consolev1.ProjectObjectsReport_ReportedLimit{{Figure: "requests.memory", Used: "2560Mi", Limit: "4Gi", DefaultLimit: "4Gi", Maximum: "16Gi"}},
 			Production: true,
+			ModelBudget: &consolev1.ProjectObjectsReport_ReportedModelBudget{
+				DailyAmount: "10.00", DashboardUri: "https://perses.example.com/projects/my-project/dashboards/project",
+			},
 			ReportTime: at,
 		}},
 		{delegation.CapabilityUsageSubject, &consolev1.CapabilityUsageReport{

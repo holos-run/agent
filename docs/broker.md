@@ -530,9 +530,13 @@ fields.all(f, f in [
   "lists.objects.holder.git.application",
   "lists.objects.holder.git.repository", "lists.objects.holder.object",
   "lists.objects.holder.object.kind", "lists.objects.holder.object.object_id",
-  "production"
+  "production",
+  "model_budget", "model_budget.daily_amount", "model_budget.dashboard_uri"
 ]) &&
 message.project_id.matches("^[a-z0-9-]{1,63}$") &&
+message.model_budget.daily_amount.matches("^([0-9]{1,5}[.][0-9]{2})?$") &&
+message.model_budget.dashboard_uri.size() <= 512 &&
+message.model_budget.dashboard_uri.matches("^(https://[a-z0-9.:-]+/[A-Za-z0-9._~/%?&=+-]*)?$") &&
 message.limits.size() <= 32 &&
 message.limits.all(l,
   l.figure.matches("^[a-z0-9./-]{1,253}$") &&
@@ -1090,6 +1094,27 @@ definition holds each limit to the maximum too, as soon as it is on the cluster.
 Kubernetes stops nothing that runs when a quota gets lower: the project starts
 nothing new until it is below the limit.
 
+## The model budget of a project
+
+Your platform team sets in git what each project may spend on models in a day. The
+broker reads it from the file `HOLOS_BROKER_MODEL_BUDGETS_FILE`, which the
+distribution's package renders and mounts in the pod, and reports it to the console,
+where the owners of the project split it. The broker enforces no budget: the
+cluster's model gateway does. The file is JSON:
+
+```json
+{
+  "dashboard": "https://perses.example.com/projects/{project}/dashboards/project",
+  "projects": {"checkout": 10, "ledger": 2.5}
+}
+```
+
+An amount is in US dollars, from 0.01 to 40000. A project that is not in `projects`
+may use no model, and the console says so. `dashboard` is optional: the page with
+what a project spent, with `{project}` for its ID. The console links to it and never
+has the numbers. The broker reads the file each minute. While it cannot read it, it
+reports the last budgets that it read.
+
 ## The projects claimed in git
 
 A platform team claims projects in git too, beside the ones people claim in
@@ -1163,6 +1188,10 @@ change of what a project uses alone waits a minute after its last report. The
 broker reads the ResourceQuotas of the name in the file, and no other. It needs
 get, list and watch on ResourceQuotas for it, which `holos-broker.yaml` does not
 grant and the distribution's package does.
+
+**The model budget of the project** is in the report too, where the broker has
+[its file](#the-model-budget-of-a-project): what the project may spend in a day and
+the address of its dashboard, and never what it spent.
 
 **The projects** are the ones the broker manages, until their release, and the
 ones that it reports as claimed in git. A platform team that withholds those
@@ -1601,6 +1630,7 @@ words of the platform engineer who installed the broker.
 | `HOLOS_BROKER_GIT_PROJECTS_FILE` | The file of [the projects claimed in git](#the-projects-claimed-in-git), which the distribution's package mounts. Empty is none, and the broker then reports none. |
 | `HOLOS_BROKER_HOST_LISTS_FILE` | The file of [the hosts that no owner can approve](#the-hosts-that-no-owner-can-approve), which the distribution's package mounts. Empty is none, and the broker then takes no approval of a host. |
 | `HOLOS_BROKER_LIMITS_FILE` | The file of [the limits of a project](#the-limits-of-a-project), which the distribution's package mounts. Empty is none, and the broker then takes no raise of a limit and reports no limit. |
+| `HOLOS_BROKER_MODEL_BUDGETS_FILE` | The file of [the model budget of each project](#the-model-budget-of-a-project), which the distribution's package mounts. Empty is none, and the broker then reports no budget. |
 | `HOLOS_BROKER_STOP_KINDS` | The kinds of object whose controllers on the cluster obey [a stop](#claims-owners-and-reports), joined with commas, such as `Agent,Workload`. Empty is none, and the broker then takes no stop. It does not start with a kind in another form. |
 | `HOLOS_BROKER_STOPS_FILE` | The file of the stops in git, which the distribution's package mounts. Empty is none, and the broker's log then has none of them. |
 | `HOLOS_BROKER_MODEL_SHARE_KINDS` | The kinds of app and agent whose names the cluster's model gateway knows at a call, for [the shares of the model budget](#claims-owners-and-reports), joined with commas, such as `Agent,Workload`. Empty is none, and the broker then takes no share. It does not start with a kind in another form. |

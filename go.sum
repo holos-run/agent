@@ -195,8 +195,8 @@ github.com/hashicorp/logutils v1.0.0 h1:dLEQVugN8vlakKOUE3ihGLTZJRB4j+M2cdTm/ORI
 github.com/hashicorp/logutils v1.0.0/go.mod h1:QIAnNjmIWmVIIkWDTG1z5v++HQmx9WQRO+LraFDTW64=
 github.com/hinshun/vt10x v0.0.0-20220119200601-820417d04eec h1:qv2VnGeEQHchGaZ/u7lxST/RaJw+cv273q79D81Xbog=
 github.com/hinshun/vt10x v0.0.0-20220119200601-820417d04eec/go.mod h1:Q48J4R4DvxnHolD5P8pOtXigYlRuPLGl6moFx3ulM68=
-github.com/holos-run/api v0.60.0 h1:smbHkKLJ+aOfhlhihWBiFdd3BPGd//lnX5NtNOql6mo=
-github.com/holos-run/api v0.60.0/go.mod h1:F3Xz95HrKGbxgmzElZURUMMUNVqjpKHe8wlrBsrElsE=
+github.com/holos-run/api v0.61.0 h1:/uWbE5Mkw+Be+h91PGIpK0w60jphH4hMhhh+8kUBhpQ=
+github.com/holos-run/api v0.61.0/go.mod h1:F3Xz95HrKGbxgmzElZURUMMUNVqjpKHe8wlrBsrElsE=
 github.com/holos-run/api/stops v0.1.0 h1:zp2EDMkm+z5LyjI+20SLTcwg3c8iyUFlQors5N3VrBM=
 github.com/holos-run/api/stops v0.1.0/go.mod h1:y9bBE8Z4x/Q+jSRIlkjqRAongwTf8K4Ci9UWnr+0kBM=
 github.com/huandu/xstrings v1.5.0 h1:2ag3IFq9ZDANvthTwTiqSSZLjDc+BedvHPAp5tJy2TI=

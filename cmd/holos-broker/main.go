@@ -140,6 +140,11 @@ const (
 	// reports no limit.
 	limitsEnv = "HOLOS_BROKER_LIMITS_FILE"
 
+	// modelBudgetsEnv is the file of what each project may spend on models in a
+	// day, which the distro's package mounts. It is empty where the package gives
+	// none, and the broker then reports no budget.
+	modelBudgetsEnv = "HOLOS_BROKER_MODEL_BUDGETS_FILE"
+
 	// stopKindsEnv are the kinds whose controllers on the cluster obey a stop,
 	// joined with commas, and stopsEnv is the file of the stops in Git, which the
 	// distro's package mounts. The broker takes no stop where the first is empty,
@@ -345,6 +350,7 @@ func run() error {
 			GitProjects:     catalog.GitProjects,
 			ArgoCDNamespace: os.Getenv(argoCDNamespaceEnv),
 			Limits:          broker.LimitsFile(os.Getenv(limitsEnv)),
+			ModelBudgets:    broker.ModelBudgetsFile(os.Getenv(modelBudgetsEnv)),
 			File:            filepath.Join(configDir, layout.ProjectObjectsFile),
 			Conditions:      conditions,
 			Reporter:        r,
