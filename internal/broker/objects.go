@@ -98,7 +98,8 @@ const byNamespace = cache.NamespaceIndex
 // part of the broker has a value that no list and no form names.
 //
 // The report has the project's limits too, from the ResourceQuota that the
-// platform puts in its namespace.
+// platform puts in its namespace, and its model budget, which the platform team
+// sets in git.
 type Objects struct {
 	Dynamic   dynamic.Interface
 	Discovery discovery.DiscoveryInterface
@@ -113,6 +114,9 @@ type Objects struct {
 	// Limits returns the limits that the platform team sets, as LimitsFile
 	// does. Nil where the broker reports none.
 	Limits func() (*Limits, error)
+	// ModelBudgets returns the model budgets that the platform team sets, as
+	// ModelBudgetsFile does. Nil where the broker reports none.
+	ModelBudgets func() (*ModelBudgets, error)
 	// File keeps the highest number of a report, on the broker's volume.
 	File       string
 	Conditions Conditions
@@ -136,6 +140,8 @@ type Objects struct {
 	// reads of the ResourceQuotas. Both are nil where it reports none.
 	limits *Limits
 	quota  *madeKind
+	// budgets are the model budgets. They are nil until the broker has read them.
+	budgets *ModelBudgets
 	// sources is what the broker read of each Application since the last set.
 	sources map[string]*consolev1.ProjectObject_Holder_GitSource
 	bytes   *rate.Limiter
@@ -299,6 +305,7 @@ func (o *Objects) define(ctx context.Context, set []*consolev1.CapabilityReport)
 		}
 	}
 	o.defineLimits(ctx)
+	o.defineModelBudgets()
 	// An Application can name another repository now.
 	o.sources = nil
 	if err := o.members(ctx); err != nil {
@@ -557,6 +564,23 @@ func (k *madeKind) close() {
 	k.stop, k.objects, k.synced = nil, nil, nil
 }
 
+// defineModelBudgets takes the model budgets that the platform team sets as they are
+// now. While it cannot read the file, they stay the last ones read.
+func (o *Objects) defineModelBudgets() {
+	if o.ModelBudgets == nil {
+		return
+	}
+	m, err := o.ModelBudgets()
+	if err != nil {
+		o.Log.Warnf("Not reading the model budgets of the projects again: %v", err)
+		return
+	}
+	if !m.equal(o.budgets) {
+		o.budgets = m
+		o.touch()
+	}
+}
+
 // refusal is the API server's last refusal of the kind.
 func (k *madeKind) refusal() error {
 	k.mu.Lock()
@@ -761,6 +785,9 @@ func (o *Objects) reportOf(ctx context.Context, project string, p *madeProject) 
 			}
 		}
 	}
+	if o.budgets != nil {
+		r.ModelBudget = o.budgets.report(project)
+	}
 	size, err := cut(r, made)
 	return r, size, err
 }
@@ -794,10 +821,10 @@ func cut(r *consolev1.ProjectObjectsReport, made []map[string]time.Time) (int, e
 		total += len(b) + len(`, "objects": []`) + 2 + sums[i]
 	}
 	// The project, its source, the number and the time, with room, and its
-	// limits.
+	// limits and its model budget.
 	total += 512
-	if len(r.GetLimits()) > 0 {
-		b, err := protojson.Marshal(&consolev1.ProjectObjectsReport{Limits: r.GetLimits()})
+	if len(r.GetLimits()) > 0 || r.ModelBudget != nil {
+		b, err := protojson.Marshal(&consolev1.ProjectObjectsReport{Limits: r.GetLimits(), ModelBudget: r.GetModelBudget()})
 		if err != nil {
 			return 0, err
 		}
